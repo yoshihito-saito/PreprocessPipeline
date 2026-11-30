@@ -18,7 +18,7 @@ Let `sorter: terasort` sort chanMaps with `zcoords`/`sidecoords` (double-sided s
 - The Phy display shift for overlapping groups leaves unfolded (x + z, y) positions alone: they are unique per shank on the 256-channel double-sided map.
 
 ## Completion
-- Re-copied TeraSort `76021d1` (`feature/3d-geometry-pp`); the previous copy matched `734e145` byte for byte before replacement.
+- Re-copied TeraSort `6751402` (`feature/3d-geometry-pp`); the previous copy matched `734e145` byte for byte before replacement. `6751402` also keeps Kilosort4's final merge to templates whose energy-weighted XYZ centers lie within 10 um; it leaves both validation recordings below unchanged.
 - Tests: `tests/cli/test_terasort_runner.py` (flat-manifest identity for planar, all-zero-Z and single-face maps; 3-D manifest with shuffled rows and repeated shank numbers across probes; config validation; both modes' sorter inputs; neighborhood preview; preflight) and a `channel_positions_3d.npy` check in `test_chanmap3d_postprocess.py`. On the real 256-channel map the preview matches `terasort session-manifest`: 225 active, width 26, 187 reaching ten same-face sites.
 - Full suite (`-m "not integration"`): 4 failures, the same 4 as the pre-change merge commit (three GUI `ChanMapCanvas.summary` tests and one high-amplitude interval test); 10 more tests pass.
 - End-to-end on Linux (RTX 4080 SUPER, TeraSort `.venv`), synthetic 90 s, 20 kHz, 256-column preprocessed recording with 225 active contacts, 24 units including six same-XY opposite-face pairs:

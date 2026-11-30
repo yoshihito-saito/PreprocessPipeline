@@ -33,7 +33,12 @@ import inspect
 
 import numpy as np
 
-RULE = "kilosort4_xyz_contacts_midpoints_face_regions_v1"
+RULE = "kilosort4_xyz_contacts_midpoints_face_regions_located_merges_v2"
+# Kilosort's final merge joins two clusters when their templates correlate
+# and their cross-correlogram shows a refractory dip. Clusters of one neuron
+# share a location; two templates whose energy-weighted XYZ centers differ by
+# more than this are kept apart even if those tests pass.
+MERGE_MAX_CENTER_DISTANCE_UM = 10.0
 EXPECTED_SOURCE_SHA256 = {
     "preprocessing.whitening_local": "368e7fe4d283c51ee2ccc9d8badb4835e49cd07af39c5146c9d19a1178b37d9d",
     "preprocessing.get_drift_matrix": "566e23d30b29d18292a9e0042cf434dcd9527aea6598c9de0cfd3a5d54722a3b",
@@ -44,6 +49,7 @@ EXPECTED_SOURCE_SHA256 = {
     "clustering_qr.xy_templates": "7a20dbde50eb34539dce519f0abfb98ab7c0b5e9b2ae206f85ef25573b2abf95",
     "clustering_qr.x_centers": "157141dfd7aefddc38925d90dc7c3cffeeb2da7684e5e1048bb2b5793994e761",
     "template_matching.prepare_extract": "afa8c389ab625851c08c277bc95494e0b609c8a9905ded06e66872847e5c9761",
+    "template_matching.merging_function": "2d15fe4c78c97def13e2a2f0e0b562362edda9e8e64ee70809496b947e2c996a",
 }
 PEAK_CONTACTS = 9
 ISOLATION_CONTACTS = 13
@@ -247,6 +253,23 @@ def _xyz_positions(xc, yc):
     return _active().aligned(xc, yc)
 
 
+def _template_center(W, positions):
+    energy = (W.float() ** 2).sum(-1).cpu().numpy().astype(np.float64)
+    return energy @ positions / max(float(energy.sum()), 1e-12)
+
+
+def _merge_allowed(Wa, Wb, ops, kept, merged):
+    """Merge only templates centered at the same place (energy-weighted XYZ)."""
+    import logging
+    positions = _active().aligned(ops["xc"], ops["yc"])
+    distance = float(np.linalg.norm(_template_center(Wa, positions) - _template_center(Wb, positions)))
+    allowed = distance <= MERGE_MAX_CENTER_DISTANCE_UM
+    logging.getLogger("kilosort.template_matching").info(
+        "XYZ merge check: clusters %d <- %d centers %.1f um apart: %s",
+        int(kept), int(merged), distance, "merge" if allowed else "kept apart")
+    return allowed
+
+
 def _generated(module, name, old, new, label):
     """Compile a minimally edited copy of a guarded function in its module."""
     source = inspect.getsource(getattr(module, name))
@@ -305,8 +328,16 @@ def kilosort_xyz(x, y, z, shank, face=None):
         (postprocessing, "xy_templates", xy_templates),
         (clustering_qr, "x_centers", x_centers),
         (template_matching, "prepare_extract", prepare_extract),
+        (template_matching, "merging_function", _generated(
+            template_matching, "merging_function",
+            "            if is_ccg:\n                is_merged[jj] = 1\n",
+            "            if is_ccg and not _terasort_xyz_merge_allowed(Ww[kk], Ww[jj], ops, kk, jj):\n"
+            "                is_ccg = 0\n"
+            "            if is_ccg:\n                is_merged[jj] = 1\n",
+            "cluster merge")),
     ]
     helpers = [(preprocessing, "_terasort_xyz_positions", _xyz_positions),
+               (template_matching, "_terasort_xyz_merge_allowed", _merge_allowed),
                (datashift, "_terasort_xyz_positions", _xyz_positions),
                (spikedetect, "_terasort_xyz_centers", detection_centers)]
     saved = [(module, name, getattr(module, name)) for module, name, _ in replacements]

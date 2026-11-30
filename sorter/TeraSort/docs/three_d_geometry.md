@@ -148,6 +148,7 @@ learning now does for depth-aware probes:
 | Clustering regions | x columns by k-means, y bins | the same per face; regions never mix faces, features still use XYZ-nearest channels on both faces |
 | Learned-template extraction channels | XY nearest | XYZ nearest |
 | Drift interpolation (full KS4 route) | XY kernel | Y shift, XYZ kernel |
+| Final cluster merge | template correlation and a refractory cross-correlogram | the same, and the two templates' energy-weighted XYZ centers must lie within 10 um |
 
 Each replaced function is checked against the installed 4.1.7 source before
 substitution and restored afterwards; a changed Kilosort refuses to run with
@@ -301,6 +302,15 @@ are on an RTX 4080 SUPER (sorts) and RTX 5060 (flat identity).
   `nblocks=0` it already gave 24 clusters. The unfolded 2-D map gives 98.1%
   recall and 27 clusters with drift correction. The synthetic recording has
   no drift, so this checks the zero-drift identity, not drift correction.
+
+- **Merge location check:** on an external 18 s synthetic double-sided
+  recording (98 contacts, six periodic units, so every pair of spike trains
+  shows a perfect refractory gap), Kilosort4's final merge joined two same-face
+  units one contact (30 um) apart, leaving five seeds. With the check, those
+  templates' centers are 35 um apart and stay separate: six clusters, every
+  spike assigned correctly. On the 20 and 30 kHz recordings above every
+  Kilosort4 merge joins centers at most 4.8 um apart, so their seeds and
+  results are unchanged.
 
 These are synthetic checks from one random seed per configuration. Real
 double-sided recordings, and other neighborhood settings, still need

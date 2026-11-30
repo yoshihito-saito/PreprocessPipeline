@@ -358,7 +358,7 @@ Phy-compatible sorting/metrics; CellExplorer processing is a separate action.
 ## TeraSort modes, KS4 settings and waveform length
 
 PP includes the pinned TeraSort source in `sorter/TeraSort` (upstream
-`feature/3d-geometry-pp` at `76021d1`, which is `codex/preprocess-bounded-nt`
+`feature/3d-geometry-pp` at `6751402`, which is `codex/preprocess-bounded-nt`
 plus 3-D geometry; see `sorter/TeraSort/PP_INTEGRATION.md`). Selecting `terasort` in the GUI
 fills **Sorter path** with `sorter/TeraSort`; the CLI uses that path when
 `--terasort-path` is omitted. **Sorter config** remains a separate YAML path,
