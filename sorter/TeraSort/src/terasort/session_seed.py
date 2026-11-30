@@ -7,7 +7,7 @@ import time
 
 import numpy as np
 
-from .candidates.waveforms import geometry_channel_map
+from .session_geometry import ChannelNeighborhoods, neighborhood_summary_counts
 from .session_manifest import Segment
 from .session_models import LocalModels
 from .session_signal import Core, _read_range_into, assess_quality, iter_cores, preprocess
@@ -126,10 +126,19 @@ def rebuild_seed_models(probe, previews, ksroot, *, preprocessor=None, exclude_b
     if not len(units) or len(units) > 4096:
         raise RuntimeError("Calibration unit count outside bounded seed budget")
     anchors = np.empty(len(templates), np.int64)
+    hoods = ChannelNeighborhoods(
+        probe, excluded_channels=probe.bad_channels if exclude_bad_contacts else ())
+    # Same-face extras are ranked by each unit's full-probe waveform estimate.
+    energy = (np.zeros((len(templates), probe.n_channels), np.float32)
+              if hoods.policy is not None else None)
     # Unwhiten only small unit slabs, not a full unit/time/channel bank.
     for first in range(0, len(templates), 16):
         physical = templates[first:first+16] @ inverse
         anchors[first:first+16] = channel_map[np.argmax(np.max(np.abs(physical), axis=1), axis=1)]
+        if energy is not None:
+            # Kilosort4 templates are six-temporal-PC reconstructions, so the
+            # per-contact time-domain energy equals the energy across those PCs.
+            energy[first:first+len(physical), channel_map] = np.sum(physical**2, axis=1)
         del physical
     # Keep the typical 32,768-snippet target, but never allocate fewer than
     # the ten observations required to retain a unit. Otherwise a bank of
@@ -146,8 +155,9 @@ def rebuild_seed_models(probe, previews, ksroot, *, preprocessor=None, exclude_b
     selected_times, selected_units = np.concatenate(selected_times), np.concatenate(selected_units)
     order = np.argsort(selected_times, kind="stable")
     selected_times, selected_units = selected_times[order], selected_units[order]
-    local_map = geometry_channel_map(probe.geometry, probe.shank, 75., 16,
-        excluded_channels=probe.bad_channels if exclude_bad_contacts else ())
+    local_map = hoods.table
+    unit_rows = {int(unit): hoods.unit_row(anchors[unit], None if energy is None else energy[unit])
+                 for unit in units}
     samples = {int(unit): [] for unit in units}
     timing = dict(preprocessing_seconds=0., qc_seconds=0., local_rebuild_bytes_read=0)
     for preview in previews:
@@ -167,7 +177,7 @@ def rebuild_seed_models(probe, previews, ksroot, *, preprocessor=None, exclude_b
                          preview.preview_start+preview.stop-preview.first-nt//2-1)
                 left, right = np.searchsorted(selected_times, [lo, hi])
                 for unit in np.unique(selected_units[left:right]):
-                    channels = local_map[anchors[unit]]
+                    channels = unit_rows[int(unit)]
                     valid = channels >= 0
                     if not np.all(quality.usable_channels[channels[valid]]):
                         continue
@@ -186,7 +196,7 @@ def rebuild_seed_models(probe, previews, ksroot, *, preprocessor=None, exclude_b
         waveform = np.median(np.concatenate(samples[int(unit)]), axis=0)
         u, s, vt = np.linalg.svd(waveform, full_matrices=False)
         waveforms.append((u[:, :3]*s[:3]) @ vt[:3])
-        contacts.append(local_map[anchors[unit]])
+        contacts.append(unit_rows[int(unit)])
         retained.append(int(unit))
         supports.append(count)
     if not retained:
@@ -194,7 +204,13 @@ def rebuild_seed_models(probe, previews, ksroot, *, preprocessor=None, exclude_b
     models = LocalModels(np.array(waveforms), np.array(contacts), anchors[retained],
                          np.zeros(len(retained), np.int64))
     aligned = models.canonicalize()
-    return models, dict(calibration_unit_ids=retained, waveform_support=supports,
+    geometry_report = {}
+    if hoods.depth_aware:
+        summary = hoods.summarize(models.channels)
+        geometry_report = dict(channel_neighborhoods=hoods.describe(),
+                               neighborhood_summary=neighborhood_summary_counts(summary),
+                               same_face_channels=[item.get("same_face_channels") for item in summary])
+    return models, dict(calibration_unit_ids=retained, waveform_support=supports, **geometry_report,
         seed_units=len(retained), canonicalized_units=aligned,
         rebuild_sampler='stratified_min10_target32768_hard40960_v2',
         selected_waveform_quota_per_unit=cap,

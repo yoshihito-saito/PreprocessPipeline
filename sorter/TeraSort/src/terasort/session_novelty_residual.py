@@ -9,7 +9,7 @@ import numpy as np
 
 RULE = 'compact_raw_holdout_gain9_sign01_pca3_equivalence_guard_v2'
 MAX_OBSERVATIONS = 64
-MAX_CONTACTS = 16
+MAX_CONTACTS = 32  # flat banks use 16; 3-D same-face banks up to the device width
 MAX_COMPETITORS = 512
 MODEL_SLAB = 16
 

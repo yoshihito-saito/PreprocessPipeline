@@ -26,7 +26,7 @@ def build_template_map(waveforms, channels, anchors, geometry, shanks, *,
     if (waveforms.ndim != 3 or (waveforms.shape[1] < 21 or waveforms.shape[1] % 2 != 1)
             or channels.shape != (n_units, waveforms.shape[2])
             or anchors.shape != (n_units,)
-            or geometry.ndim != 2 or geometry.shape[1] != 2
+            or geometry.ndim != 2 or geometry.shape[1] not in (2, 3)
             or shanks.shape != (len(geometry),)
             or np.any(channels < -1) or np.any(channels >= len(geometry))
             or np.any(anchors < 0) or np.any(anchors >= len(geometry))

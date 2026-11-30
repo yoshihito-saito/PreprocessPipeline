@@ -52,6 +52,29 @@ def _use_int16_reader(filename, file_object, data_dtype, backend, fast_int16):
     return np.dtype("int16" if data_dtype is None else data_dtype) == np.dtype("int16")
 
 
+def _split_xyz_probe(probe, bad_channels, shank_idx):
+    """Return a planar Kilosort probe and the XYZ geometry, or no geometry."""
+    probe = dict(probe)
+    x = np.asarray(probe["xc"], np.float64).ravel()
+    z = np.asarray(probe.pop("zc", np.zeros_like(x)), np.float64).ravel()
+    face = probe.pop("face", None)
+    if z.shape != x.shape or not np.isfinite(z).all():
+        raise ValueError("Probe zc must be finite with one value per channel")
+    if face is not None:
+        face = np.asarray(face).ravel()
+        if face.shape != x.shape or face.dtype.kind not in "iuf" or np.any(face != np.round(face)):
+            raise ValueError("Probe face must be one integer label per channel")
+    if not np.any(z) and face is None:
+        return probe, None  # flat probe: unchanged Kilosort behavior
+    if bad_channels is not None or shank_idx is not None:
+        raise ValueError("3-D probes do not support Kilosort bad_channels/shank_idx subsetting; "
+                         "pass only the channels to sort")
+    shank = np.asarray(probe.get("kcoords", np.zeros_like(x))).ravel()
+    probe["xc"] = (x + z).astype(np.float32)
+    return probe, dict(x=x, y=np.asarray(probe["yc"], np.float64).ravel(), z=z,
+                       shank=shank, face=face)
+
+
 def run_kilosort(settings, probe=None, probe_name=None, filename=None,
                  data_dir=None, file_object=None, results_dir=None,
                  data_dtype=None, do_CAR=True, invert_sign=False, device=None,
@@ -111,6 +134,12 @@ def run_kilosort(settings, probe=None, probe_name=None, filename=None,
 
     run_settings = ({**(settings or {}), "nblocks": 0}
                     if skip_drift_correction else settings)
+    # TeraSort probe extension: physical 'zc' (um) and optional integer 'face'.
+    # Kilosort receives the unfolded (x + z, y) view; the XYZ context replaces
+    # its planar neighborhoods, detection grid, clustering regions and drift.
+    xyz = None
+    if isinstance(probe, dict) and ("zc" in probe or "face" in probe):
+        probe, xyz = _split_xyz_probe(probe, bad_channels, shank_idx)
     if read_cache_retain and (read_cache_dir is None or lfp_output is not None):
         raise ValueError('Retaining source blocks requires a read cache and no separate LFP export; '
                          'use full staging to share one download with LFP')
@@ -175,6 +204,9 @@ def run_kilosort(settings, probe=None, probe_name=None, filename=None,
         elif selected == "deep_tiled":
             from .kilosort_tiled import tiled_kilosort
             stack.enter_context(tiled_kilosort(tile_samples=2048, deep=True))
+        if xyz is not None:
+            from .kilosort_xyz import kilosort_xyz
+            stack.enter_context(kilosort_xyz(**xyz))
         read_backend = None
         if _use_int16_reader(filename, file_object, data_dtype, selected, fast_int16):
             from .kilosort_int16 import native_int16_reader
@@ -216,6 +248,10 @@ def run_kilosort(settings, probe=None, probe_name=None, filename=None,
             bad_channels=bad_channels, shank_idx=shank_idx,
             verbose_console=verbose_console, verbose_log=verbose_log,
             torch_thread_lim=torch_thread_lim)
+        if xyz is not None and results_dir is not None:
+            output_dir = Path(results_dir).expanduser().resolve()
+            np.save(output_dir / "channel_positions_3d.npy",
+                    np.column_stack((xyz["x"], xyz["y"], xyz["z"])).astype(np.float32))
         if session is not None:
             write_session_manifest(results_dir, session)
         if staging is not None:

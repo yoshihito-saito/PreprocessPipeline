@@ -65,7 +65,7 @@ class TemporalIdentityLinker:
                 or self.channels.shape != (n_templates, self.waveforms.shape[2])
                 or self.anchors.shape != (n_templates,)
                 or self.template_to_group.shape != (n_templates,)
-                or self.positions.ndim != 2 or self.positions.shape[1] != 2
+                or self.positions.ndim != 2 or self.positions.shape[1] not in (2, 3)
                 or self.shanks.shape != (len(self.positions),)
                 or np.any(self.template_to_group < 0)
                 or np.any(self.channels < -1)

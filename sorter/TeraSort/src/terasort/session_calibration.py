@@ -10,8 +10,8 @@ from scipy.spatial import cKDTree
 
 from .candidates.bank import events_from_indices
 from .candidates.detectors import numpy_detect
-from .candidates.waveforms import (WaveformSpec, extract_waveforms,
-                                   geometry_channel_map)
+from .candidates.waveforms import WaveformSpec, extract_waveforms
+from .session_geometry import ChannelNeighborhoods
 from .session_models import LocalModels
 from .session_signal import assess_quality, iter_cores, preprocess
 
@@ -140,8 +140,11 @@ def calibrate_day(probe, day_id, *, floor_snr=5.5, width=16,
     if template_estimator not in ("mean", "median_rank3"):
         raise ValueError("Template estimator must be mean or median_rank3")
     windows = select_calibration_windows(probe, day_id)
-    local_map = geometry_channel_map(probe.geometry, probe.shank, radius_um, width,
-        excluded_channels=probe.bad_channels if exclude_bad_contacts else ())
+    # Snippets are gathered before any template exists, so same-face extras
+    # on double-sided shanks are the nearest eligible contacts.
+    local_map = ChannelNeighborhoods(
+        probe, excluded_channels=probe.bad_channels if exclude_bad_contacts else (),
+        radius_um=radius_um, flat_width=width).table
     spec = WaveformSpec(local_map, nt//2, nt//2, 1., "float32")
     neighbors = _spatial_neighbors(probe, radius_um)
     reservoir = defaultdict(list)

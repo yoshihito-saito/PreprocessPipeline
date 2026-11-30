@@ -358,7 +358,8 @@ Phy-compatible sorting/metrics; CellExplorer processing is a separate action.
 ## TeraSort modes, KS4 settings and waveform length
 
 PP includes the pinned TeraSort source in `sorter/TeraSort` (upstream
-`codex/preprocess-bounded-nt` at `734e145`). Selecting `terasort` in the GUI
+`feature/3d-geometry-pp` at `76021d1`, which is `codex/preprocess-bounded-nt`
+plus 3-D geometry; see `sorter/TeraSort/PP_INTEGRATION.md`). Selecting `terasort` in the GUI
 fills **Sorter path** with `sorter/TeraSort`; the CLI uses that path when
 `--terasort-path` is omitted. **Sorter config** remains a separate YAML path,
 defaulting to `sorter/TeraSort_config.yaml`. Existing explicit external paths
@@ -455,9 +456,43 @@ not another sorting mode. Omitted settings retain the selected profile, includin
 budgets the CuPy pool, not all GPU allocations.
 
 Both modes retain original binary-column IDs and publish flat Phy output per PP
-partition. The current adapter requires planar XY geometry and rejects nonzero
-or unknown active z coordinates. WILD-NP retains independent physical-probe
-partitions. Postprocessing discovers every completed `Terasort_*` partition from
+partition. WILD-NP retains independent physical-probe partitions.
+
+### 3-D and double-sided probes
+
+TeraSort accepts chanMaps with `zcoords` and `sidecoords` (for example
+double-sided shanks):
+
+- The manifest adds `z_um` for the active channels when any active `zcoords`
+  value is nonzero, and `face` labels from `sidecoords` for such maps (or when
+  active channels carry more than one face label). Shanks remain the unique
+  (`probe_ids`, `kcoords`) groups. A planar map, including all-zero `zcoords`,
+  gives the same manifest as before, so earlier bounded runs still resume.
+- `mode: bounded` uses XYZ distances throughout. A template keeps every contact
+  within 75 um on both faces; when it has fewer than `same_face_min_channels`
+  (default 10) contacts on its peak face, it also takes same-face contacts from
+  its shank up to `same_face_radius_um` (default 150) away. Both keys are
+  bounded-only YAML settings, ignored for planar maps, and pinned in the
+  manifest. Initial KS4 seed learning runs Kilosort 4.1.7 with TeraSort's XYZ
+  patch.
+- `mode: kilosort4` passes physical `xc`/`yc` with `zc` and `face`, so TeraSort
+  runs the same XYZ-patched Kilosort4. The `cublas` backend has not been
+  validated with 3-D geometry.
+- The Phy folder's `channel_positions.npy`/`spike_positions.npy` hold the
+  unfolded view (x + z, y); `channel_positions_3d.npy`, `spike_positions_3d.npy`,
+  `channel_faces.npy`, `template_neighborhoods.tsv` and
+  `cluster_same_face_channels.tsv` hold the physical geometry and per-template
+  neighborhoods. Postprocess also writes `channel_positions_3d.npy` for 3-D maps.
+- Preflight reports the neighborhood width (at most 32, the CUDA matcher's lane
+  count) and how many double-sided contacts reach the same-face target, and
+  warns when `nt` is far from 2 ms at the session's sampling rate.
+- `sorter/TeraSort/scripts/phy_plugins/physical_neighbors.py` is an optional Phy
+  plugin that ranks nearby channels by physical XYZ distance. Copy it to
+  `~/.phy/plugins/` and enable it in `~/.phy/phy_config.py`.
+
+Details and validation: `sorter/TeraSort/docs/three_d_geometry.md`.
+
+ Postprocessing discovers every completed `Terasort_*` partition from
 the saved manifest. If a TeraSort Phy export contains overlapping XY positions
 across probe/shank groups, PP separates only their display X coordinates and
 saves the original positions in `channel_positions_local.npy`; these display

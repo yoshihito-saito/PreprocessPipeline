@@ -75,7 +75,9 @@ def load_model(path):
                 mu=r['mu'][:].ravel(), Wrot=r['Wrot'][:].T,
                 WrotInv=r['WrotInv'][:].T,
                 channels=ops['chanMap'][:].ravel().astype(np.int32)-1,
-                positions=np.c_[r['xcoords'][:].ravel(),r['ycoords'][:].ravel()],
+                # 3-D-capable KS1 checkouts also save zcoords for depth-aware probes.
+                positions=np.column_stack([r[key][:].ravel() for key in
+                    ('xcoords','ycoords','zcoords') if key in r]),
                 sample_rate=float(ops['fs'][0,0]), fshigh=float(ops['fshigh'][0,0]),
                 NT=int(ops['NT'][0,0]), ntbuff=int(ops['ntbuff'][0,0]),
                 nt0min=int(ops['nt0min'][0,0]), scaleproc=float(ops['scaleproc'][0,0]),
@@ -92,7 +94,7 @@ def load_model(path):
     if (W.shape != (61,nf,3) or U.shape != (nc,nf,3) or
             not 32 <= nf <= MAX_FILTERS or nf%32 or not 3 <= nc <= MAX_CHANNELS or
             model['Wrot'].shape != (nc,nc) or model['WrotInv'].shape != (nc,nc) or
-            model['positions'].shape != (nc,2) or
+            model['positions'].shape not in ((nc,2),(nc,3)) or
             np.any(model['channels'] < 0) or len(np.unique(model['channels']))!=nc or
             int(model['NT']) != 32832 or int(model['ntbuff']) != 64 or
             int(model['nt0min']) != 20 or

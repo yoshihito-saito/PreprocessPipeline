@@ -1178,6 +1178,13 @@ def _export_phy_to_output_folder(
         exported_ids = np.load(phy_export_tmp / "channel_map_si.npy").tolist()
         positions_2d = _phy_display_positions(sorting_analyzer.recording, exported_ids)
         np.save(phy_export_tmp / "channel_positions.npy", positions_2d)
+        # Physical XYZ in the same exported channel order, for 3-D-aware
+        # plugins and analyses (TeraSort's Phy export writes the same file).
+        np.save(
+            phy_export_tmp / "channel_positions_3d.npy",
+            np.asarray(sorting_analyzer.recording.get_channel_locations(
+                channel_ids=exported_ids, axes="xyz"), dtype=np.float64),
+        )
     write_centered_native_templates(sorting_analyzer, phy_export_tmp, job_kwargs)
     contacts = sorting_analyzer.recording.get_property("contact_vector")
     if contacts is not None and {"shank_ids", "probe_index"}.issubset(contacts.dtype.names or ()):

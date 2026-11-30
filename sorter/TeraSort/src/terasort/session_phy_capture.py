@@ -2,6 +2,12 @@
 import numpy as np
 
 PATCH_ROWS=256
+# Flat banks keep 16 local contacts; 3-D same-face banks carry every
+# selected contact, up to the CUDA matcher's 32-lane template width.
+PHY_FEATURE_MAX_WIDTH=32
+
+def phy_feature_width(template_width):
+    return min(PHY_FEATURE_MAX_WIDTH,int(template_width))
 
 def validate_basis(basis):
     basis=np.asarray(basis)
@@ -19,9 +25,9 @@ def curation_basis(models):
     return basis
 
 def project_signal(signal,times,channels,basis,*,units=None):
-    """Project <=256 actual nt-sample, <=16-channel observations at a time."""
+    """Project <=256 actual nt-sample, <=32-channel observations at a time."""
     validate_basis(basis)
-    if (channels.ndim!=2 or (units is None and len(channels)!=len(times)) or not 1<=channels.shape[1]<=16
+    if (channels.ndim!=2 or (units is None and len(channels)!=len(times)) or not 1<=channels.shape[1]<=PHY_FEATURE_MAX_WIDTH
             or np.any(channels < -1) or np.any(channels>=signal.shape[1])):
         raise ValueError('Invalid measured Phy feature contacts')
     if units is not None and (len(units)!=len(times) or np.any(units<0) or np.any(units>=len(channels))):

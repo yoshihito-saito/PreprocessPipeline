@@ -15,6 +15,15 @@ from .seed_cluster_gpu import cuda_seed_cluster_updates
 from .session_calibration import select_calibration_windows
 from .session_seed import stage_seed_previews, rebuild_seed_models
 from .session_contact_policy import BAD_CONTACT_POLICY
+
+
+def kilosort_xyz_rule(probe):
+    """Seed-learning geometry rule for depth-aware probes; None when flat."""
+    from .session_geometry import is_depth_aware
+    if not hasattr(probe, "geometry") or not is_depth_aware(probe):
+        return None
+    from .kilosort_xyz import RULE
+    return RULE
 from .kilosort_settings import validate_seed_settings
 
 
@@ -58,17 +67,26 @@ def learn_seed_models(probe, day_id, output_root, *, budget_seconds=60.,
     preview_seconds = time.perf_counter() - started
     print(json.dumps({"stage": "preview_written", "raw_bytes": raw_bytes,
                       "windows": windows}), flush=True)
+    # Depth-aware probes pass physical XYZ (and faces) so Kilosort4 learns in
+    # 3-D (terasort.kilosort_xyz); flat probes pass their original x/y.
     ksprobe = dict(chanMap=np.arange(probe.n_channels, dtype=np.int32),
                    xc=probe.x_um.astype(np.float32),
                    yc=probe.y_um.astype(np.float32),
                    kcoords=probe.shank.astype(np.float32),
                    n_chan=probe.n_channels)
+    xyz_rule = kilosort_xyz_rule(probe)
+    if xyz_rule is not None:
+        depth = getattr(probe, "z_um", None)
+        ksprobe["zc"] = np.zeros(probe.n_channels) if depth is None else np.asarray(depth, float)
+        if getattr(probe, "face", None) is not None:
+            ksprobe["face"] = np.asarray(probe.face, np.int64)
     if exclude_bad_contacts:
         active = np.setdiff1d(np.arange(probe.n_channels, dtype=np.int32), probe.bad_channels)
         if not len(active):
             raise ValueError('No usable channels for seed learning')
-        for key in ('chanMap', 'xc', 'yc', 'kcoords'):
-            ksprobe[key] = ksprobe[key][active]
+        for key in ('chanMap', 'xc', 'yc', 'kcoords', 'zc', 'face'):
+            if key in ksprobe:
+                ksprobe[key] = ksprobe[key][active]
         ksprobe['n_chan'] = len(active)
     sorting_started = time.perf_counter()
     preprocessed = getattr(probe, "input_is_preprocessed", False)
@@ -140,6 +158,8 @@ def learn_seed_models(probe, day_id, output_root, *, budget_seconds=60.,
         report["ks4_settings"] = ks4_settings
     if ks4_backend != "deep_tiled":
         report["ks4_backend"] = ks4_backend
+    if xyz_rule is not None:
+        report["ks4_geometry"] = xyz_rule
     (root / "report.json").write_text(
         json.dumps(report, indent=2) + "\n", encoding="utf-8")
     print(json.dumps({"stage": "seeds_complete",

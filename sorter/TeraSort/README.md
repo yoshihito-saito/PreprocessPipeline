@@ -282,6 +282,7 @@ node --test tests/web_picker.test.cjs
 The wrapper uses a project-local temporary directory. CUDA tests require the GPU environment and a writable CuPy compiler cache. Python and browser tests verify contracts and recovery behavior; they do not replace ground-truth sorting benchmarks.
 
 - [Session sorter, manifests, outputs, and research details](docs/session_sort.md)
+- [3-D (double-sided) probe geometry and same-face neighborhoods](docs/three_d_geometry.md)
 - [Candidate-bank format](docs/spike_candidate_bank.md) and [cached waveforms](docs/spike_candidate_waveforms.md)
 - [Earlier experimental streaming sorter](docs/streaming_sort.md)
 - [Kilosort INT16 reader](docs/kilosort_int16.md) and [native cuBLAS adapter](docs/kilosort_cublas.md)

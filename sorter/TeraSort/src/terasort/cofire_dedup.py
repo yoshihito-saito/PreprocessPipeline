@@ -30,8 +30,9 @@ class CofirePairLearner:
                  max_channel_index_distance: int = 12,
                  max_active_events: int = 8192, max_pairs: int = 100_000):
         geometry = np.asarray(geometry_um, np.float32)
-        if geometry.ndim != 2 or geometry.shape[1] != 2 or not np.isfinite(geometry).all():
-            raise ValueError("geometry_um must be a finite (channels, 2) array")
+        if (geometry.ndim != 2 or geometry.shape[1] not in (2, 3)
+                or not np.isfinite(geometry).all()):
+            raise ValueError("geometry_um must be a finite (channels, 2) or (channels, 3) array")
         if (tolerance_samples < 0 or not np.isfinite(amplitude_min)
                 or amplitude_min < 0 or min_cofires < 1
                 or not 0 < min_cofire_fraction <= 1

@@ -5,6 +5,8 @@ import json
 
 import numpy as np
 
+from .session_geometry import MAX_LOCAL_WIDTH
+
 
 def seed_temporal_basis(models):
     """Three temporal PCs from a bounded seed bank; no event holdout is used."""
@@ -166,8 +168,10 @@ class NoveltyBank:
             return
         raw_window = waveform[self.nt//2-10:self.nt//2+11, 0].copy() if self.raw_anchor_holdout else None
         if self.backfill:
-            if waveform.shape != (self.nt, len(channels)) or len(channels) > 16:
-                raise ValueError('Novelty backfill requires at most 16 local contacts')
+            # Flat banks use 16 contacts; 3-D same-face banks use up to the
+            # 32-lane device width. The proposal bank stays fixed-size.
+            if waveform.shape != (self.nt, len(channels)) or len(channels) > MAX_LOCAL_WIDTH:
+                raise ValueError(f'Novelty backfill requires at most {MAX_LOCAL_WIDTH} local contacts')
             from .session_recovery import encode_observation
             compact = encode_observation(waveform, np.ones(len(channels), np.float32)
                 if noise_uv is None else noise_uv)
@@ -342,7 +346,8 @@ class NoveltyBank:
         self.recovered = self.recovered[:0]
         recovery_batches = []
         feature_batches = []
-        self.recovered_features = np.empty((0,3,min(16,models.channels.shape[1])),np.float32)
+        from .session_phy_capture import phy_feature_width
+        self.recovered_features = np.empty((0,3,phy_feature_width(models.channels.shape[1])),np.float32)
         for key, p in sorted(self.proposals.items()):
             rows = list(p['rows'])
             cores = sorted({row[1] for row in rows})
@@ -410,10 +415,10 @@ class NoveltyBank:
                 record['backfill_rejected_count'] = len(rows)-len(recovered)
                 recovery_batches.append(recovered)
                 if self.curation_basis is not None:
-                    from .session_phy_capture import project_observations
+                    from .session_phy_capture import project_observations, phy_feature_width
                     feature_batches.append(project_observations(
                         rows, recovered["sample_index"], self.curation_basis,
-                        min(16,models.channels.shape[1])))
+                        phy_feature_width(models.channels.shape[1])))
                 models.assigned[record['enrolled_unit']] += len(recovered)
             added += 1
         for row in audit:
@@ -514,7 +519,7 @@ class NoveltyBank:
             if self.backfill:
                 width = child['channels'].shape[0]
                 count = child['coordinates'].shape[0]
-                if (not 1 <= width <= 16 or not 1 <= count <= 64
+                if (not 1 <= width <= MAX_LOCAL_WIDTH or not 1 <= count <= 64
                         or child['coordinates'].shape != (count, 2)
                         or child['waveforms'].shape != (count, self.nt, width)
                         or child['reference'].shape != (self.nt, width)

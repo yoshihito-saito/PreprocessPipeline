@@ -46,3 +46,11 @@ ks4_settings: {}
 # read_buffer_mb: 64
 # prefetch_depth: 4
 # vram_limit_gb: 12.0         # CuPy pool budget; not a cap on all GPU allocations
+
+# Double-sided probes (chanMap zcoords/sidecoords), bounded mode only. A
+# template with fewer than same_face_min_channels contacts on its peak face
+# takes same-face contacts from its shank up to same_face_radius_um away.
+# Ignored for planar maps. They are pinned in the manifest, so changing them
+# needs a new output folder. See sorter/TeraSort/docs/three_d_geometry.md.
+# same_face_min_channels: 10  # 0 turns the extension off
+# same_face_radius_um: 150

@@ -39,6 +39,9 @@ def model_digest(model):
 
 def validate_probe(model, probe):
     channels = model['channels']
+    if np.asarray(model['positions']).shape[1:] != probe.geometry.shape[1:]:
+        raise ValueError('KS1 model and manifest disagree on 2-D/3-D geometry; depth-aware '
+                         'probes need a KS1 checkout that saves zcoords')
     if (np.any(channels >= probe.n_channels) or
             not np.isclose(float(model['sample_rate']), probe.sample_rate_hz, rtol=0, atol=1e-6) or
             not np.allclose(model['positions'], probe.geometry[channels], rtol=0, atol=1e-4) or
@@ -48,6 +51,10 @@ def validate_probe(model, probe):
 
 def local_models(model, probe):
     """Small physical templates for checkpoints and Phy; native factors fit spikes."""
+    from .session_geometry import ChannelNeighborhoods, is_depth_aware
+    if is_depth_aware(probe):
+        return _depth_local_models(model, probe, ChannelNeighborhoods(
+            probe, excluded_channels=probe.bad_channels))
     nf = len(model['mu']); width = min(16, len(model['channels']))
     waves = np.zeros((nf, 61, width), np.float32)
     contacts = np.empty((nf, width), np.int64)
@@ -59,6 +66,38 @@ def local_models(model, probe):
         # Native KS1 center is index 20; the common curation window uses 30.
         waves[unit,10:] = physical[:51,selected] * probe.gain_uv_per_count
     return LocalModels(waves, contacts, contacts[:,0], np.zeros(nf,np.int64))
+
+
+def _depth_local_models(model, probe, hoods):
+    """XYZ 75 um contacts plus energy-ranked same-face extras per KS1 template."""
+    nf = len(model['mu']); width = hoods.width
+    slot = {int(channel): index for index, channel in enumerate(model['channels'])}
+    waves = np.zeros((nf, 61, width), np.float32)
+    contacts = np.full((nf, width), -1, np.int64)
+    for unit in range(nf):
+        spatial = model['WrotInv'].T @ model['U'][:,unit,:]
+        physical = model['W'][:,unit,:] @ spatial.T * float(model['mu'][unit])
+        energy = np.zeros(probe.n_channels)
+        energy[model['channels']] = np.sum(physical.astype(np.float64)**2, axis=0)
+        anchor = int(model['channels'][int(np.argmax(np.max(np.abs(physical), axis=0)))])
+        row = hoods.unit_row(anchor, energy)
+        valid = row >= 0
+        if any(int(channel) not in slot for channel in row[valid]):
+            raise ValueError('KS1 template neighborhood includes an inactive contact')
+        contacts[unit] = row
+        selected = [slot[int(channel)] for channel in row[valid]]
+        waves[unit,10:,:len(selected)] = physical[:51,selected] * probe.gain_uv_per_count
+    return LocalModels(waves, contacts, contacts[:,0], np.zeros(nf,np.int64))
+
+
+def depth_capable_kilosort(source):
+    """True when the KS1 checkout whitens and drift-corrects with zcoords."""
+    try:
+        whitening = (Path(source)/'preProcess'/'whiteningLocal.m').read_text(encoding='utf-8')
+        shift = (Path(source)/'driftCorrection'/'shift_matrix.m').read_text(encoding='utf-8')
+    except OSError:
+        return False
+    return 'zc' in whitening.split('\n', 1)[0] and 'zcoords' in shift.split('\n', 1)[0]
 
 
 def learn_model(probe, day_id, root, kilosort_path, matlab, progress=None):
@@ -82,6 +121,10 @@ def learn_model(probe, day_id, root, kilosort_path, matlab, progress=None):
     if budget < 6:
         raise ValueError('Acquisition too wide for the bounded KS1 calibration budget')
     windows = select_calibration_windows(probe,day_id,window_seconds=budget/3,target_windows=3)
+    depth = probe.geometry.shape[1] == 3
+    if depth and not depth_capable_kilosort(source):
+        raise ValueError('This probe has Z coordinates; KS1 calibration needs a checkout whose '
+                         'whiteningLocal/shift_matrix use zcoords (3-D double-sided-probe support)')
     root.mkdir(parents=True,exist_ok=False)
     start = time.perf_counter()
     if progress:progress(dict(stage='calibration_start',probe_id=probe.probe_id,day_id=day_id))
@@ -96,10 +139,15 @@ def learn_model(probe, day_id, root, kilosort_path, matlab, progress=None):
             for path in (preview.path, preview.prefix, preview.suffix):
                 path.unlink()
     chanmap=root/'channels.mat'
-    savemat(chanmap,dict(chanMap=np.arange(1,probe.n_channels+1)[:,None],
+    fields=dict(chanMap=np.arange(1,probe.n_channels+1)[:,None],
         connected=np.isin(np.arange(probe.n_channels),active)[:,None],
         xcoords=probe.x_um[:,None],ycoords=probe.y_um[:,None],
-        kcoords=(probe.shank+1)[:,None],fs=probe.sample_rate_hz))
+        kcoords=(probe.shank+1)[:,None],fs=probe.sample_rate_hz)
+    if depth:
+        fields['zcoords']=probe.z_um[:,None]
+    if getattr(probe,'face',None) is not None:
+        fields['sidecoords']=probe.face[:,None].astype(np.float64)
+    savemat(chanmap,fields)
     quote=lambda p:"'"+Path(p).resolve().as_posix().replace("'","''")+"'"
     script=root/'learn.m'
     # Native learning state and preview size are fixed; no dense final pass.
@@ -119,7 +167,7 @@ rez=fitTemplates(rez,DATA,uproj);clear DATA uproj;
 model.ops=rez.ops;model.ops.chanMap={matlab_vector(active+1)}';
 model.W=gather_try(W);model.U=gather_try(U);model.mu=gather_try(mu);
 model.Wrot=gather_try(rez.Wrot);model.WrotInv=inv(model.Wrot)*rez.ops.scaleproc;
-model.xcoords=rez.xc;model.ycoords=rez.yc;model.temp=rez.temp;
+model.xcoords=rez.xc;model.ycoords=rez.yc;{'model.zcoords=rez.zc;' if depth else ''}model.temp=rez.temp;
 clear rez;rez=model;save({quote(root/'model.mat')},'rez','-v7.3');
 """,encoding='utf-8')
     subprocess.run([str(matlab),'-wait','-batch',f'run({quote(script)})'],cwd=root,check=True)
@@ -276,8 +324,12 @@ def run_ks1_session(manifest, output_root, *, kilosort_path, matlab=None,
                     basis=curation_basis(models)
                     channel_map=np.full((probe.n_channels,models.channels.shape[1]),-1,np.int64)
                     # Cache uses anchor-local geometry, not a template ID.
-                    from .candidates.waveforms import geometry_channel_map
-                    channel_map=geometry_channel_map(probe.geometry,probe.shank,75.,models.channels.shape[1],excluded_channels=probe.bad_channels)
+                    from .session_geometry import ChannelNeighborhoods, is_depth_aware
+                    if is_depth_aware(probe):
+                        channel_map=ChannelNeighborhoods(probe,excluded_channels=probe.bad_channels).table
+                    else:
+                        from .candidates.waveforms import geometry_channel_map
+                        channel_map=geometry_channel_map(probe.geometry,probe.shank,75.,models.channels.shape[1],excluded_channels=probe.bad_channels)
                 if writer is None:
                     partial=path.with_suffix('.h5.partial')
                     if resume and partial.exists():partial.unlink()

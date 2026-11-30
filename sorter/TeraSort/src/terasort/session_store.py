@@ -255,6 +255,8 @@ class ShardWriter:
         self.position = h.create_dataset("channel_positions_um",
                                          data=probe.geometry.astype(np.float32))
         self.shank = h.create_dataset("channel_shank", data=probe.shank.astype(np.int32))
+        if getattr(probe, "face", None) is not None:
+            h.create_dataset("channel_face", data=np.asarray(probe.face, np.int32))
         self.cache_rows = _dataset(h, "waveform_candidate_row", "<i8")
         self.template_link_map = (None if template_link_map is None else
                                   np.asarray(template_link_map, dtype=np.int64))
@@ -267,7 +269,9 @@ class ShardWriter:
         if phy_feature_basis is not None:
             from .session_phy_capture import validate_basis
             validate_basis(phy_feature_basis)
-            if not isinstance(phy_feature_width, int) or not 1 <= phy_feature_width <= 16:
+            from .session_phy_capture import PHY_FEATURE_MAX_WIDTH
+            if (not isinstance(phy_feature_width, int)
+                    or not 1 <= phy_feature_width <= PHY_FEATURE_MAX_WIDTH):
                 raise ValueError("Invalid Phy feature width")
             h.create_dataset("phy_feature_basis", data=phy_feature_basis)
             h.attrs["phy_feature_algorithm"] = "resident_preprocessed_temporal_pca3_v1"

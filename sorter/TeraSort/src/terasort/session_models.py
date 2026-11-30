@@ -11,7 +11,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .candidates.waveforms import geometry_channel_map
+from .session_geometry import ChannelNeighborhoods
 
 
 def validate_nt(nt):
@@ -61,8 +61,8 @@ class LocalModels:
         if (dense.ndim != 3 or (dense.shape[1] < 21 or dense.shape[1] % 2 != 1 or dense.shape[2] != probe.n_channels)
                 or not np.isfinite(dense).all()):
             raise ValueError("Seeds must be unit x odd nt samples x recording channel")
-        neighbor = geometry_channel_map(probe.geometry, probe.shank,
-                                        radius_um, width)
+        hoods = ChannelNeighborhoods(probe, radius_um=radius_um, flat_width=width)
+        neighbor = hoods.table
         waveforms = np.zeros((len(dense), dense.shape[1], neighbor.shape[1]), np.float32)
         channels = np.empty((len(dense), neighbor.shape[1]), np.int32)
         anchors = np.empty(len(dense), np.int32)
@@ -70,7 +70,8 @@ class LocalModels:
             anchor = int(np.argmax(np.max(np.abs(template), axis=0)))
             if not np.any(template):
                 raise ValueError("Zero calibration template")
-            contacts = neighbor[anchor]
+            # Dense seeds are full-probe estimates: rank same-face extras by energy.
+            contacts = hoods.unit_row(anchor, np.sum(template.astype(np.float64)**2, axis=0))
             local = np.zeros_like(waveforms[unit])
             valid = contacts >= 0
             local[:, valid] = template[:, contacts[valid]]

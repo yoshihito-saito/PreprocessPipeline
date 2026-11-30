@@ -13,8 +13,8 @@ import numpy as np
 import psutil
 
 from .candidates.detectors import numpy_detect
-from .candidates.waveforms import geometry_channel_map
 from .session_calibration import calibrate_day
+from .session_geometry import ChannelNeighborhoods, is_depth_aware
 from .session_links import build_cross_day_links
 from .session_manifest import load_session
 from .session_models import (LocalModels, match_residual_cpu,
@@ -26,6 +26,7 @@ from .session_novelty import (NoveltyBank, validate_tentative_retention,
 from .session_signal import (assess_quality, iter_cores, prefetch_cores,
                              preprocess)
 from .session_store import RunJournal, ShardWriter
+from .session_phy_capture import phy_feature_width
 from .session_timing import AdaptiveShiftRadius
 from .cuda_environment import configure_cupy_cache
 from .session_contact_policy import BAD_CONTACT_POLICY
@@ -72,6 +73,14 @@ def _day_models(probe, day_id, root, *, resume, preprocessor=None,
         models, description = calibrate_day(
             probe, day_id, preprocessor=preprocessor,
             template_estimator=calibration_estimator, exclude_bad_contacts=exclude_bad_contacts, nt=nt)
+    if is_depth_aware(probe):
+        from .session_geometry import neighborhood_summary_counts
+        hoods = ChannelNeighborhoods(
+            probe, excluded_channels=probe.bad_channels if exclude_bad_contacts else ())
+        summary = hoods.summarize(models.channels)
+        description.update(channel_neighborhoods=hoods.describe(),
+                           neighborhood_summary=neighborhood_summary_counts(summary),
+                           template_neighborhoods=summary)
     calibration.mkdir(parents=True, exist_ok=True)
     if path.exists() or partial.exists():
         raise FileExistsError(path)
@@ -111,8 +120,10 @@ def _configure_template_proposals(models, probe, radius_um):
     geometry = np.asarray(probe.geometry, dtype=np.float64)
     shank = np.asarray(probe.shank)
     anchors = np.asarray(models.anchors, dtype=np.int64)
+    # Depth-aware probes compete over full XYZ distance on the same shank.
     if (not np.isfinite(radius_um) or radius_um <= 0
-            or geometry.shape != (probe.n_channels, 2)
+            or geometry.ndim != 2 or geometry.shape[1] not in (2, 3)
+            or geometry.shape[0] != probe.n_channels
             or shank.shape != (probe.n_channels,)
             or np.any(anchors < 0) or np.any(anchors >= probe.n_channels)):
         raise ValueError("Invalid template proposal radius, probe geometry, or model anchors")
@@ -424,6 +435,12 @@ def run_session(manifest, output_root, *, backend="cuda", resume=False, nt=61,
         config['nt'] = nt
     if exclude_bad_contacts:
         config['bad_contact_neighborhoods'] = BAD_CONTACT_POLICY
+    depth_probes = {probe.probe_id: ChannelNeighborhoods(
+        probe, excluded_channels=probe.bad_channels if exclude_bad_contacts else ()).describe()
+        for probe in session.probes if is_depth_aware(probe)}
+    if depth_probes:
+        # Flat probes leave the configuration (and checkpoint digests) unchanged.
+        config['channel_neighborhoods'] = depth_probes
     if novelty != 'off' and novelty_denoising:
         config['novelty_algorithm'] = 'bounded_temporal_proposals_pca3_v2'
         config['novelty_features'] = 'seed_temporal_pca3_v1'
@@ -586,9 +603,8 @@ def run_session(manifest, output_root, *, backend="cuda", resume=False, nt=61,
         template_link_metadata = None
         matcher = None
         adaptive_shift = None
-        neighbor_map = geometry_channel_map(
-            probe.geometry, probe.shank, 75., 16,
-            excluded_channels=probe.bad_channels if exclude_bad_contacts else ())
+        neighbor_map = ChannelNeighborhoods(
+            probe, excluded_channels=probe.bad_channels if exclude_bad_contacts else ()).table
         halo = max(nt//2+1, int(round(probe.sample_rate_hz * halo_ms / 1000.)))
         probe_core_seconds = (recovery_core_samples[probe.probe_id] / probe.sample_rate_hz
                               if spatial_recovery else core_seconds)
@@ -703,7 +719,7 @@ def run_session(manifest, output_root, *, backend="cuda", resume=False, nt=61,
                 template_link_metadata=template_link_metadata,
                 export_amplitude_min=export_amplitude_min,
                 phy_feature_basis=phy_basis,
-                phy_feature_width=min(16,models.channels.shape[1]) if capture_phy_features else None)
+                phy_feature_width=phy_feature_width(models.channels.shape[1]) if capture_phy_features else None)
             shard_started = time.perf_counter()
             shard_bytes = 0
             shard_raw_bytes = 0

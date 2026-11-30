@@ -67,6 +67,13 @@ class Probe:
     n_channels_dat: int | None = None
     channel_map: tuple[int, ...] | None = None
     input_is_preprocessed: bool = False
+    # Optional physical depth (um) and face labels for double-sided shanks.
+    # z_um is None for flat probes, including an explicit all-zero Z, so flat
+    # geometry, records and checkpoints stay identical to earlier versions.
+    z_um: np.ndarray | None = None
+    face: np.ndarray | None = None
+    same_face_min_channels: int = 0
+    same_face_radius_um: float = 150.
 
     @property
     def source_n_channels(self):
@@ -87,7 +94,24 @@ class Probe:
 
     @property
     def geometry(self):
+        """(channels, 2) XY for flat probes; (channels, 3) XYZ with depth."""
+        if self.z_um is not None:
+            return np.column_stack((self.x_um, self.y_um, self.z_um))
         return np.column_stack((self.x_um, self.y_um))
+
+    @property
+    def unfolded_geometry(self):
+        """Phy/Kilosort4 two-dimensional view, (x + z, y)."""
+        if self.z_um is None:
+            return self.geometry
+        return np.column_stack((self.x_um + self.z_um, self.y_um))
+
+    def neighborhood_record(self):
+        if self.face is None:
+            return {}
+        return {"face": self.face.tolist(),
+                "neighborhood": {"same_face_min_channels": int(self.same_face_min_channels),
+                                 "same_face_radius_um": float(self.same_face_radius_um)}}
 
     def seed_for_day(self, day_id):
         return self.seed_templates_by_day.get(day_id, self.seed_templates)
@@ -119,6 +143,7 @@ class Session:
                 "gain_uv_per_count": probe.gain_uv_per_count,
                 "geometry": probe.geometry.tolist(),
                 "shank": probe.shank.tolist(),
+                **probe.neighborhood_record(),
                 "bad_channels": list(probe.bad_channels),
                 **({"n_channels_dat": probe.source_n_channels,
                     "channel_map": list(probe.channel_map)}
@@ -163,6 +188,19 @@ def load_session(path, *, verify_sources=True):
         geometry = item.get("geometry")
         if not isinstance(geometry, dict):
             raise ValueError("Probe geometry required")
+        disconnected = []
+        if "chanmap_mat" in geometry:
+            if set(geometry) != {"chanmap_mat"}:
+                raise ValueError("chanmap_mat cannot be combined with explicit geometry arrays")
+            name = geometry["chanmap_mat"]
+            if not isinstance(name, str) or not name:
+                raise ValueError("chanmap_mat must be a path")
+            chanmap = Path(name).expanduser()
+            if not chanmap.is_absolute():
+                chanmap = path.parent / chanmap
+            from .session_geometry import load_chanmap_geometry
+            geometry = load_chanmap_geometry(chanmap.resolve(strict=True))
+            disconnected = geometry.pop("bad_channels")
         x = np.asarray(geometry.get("x_um", []), dtype=np.float64)
         y = np.asarray(geometry.get("y_um", []), dtype=np.float64)
         shank = np.asarray(geometry.get("shank", []))
@@ -170,6 +208,36 @@ def load_session(path, *, verify_sources=True):
                 or shank.shape != x.shape or shank.dtype.kind not in "iu"
                 or not np.isfinite(x).all() or not np.isfinite(y).all()):
             raise ValueError("Finite x/y geometry and integer shank per channel required")
+        z = geometry.get("z_um")
+        if z is not None:
+            z = np.asarray(z, dtype=np.float64)
+            if z.shape != x.shape or not np.isfinite(z).all():
+                raise ValueError("z_um must be finite with one value per channel")
+            if not np.any(z):
+                z = None  # An all-zero Z is a flat probe.
+        face = geometry.get("face")
+        if face is not None:
+            face = np.asarray(face)
+            if face.shape != x.shape or face.dtype.kind not in "iu":
+                raise ValueError("face must be one integer label per channel")
+            face = face.astype(np.int64)
+        neighborhood = item.get("neighborhood", {})
+        if not isinstance(neighborhood, dict) or set(neighborhood) - {
+                "same_face_min_channels", "same_face_radius_um"}:
+            raise ValueError("neighborhood accepts same_face_min_channels and same_face_radius_um")
+        from .session_geometry import (DEFAULT_SAME_FACE_MIN_CHANNELS,
+                                       DEFAULT_SAME_FACE_RADIUS_UM, MAX_LOCAL_WIDTH)
+        same_face_min = neighborhood.get(
+            "same_face_min_channels", DEFAULT_SAME_FACE_MIN_CHANNELS if face is not None else 0)
+        same_face_radius = neighborhood.get("same_face_radius_um", DEFAULT_SAME_FACE_RADIUS_UM)
+        if (isinstance(same_face_min, bool) or not isinstance(same_face_min, int)
+                or not 0 <= same_face_min <= MAX_LOCAL_WIDTH):
+            raise ValueError(f"same_face_min_channels must be an integer 0-{MAX_LOCAL_WIDTH}")
+        if (isinstance(same_face_radius, bool) or not isinstance(same_face_radius, (int, float))
+                or not np.isfinite(same_face_radius) or same_face_radius < 0):
+            raise ValueError("same_face_radius_um must be finite and nonnegative")
+        if face is None and same_face_min:
+            raise ValueError("Same-face neighborhoods require geometry.face labels")
         n_channels = len(x)
         source_channels = _integer(item.get("n_channels_dat", n_channels), "n_channels_dat", 1)
         channel_map = item.get("channel_map")
@@ -192,6 +260,8 @@ def load_session(path, *, verify_sources=True):
                     or c < 0 or c >= n_channels for c in bad) or
                 len(set(bad)) != len(bad)):
             raise ValueError("bad_channels must be unique recording-channel indices")
+        # chanMap connected == 0 contacts join the declared bad contacts.
+        bad = sorted(set(bad) | set(disconnected)) if disconnected else bad
         source_items = item.get("segments")
         if not isinstance(source_items, list) or not source_items:
             raise ValueError("Probe needs one or more source segments")
@@ -278,5 +348,7 @@ def load_session(path, *, verify_sources=True):
                             tuple(segments), tuple(gaps), tuple(bad), seed,
                             seeds_by_day, preprocessing_id,
                             source_channels if channel_map is not None else None,
-                            channel_map, preprocessed))
+                            channel_map, preprocessed, z_um=z, face=face,
+                            same_face_min_channels=int(same_face_min),
+                            same_face_radius_um=float(same_face_radius)))
     return Session(session_id, tuple(probes), path)

@@ -31,6 +31,23 @@ def main(argv=None):
     ks1.add_argument('--matlab', type=Path, help='MATLAB executable for bounded calibration; auto-detected if omitted')
     ks1.add_argument('--model', type=Path, help='Optional existing native rez.mat or bounded model.npz, single probe/day only')
     ks1.add_argument('--resume', action='store_true')
+    make_manifest = sub.add_parser(
+        "session-manifest",
+        help="Write a session manifest from INT16 recordings and a Kilosort chanMap MAT (XYZ, faces, connected)")
+    make_manifest.add_argument("--recording", type=Path, action="append", required=True,
+                               help="Interleaved INT16 file; repeat in acquisition order")
+    make_manifest.add_argument("--chanmap", type=Path, required=True,
+                               help="chanMap MAT with xcoords/ycoords and optional zcoords, kcoords, probe_ids, sidecoords, connected")
+    make_manifest.add_argument("--sample-rate", type=float, required=True)
+    make_manifest.add_argument("--gain", type=float, required=True, help="Verified microvolts per ADC count")
+    make_manifest.add_argument("--output", type=Path, required=True, help="New manifest JSON path")
+    make_manifest.add_argument("--probe-id", default="probeA")
+    make_manifest.add_argument("--session-id", default="session")
+    make_manifest.add_argument("--day-id", default="day1")
+    make_manifest.add_argument("--same-face-min-channels", type=int,
+                               help="Minimum peak-face contacts on double-sided shanks (default 10; 0 disables)")
+    make_manifest.add_argument("--same-face-radius-um", type=float,
+                               help="Same-face search radius for the extension (default 150 um)")
     session = sub.add_parser(
         "session-sort", help="Experimental bounded multi-file session sorter")
     # Fixed chosen fitting policy; no additional end-user tuning switch.
@@ -229,6 +246,25 @@ def main(argv=None):
         result = generate_phy_features(args.folder)
         print(json.dumps(result, indent=2))
         return 0
+    if args.command == "session-manifest":
+        from .session_geometry import (ChannelNeighborhoods, build_chanmap_manifest,
+                                       is_depth_aware, neighborhood_summary_counts)
+        from .session_manifest import load_session
+        path = build_chanmap_manifest(
+            args.recording, args.chanmap, args.output, sample_rate_hz=args.sample_rate,
+            gain_uv_per_count=args.gain, probe_id=args.probe_id, session_id=args.session_id,
+            day_id=args.day_id, same_face_min_channels=args.same_face_min_channels,
+            same_face_radius_um=args.same_face_radius_um)
+        probe = load_session(path).probes[0]
+        hoods = ChannelNeighborhoods(probe, excluded_channels=probe.bad_channels)
+        active = np.setdiff1d(np.arange(probe.n_channels), probe.bad_channels)
+        summary = hoods.summarize(hoods.table[active]) if is_depth_aware(probe) else []
+        print(json.dumps(dict(manifest=str(path), channels=probe.n_channels,
+            active_channels=int(len(active)), bad_channels=list(probe.bad_channels),
+            geometry="xyz" if probe.geometry.shape[1] == 3 else "xy",
+            face_labels=probe.face is not None, neighborhoods=hoods.describe(),
+            active_channel_neighborhoods=neighborhood_summary_counts(summary)), indent=2))
+        return 0
     if args.command == "session-export":
         from .session_export import export_session
         result = export_session(args.source_root, args.output_root,
@@ -404,7 +440,8 @@ def main(argv=None):
         if not isinstance(probe_dict, dict):
             parser.error("--probe-json must contain a Kilosort probe dictionary")
         for key, dtype in (("chanMap", np.int32), ("xc", np.float32),
-                           ("yc", np.float32), ("kcoords", np.float32)):
+                           ("yc", np.float32), ("kcoords", np.float32),
+                           ("zc", np.float64), ("face", np.int64)):
             if key in probe_dict:
                 probe_dict[key] = np.asarray(probe_dict[key], dtype=dtype)
     filename = args.filename[0] if len(args.filename) == 1 else args.filename

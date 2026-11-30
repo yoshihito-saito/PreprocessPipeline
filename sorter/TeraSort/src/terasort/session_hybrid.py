@@ -9,7 +9,7 @@ from pathlib import Path
 import shutil
 
 from .session_manifest import load_session
-from .session_seed_learning import learn_seed_models
+from .session_seed_learning import kilosort_xyz_rule, learn_seed_models
 from .kilosort_settings import validate_seed_settings
 from .session_contact_policy import BAD_CONTACT_POLICY, recorded_contact_exclusion
 
@@ -133,7 +133,7 @@ def _remove_generated_partial(path, seed_root):
 def _verify_completed_seed(folder, *, probe_id, day_id, budget_seconds,
                            window_count, preprocessing_backend,
                            cuda_cluster_updates_enabled, exclude_bad_contacts=False, nt=61,
-                           ks4_settings=None, ks4_backend="deep_tiled"):
+                           ks4_settings=None, ks4_backend="deep_tiled", ks4_geometry=None):
     report_path = folder / "report.json"
     seed_path = folder / "seeds.npz"
     if not report_path.is_file() or not seed_path.is_file():
@@ -151,6 +151,8 @@ def _verify_completed_seed(folder, *, probe_id, day_id, budget_seconds,
         raise ValueError("KS4 seed settings/backend changed on resume")
     if report.get('nt', 61) != nt:
         raise ValueError('Seed waveform length differs from requested nt')
+    if report.get("ks4_geometry") != ks4_geometry:
+        raise ValueError("Seed Kilosort4 geometry rule differs; learn new seeds for this probe")
     if exclude_bad_contacts:
         expected['bad_contact_neighborhoods'] = BAD_CONTACT_POLICY
     if (any(report.get(key) != value for key, value in expected.items())
@@ -246,6 +248,13 @@ def prepare_hybrid_manifest(source_manifest, output_root, *, resume=False,
         probe = by_id[item["probe_id"]]
         for segment_json, segment in zip(item["segments"], probe.segments):
             segment_json["path"] = str(segment.path)
+        geometry = item.get("geometry")
+        if isinstance(geometry, dict) and "chanmap_mat" in geometry:
+            # The generated manifest lives in the seed root; keep the MAT reachable.
+            chanmap = Path(geometry["chanmap_mat"]).expanduser()
+            if not chanmap.is_absolute():
+                chanmap = source_path.parent / chanmap
+            geometry["chanmap_mat"] = str(chanmap.resolve(strict=True))
         if probe.seed_templates is not None:
             item["seed_templates"] = str(probe.seed_templates)
         mapping = {day: str(path)
@@ -261,7 +270,8 @@ def prepare_hybrid_manifest(source_manifest, output_root, *, resume=False,
                     preprocessing_backend=preprocessing_backend,
                     cuda_cluster_updates_enabled=cuda_cluster_updates_enabled,
                     exclude_bad_contacts=exclude_bad_contacts, nt=nt,
-                    ks4_settings=ks4_settings, ks4_backend=ks4_backend)
+                    ks4_settings=ks4_settings, ks4_backend=ks4_backend,
+                    ks4_geometry=kilosort_xyz_rule(probe))
             else:
                 partial = seeds / ".partial" / probe.probe_id / day_id
                 partial.parent.mkdir(parents=True, exist_ok=True)
@@ -286,7 +296,8 @@ def prepare_hybrid_manifest(source_manifest, output_root, *, resume=False,
                     preprocessing_backend=preprocessing_backend,
                     cuda_cluster_updates_enabled=cuda_cluster_updates_enabled,
                     exclude_bad_contacts=exclude_bad_contacts, nt=nt,
-                    ks4_settings=ks4_settings, ks4_backend=ks4_backend)
+                    ks4_settings=ks4_settings, ks4_backend=ks4_backend,
+                    ks4_geometry=kilosort_xyz_rule(probe))
             mapping[day_id] = str(seed_path)
             item["seed_preprocessing_id"] = probe.preprocessing_id
         if mapping:

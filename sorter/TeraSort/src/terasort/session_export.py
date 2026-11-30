@@ -294,7 +294,7 @@ def _export_group(folder, probe, day, items, segments, run, progress):
                 validate_basis(basis)
                 shape_pc = h["spike_features"].shape
                 if (len(shape_pc)!=3 or shape_pc[:2]!=(len(h["spikes"]),3)
-                        or not 1<=shape_pc[2]<=16 or h["spike_features"].dtype!=np.float32):
+                        or not 1<=shape_pc[2]<=32 or h["spike_features"].dtype!=np.float32):
                     raise ValueError("Invalid measured Phy feature payload")
                 if feature_basis is not None and (not np.array_equal(feature_basis,basis)
                         or feature_width!=shape_pc[2]):
@@ -373,10 +373,19 @@ def _export_group(folder, probe, day, items, segments, run, progress):
         raise ValueError('Novelty recovery lies outside completed source coverage')
     last_waveforms = None
     bases = np.cumsum([0] + [s["n_samples"] for s in segments[:-1]], dtype=np.int64)
-    geometry = np.asarray(probe["geometry"], np.float32)
+    physical = np.asarray(probe["geometry"], np.float32)
+    if physical.ndim != 2 or physical.shape[1] not in (2, 3):
+        raise ValueError("Invalid recorded probe geometry")
+    # Phy's channel map is two-dimensional. Depth-aware probes use the
+    # unfolded (x + z, y) view there and keep physical XYZ in *_3d.npy.
+    from .session_geometry import unfolded_geometry
+    geometry = unfolded_geometry(physical).astype(np.float32)
+    depth = physical.shape[1] == 3
     specs = {"spike_times": ("<i8", (count,)), "spike_times_session": ("<i8", (count,)),
              "spike_templates": ("<i4", (count,)), "spike_clusters": ("<i4", (count,)),
              "amplitudes": ("<f4", (count,)), "spike_positions": ("<f4", (count, 2))}
+    if depth:
+        specs["spike_positions_3d"] = ("<f4", (count, 3))
     if have_features:
         specs["pc_features"] = ("<f4",(count,3,feature_width))
     gain_for_features = float(probe["gain_uv_per_count"])
@@ -426,6 +435,8 @@ def _export_group(folder, probe, day, items, segments, run, progress):
                             "spike_templates": units, "spike_clusters": cluster_map[units],
                             "amplitudes": rows["fitted_amplitude"], "spike_positions": geometry[contacts]}.items():
                         writers[name].write(values)
+                    if depth:
+                        writers["spike_positions_3d"].write(physical[contacts])
                     if have_features:
                         # Carry measured PCs through the same bounded sort.
                         # Avoid very large, scattered HDF5 fancy-index reads.
@@ -458,6 +469,10 @@ def _export_group(folder, probe, day, items, segments, run, progress):
     np.save(folder / "channel_map.npy", np.asarray(probe.get("channel_map", np.arange(nchan)), dtype=np.int32))
     np.save(folder / "channel_positions.npy", geometry)
     np.save(folder / "channel_shanks.npy", np.asarray(probe["shank"], np.int32))
+    if depth:
+        np.save(folder / "channel_positions_3d.npy", physical)
+    if probe.get("face") is not None:
+        _neighborhood_files(folder, probe, run, channels, cluster_map)
     _identity(folder / "whitening_mat.npy", nchan)
     _identity(folder / "whitening_mat_inv.npy", nchan)
     params = {"dat_path": [Path(s["path"]).as_posix() for s in segments],
@@ -482,10 +497,52 @@ def _export_group(folder, probe, day, items, segments, run, progress):
         "No fabricated contamination/good-unit labels. All clusters are unsorted.\n" +
         "spike_times.npy uses concatenated source-file samples; spike_times_session.npy preserves the session clock.\n"
         "Novelty recovery rows are merged into source order; prior assignment shards remain immutable.\n"
-        "No cross-day identity merges. Raw voltage files remain at their original paths.\n", encoding="utf-8")
+        "No cross-day identity merges. Raw voltage files remain at their original paths.\n"
+        + ("channel_positions.npy/spike_positions.npy: unfolded (x + z, y) Phy view; "
+           "channel_positions_3d.npy/spike_positions_3d.npy: physical XYZ in um.\n" if depth else "")
+        + ("channel_faces.npy, template_neighborhoods.tsv and cluster_same_face_channels.tsv "
+           "record face labels and each template's actual same-face channel count.\n"
+           if probe.get("face") is not None else ""), encoding="utf-8")
     return {"probe_id": probe["probe_id"], "day_id": day, "spikes": count,
             "templates": n_templates, "clusters": len(group_ids), "shards": len(items),
             "pc_features_exported": have_features}
+
+
+def _neighborhood_files(folder, probe, run, channels, cluster_map):
+    """Face labels and the actual per-template same-face channel counts."""
+    from .session_contact_policy import recorded_contact_exclusion
+    from .session_geometry import ChannelNeighborhoods, probe_from_record
+    view = probe_from_record(probe)
+    np.save(folder / "channel_faces.npy", view.face.astype(np.int32))
+    excluded = view.bad_channels if recorded_contact_exclusion(run["config"]) else ()
+    summary = ChannelNeighborhoods(view, excluded_channels=excluded).summarize(channels)
+    # Channel IDs index Phy's channel_map rows; binary IDs are the source columns.
+    binary = np.asarray(probe.get("channel_map", np.arange(len(view.face))), np.int64)
+    columns = ["template_id", "cluster_id", "anchor_channel", "anchor_binary_channel", "shank",
+               "face", "n_channels", "same_face_channels", "opposite_face_channels",
+               "same_face_target", "reached_target", "same_face_available", "channel_ids",
+               "binary_channel_ids", "channel_faces"]
+    lines = ["\t".join(columns)]
+    for template, (item, row) in enumerate(zip(summary, channels)):
+        valid = row[row >= 0]
+        values = [template, int(cluster_map[template]), item["anchor"], int(binary[item["anchor"]]),
+                  item["shank"], item["face"], item["n_channels"], item["same_face_channels"],
+                  item["opposite_face_channels"], item.get("same_face_target", ""),
+                  int(item["reached_target"]) if "reached_target" in item else "",
+                  item.get("same_face_available", ""),
+                  ",".join(map(str, valid.tolist())),
+                  ",".join(map(str, binary[valid].tolist())),
+                  ",".join(str(int(view.face[c])) for c in valid)]
+        lines.append("\t".join(map(str, values)))
+    (folder / "template_neighborhoods.tsv").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    # Phy shows cluster_*.tsv columns; linked clusters report their weakest template.
+    lowest = {}
+    for template, item in enumerate(summary):
+        cluster = int(cluster_map[template])
+        lowest[cluster] = min(lowest.get(cluster, 10**9), item["same_face_channels"])
+    (folder / "cluster_same_face_channels.tsv").write_text(
+        "cluster_id\tsame_face_channels\n" +
+        "".join(f"{cluster}\t{lowest[cluster]}\n" for cluster in sorted(lowest)), encoding="utf-8")
 
 
 def _template_files(folder, templates, channels, nchan):
