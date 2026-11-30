@@ -21,6 +21,7 @@ from .config_model import (
     PipelineGuiSettings,
     REPO_ROOT,
     RunMode,
+    _xml_metadata_from_path,
     postprocess_output_folder_for_sorting,
 )
 
@@ -221,6 +222,93 @@ def _local_cmr_check(settings: PipelineGuiSettings, *, apply_preprocess: bool | 
     )
 
 
+def _terasort_checks(
+    settings: PipelineGuiSettings, chanmap_path: Path | None,
+    sorter_path: Path | None, sorter_config: Path | None,
+) -> list[CheckResult]:
+    """Waveform length and 3-D neighborhood preview for the TeraSort route."""
+    from src.preprocess.channel_layout import load_channel_layout
+    from src.preprocess.sorter_runner import _load_params
+    from src.preprocess.terasort_runner import (
+        normalize_terasort_config, terasort_geometry, terasort_neighborhood_summary,
+    )
+
+    if sorter_config is None or not sorter_config.is_file():
+        return []
+    try:
+        params = normalize_terasort_config(_load_params(sorter_config))
+    except (OSError, ValueError, TypeError) as exc:
+        return [CheckResult("TeraSort config", "error", str(exc))]
+    checks: list[CheckResult] = []
+    mode = params["mode"]
+    try:
+        sampling_frequency, num_channels = _xml_metadata_from_path(settings.resolved_xml_path())
+    except Exception:
+        sampling_frequency, num_channels = None, None
+    nt = int(params.get("nt", 61))
+    if sampling_frequency:
+        duration_ms = 1000.0 * nt / sampling_frequency
+        suggested = int(round(sampling_frequency * 0.002)) // 2 * 2 + 1
+        if 1.8 <= duration_ms <= 2.3:
+            checks.append(CheckResult("TeraSort nt", "ok", f"nt={nt} spans {duration_ms:.2f} ms at {sampling_frequency:g} Hz"))
+        else:
+            checks.append(CheckResult(
+                "TeraSort nt", "warn",
+                f"nt={nt} spans {duration_ms:.2f} ms at {sampling_frequency:g} Hz; "
+                f"nt={suggested} gives about 2 ms"))
+    if chanmap_path is None or not chanmap_path.exists():
+        return checks
+    try:
+        raw = loadmat(chanmap_path, simplify_cells=True)
+        ids = np.asarray(raw["chanMap0ind"] if "chanMap0ind" in raw else np.asarray(raw["chanMap"]) - 1).reshape(-1)
+        layout = load_channel_layout(chanmap_path, int(num_channels or (ids.max() + 1)))
+        device_ch = np.asarray(layout["chanMap0ind"]).reshape(-1).astype(int)
+        rejected = set(settings.preprocess.reject_channels)
+        if str(np.asarray(layout.get("recording_format", "")).reshape(-1)[0]) != "wildx_np":
+            rejected.update(settings.xml_excluded_channels(device_ch.tolist()))
+        active = sorted(int(ch) for ch, on in zip(device_ch, layout["connected"]) if on and int(ch) not in rejected)
+        if not active:
+            return checks
+        neighborhood = {key: params[key] for key in ("same_face_min_channels", "same_face_radius_um") if key in params}
+        geometry = terasort_geometry(layout, active, neighborhood)
+    except (KeyError, OSError, ValueError, TypeError, IndexError) as exc:
+        checks.append(CheckResult("TeraSort geometry", "error", f"could not build TeraSort geometry: {exc}"))
+        return checks
+    probe_geometry = geometry["geometry"]
+    if "z_um" not in probe_geometry and "face" not in probe_geometry:
+        checks.append(CheckResult("TeraSort geometry", "ok", f"planar XY, {len(active)} active channels"))
+        return checks
+    faces = len(set(probe_geometry.get("face", [])))
+    described = f"3-D XYZ, {len(active)} active channels" + (f", {faces} face labels" if faces else "")
+    if mode == "kilosort4":
+        level = "warn" if params["ks4_backend"] == "cublas" else "ok"
+        note = ("; the cuBLAS backend has not been validated with 3-D geometry" if level == "warn" else "")
+        checks.append(CheckResult(
+            "TeraSort geometry", level,
+            f"{described}; Kilosort4 4.1.7 runs with TeraSort's XYZ patch{note}"))
+        return checks
+    try:
+        summary = terasort_neighborhood_summary(
+            geometry, sorter_path if sorter_path is not None and sorter_path.is_dir() else None)
+    except ValueError as exc:
+        checks.append(CheckResult("TeraSort neighborhoods", "error", str(exc)))
+        return checks
+    except Exception as exc:  # The preview must not block an otherwise valid run.
+        checks.append(CheckResult("TeraSort neighborhoods", "warn", f"{described}; preview unavailable: {exc}"))
+        return checks
+    if summary is None:
+        checks.append(CheckResult("TeraSort neighborhoods", "ok", f"{described}; preview needs the TeraSort source folder"))
+        return checks
+    detail = f"{described}; neighborhood width {summary['width']} of 32"
+    if "same_face_min_channels" in summary:
+        detail += (
+            f"; {summary.get('reached_same_face_target', 0)} of {summary.get('double_sided_templates', 0)} "
+            f"double-sided contacts reach {summary['same_face_min_channels']} same-face sites within "
+            f"{summary['same_face_radius_um']:g} um")
+    checks.append(CheckResult("TeraSort neighborhoods", "ok", detail))
+    return checks
+
+
 def run_preflight(settings: PipelineGuiSettings, mode: RunMode) -> list[CheckResult]:
     checks: list[CheckResult] = []
     basepath = settings.basepath_path
@@ -282,8 +370,8 @@ def run_preflight(settings: PipelineGuiSettings, mode: RunMode) -> list[CheckRes
                                           f"{incomplete} incomplete saved prefixes; {unknown_identity} epochs lack confirmed probe identity. "
                                           "Nominal gain only; ADC calibration and AP/PC/LFP synchronization are unverified."))
                 pp = settings.preprocess
-                if pp.run_sorter and str(pp.sorter).lower() != "kilosort4":
-                    checks.append(CheckResult("NP sorter", "error", "Select kilosort4; NP uses independent probe partitions"))
+                if pp.run_sorter and str(pp.sorter).lower() not in {"kilosort4", "terasort"}:
+                    checks.append(CheckResult("NP sorter", "error", "Select kilosort4 or terasort; NP uses independent probe partitions"))
                 if pp.remove_ttl_artifacts or pp.remove_highamp_artifacts:
                     checks.append(CheckResult("NP artifact interpolation", "error", "Disable artifact removal for this NP route"))
                 if settings.preprocess.analog_inputs or settings.preprocess.digital_inputs:
@@ -398,8 +486,10 @@ def run_preflight(settings: PipelineGuiSettings, mode: RunMode) -> list[CheckRes
         if sorter and sorter.lower() != "disabled":
             sorter_path = _repo_relative_path(settings.preprocess.sorter_path)
             sorter_config = _repo_relative_path(settings.preprocess.sorter_config_path)
-            checks.append(_check_path("Sorter path", sorter_path, must_be_dir=True))
+            checks.append(_check_path("Sorter path", sorter_path, must_be_dir=sorter.lower() != "terasort"))
             checks.append(_check_path("Sorter config", sorter_config))
+            if sorter.lower() == "terasort":
+                checks.extend(_terasort_checks(settings, chanmap_path, sorter_path, sorter_config))
             if "kilosort" in sorter.lower() and sorter.lower() != "kilosort4":
                 matlab_text = (
                     settings.execution.matlab_path or settings.preprocess.matlab_path

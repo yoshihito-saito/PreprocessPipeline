@@ -232,6 +232,9 @@ def test_phy_export_projects_3d_only_in_display_file(tmp_path: Path, monkeypatch
     )
     np.testing.assert_array_equal(np.load(output_folder / "channel_positions.npy"), [[0, 0], [10, 0], [20, 20]])
     np.testing.assert_array_equal(recording.get_channel_locations(axes="xyz"), [[0, 0, 0], [0, 0, 10], [20, 20, 0]])
+    exported = np.load(output_folder / "channel_map.npy")
+    np.testing.assert_array_equal(np.load(output_folder / "channel_positions_3d.npy"),
+                                  np.asarray([[0, 0, 0], [0, 0, 10], [20, 20, 0]])[exported])
 
 
 def test_3d_map_rejects_missing_depth_entries(tmp_path: Path) -> None:
