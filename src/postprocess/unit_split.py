@@ -9,7 +9,8 @@ from joblib import Parallel, delayed, effective_n_jobs
 from threadpoolctl import threadpool_limits
 
 
-def _read_waveform_requests(rec, requests, nb, na, *, max_chunk_samples=65536, log=None):
+def _read_waveform_requests(rec, requests, nb, na, *, max_chunk_samples=65536, log=None,
+                            return_in_uV=True):
     """Read many spike sets' waveforms in one forward pass over the recording.
 
     Parameters
@@ -25,6 +26,8 @@ def _read_waveform_requests(rec, requests, nb, na, *, max_chunk_samples=65536, l
         Maximum contiguous recording read, or one waveform if that is longer.
     log : callable, optional
         Called with a short progress message about every 10% of spikes.
+    return_in_uV : bool, default True
+        Passed to ``get_traces``; False returns raw sample values as float32.
 
     Returns
     -------
@@ -69,7 +72,7 @@ def _read_waveform_requests(rec, requests, nb, na, *, max_chunk_samples=65536, l
         end = int(frames[stop - 1]) + na
         try:
             chunk = rec.get_traces(start_frame=start, end_frame=end,
-                                   channel_ids=union_ids, return_in_uV=True)
+                                   channel_ids=union_ids, return_in_uV=return_in_uV)
         except Exception:
             chunk = None
         if chunk is not None:

@@ -29,6 +29,7 @@ from .unit_classify import mark_noise_clusters_from_metrics
 from .unit_split import autosplit_outliers_pca
 from .principal_components import compute_principal_components
 from .fast_features import compute_spike_amplitudes, write_phy_pc_features
+from .waveform_reuse import compute_waveforms, stored_waveform_source
 
 from ..preprocess.metafile import PreprocessConfig, PreprocessResult
 from ..preprocess.recording import (
@@ -721,12 +722,15 @@ def _compute_final_features(
     analyzer, *, n_components: int, pc_mode: str, job_kwargs: dict,
     include_locations: bool = True,
     include_spike_locations: bool = True,
+    waveform_source=None,
 ) -> None:
     """Compute features for quality metrics and Phy export.
 
     Spike amplitudes come from the stored waveforms rather than another pass
     over the recording. ``include_spike_locations`` adds per-spike locations,
     which need their own pass and are only used by the drift metric.
+    ``waveform_source`` (a ``StoredWaveformSource``) lets the waveforms be
+    copied from an earlier stage instead of extracted from the recording.
     """
     features = {
         "random_spikes": {"method": "all"},
@@ -741,6 +745,10 @@ def _compute_final_features(
         features["unit_locations"] = {}
         if include_spike_locations:
             features["spike_locations"] = {}
+    if waveform_source is not None:
+        analyzer.compute("random_spikes", **features.pop("random_spikes"))
+        features.pop("waveforms")
+        compute_waveforms(analyzer, source=waveform_source, job_kwargs=job_kwargs)
     analyzer.compute(features, **job_kwargs)
     compute_spike_amplitudes(analyzer, job_kwargs=job_kwargs)
     compute_principal_components(analyzer, n_components=n_components, mode=pc_mode, job_kwargs=job_kwargs)
@@ -1567,6 +1575,9 @@ def _run_postprocess_single_session_impl(
             _log("skip merge (no mergeable groups)")
             analyzer_merged = analyzer
 
+        # The final stage copies its waveforms from this stage's stored ones;
+        # keep only their location and spike index, not the analyzer.
+        main_waveforms = stored_waveform_source(analyzer) if config.reuse_stage_waveforms else None
         # Merge arrays have already been persisted. Release the original stage
         # and replace merged heap copies before allocating per-unit PCA work.
         _intermediate_analyzers.clear()
@@ -1613,6 +1624,7 @@ def _run_postprocess_single_session_impl(
             job_kwargs=config.job_kwargs,
             include_locations=not has_3d_contacts,
             include_spike_locations=_spike_locations_needed(config),
+            waveform_source=main_waveforms,
         )
         if config.analyzer_format == "binary_folder" and analyzer_cache_root is not None:
             identity_path = analyzer_cache_root / "split" / "pipeline_input_identity.json"
