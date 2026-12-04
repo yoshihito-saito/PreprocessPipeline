@@ -28,6 +28,7 @@ from spikeinterface.exporters import export_to_phy
 from .unit_classify import mark_noise_clusters_from_metrics
 from .unit_split import autosplit_outliers_pca
 from .principal_components import compute_principal_components
+from .fast_features import compute_spike_amplitudes, write_phy_pc_features
 
 from ..preprocess.metafile import PreprocessConfig, PreprocessResult
 from ..preprocess.recording import (
@@ -719,22 +720,35 @@ def _compute_merge_split_features(
 def _compute_final_features(
     analyzer, *, n_components: int, pc_mode: str, job_kwargs: dict,
     include_locations: bool = True,
+    include_spike_locations: bool = True,
 ) -> None:
-    """Compute features for quality metrics and Phy export."""
+    """Compute features for quality metrics and Phy export.
+
+    Spike amplitudes come from the stored waveforms rather than another pass
+    over the recording. ``include_spike_locations`` adds per-spike locations,
+    which need their own pass and are only used by the drift metric.
+    """
     features = {
         "random_spikes": {"method": "all"},
         "waveforms": {},
         "templates": {},
         "noise_levels": {},
-        "spike_amplitudes": {},
         "template_metrics": {},
         "template_similarity": {},
         "correlograms": {},
     }
     if include_locations:
-        features.update({"spike_locations": {}, "unit_locations": {}})
+        features["unit_locations"] = {}
+        if include_spike_locations:
+            features["spike_locations"] = {}
     analyzer.compute(features, **job_kwargs)
+    compute_spike_amplitudes(analyzer, job_kwargs=job_kwargs)
     compute_principal_components(analyzer, n_components=n_components, mode=pc_mode, job_kwargs=job_kwargs)
+
+
+def _spike_locations_needed(config: PostprocessConfig) -> bool:
+    """Per-spike locations feed only the drift metric or a kept analyzer cache."""
+    return "drift" in config.metric_names or not config.delete_analyzer_cache
 
 
 def _merge_template_metrics_into_metrics_df(
@@ -1158,7 +1172,8 @@ def _export_phy_to_output_folder(
     export_to_phy(
         sorting_analyzer=sorting_analyzer,
         output_folder=phy_export_tmp,
-        compute_pc_features=True,
+        # PC features are written below from the stored waveforms.
+        compute_pc_features=False,
         compute_amplitudes=True,
         copy_binary=copy_binary,
         remove_if_exists=False,
@@ -1170,6 +1185,7 @@ def _export_phy_to_output_folder(
         verbose=True,
         **job_kwargs,
     )
+    write_phy_pc_features(sorting_analyzer, phy_export_tmp, job_kwargs)
     physical = analysis_channel_locations(sorting_analyzer.recording)
     if physical.shape[1] == 3:
         # Phy accepts a flat channel map; keep this projection confined to its
@@ -1596,6 +1612,7 @@ def _run_postprocess_single_session_impl(
             pc_mode=config.pc_mode,
             job_kwargs=config.job_kwargs,
             include_locations=not has_3d_contacts,
+            include_spike_locations=_spike_locations_needed(config),
         )
         if config.analyzer_format == "binary_folder" and analyzer_cache_root is not None:
             identity_path = analyzer_cache_root / "split" / "pipeline_input_identity.json"
