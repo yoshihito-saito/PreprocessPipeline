@@ -13,17 +13,65 @@ from threadpoolctl import threadpool_limits
 from tqdm.auto import tqdm
 
 
+def _available_memory_bytes() -> int | None:
+    """MemAvailable from /proc/meminfo, or None where it cannot be read."""
+    try:
+        with open("/proc/meminfo", encoding="ascii") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) * 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
+def _load_into_memory(array, max_fraction: float, chunk_bytes: int = 256 * 1024**2):
+    """Copy a memory-mapped array into RAM with sequential reads, if it fits.
+
+    Returns the in-memory copy, or None when ``array`` is not a memmap or would
+    take more than ``max_fraction`` of the currently available memory.
+    """
+    if not isinstance(array, np.memmap) or max_fraction <= 0:
+        return None
+    available = _available_memory_bytes()
+    if available is None or array.nbytes > max_fraction * available:
+        return None
+    loaded = np.empty(array.shape, dtype=array.dtype)
+    rows = max(1, chunk_bytes // max(1, array[0:1].nbytes)) if len(array) else 1
+    for start in range(0, len(array), rows):
+        loaded[start:start + rows] = array[start:start + rows]
+    return loaded
+
+
 class _BoundedGlobalPrincipalComponents(ComputePrincipalComponents):
     # Input-buffer budget, not a bound on the entire analyzer or SVD workspace.
     _batch_bytes = 64 * 1024**2
+    # Fitting gathers each unit's spikes from across the waveform file. When the
+    # file is memory-mapped and fits in this fraction of available memory, read
+    # it into RAM once, in order, instead of seeking per unit. Same data, same
+    # batches, same order: the model and projections are unchanged.
+    _preload_fraction = 0.5
 
     def _run(self, verbose=False, **job_kwargs):
         jobs = fix_job_kwargs(job_kwargs)
         self.run_info["pipeline_pca_implementation"] = "bounded_global_v1"
         self.run_info["pipeline_pca_batch_bytes"] = self._batch_bytes
         print(f"[postprocess] global PCA input batches: at most {self._batch_bytes / 1024**2:g} MiB", flush=True)
-        with threadpool_limits(limits=jobs["max_threads_per_worker"], user_api="blas"):
-            super()._run(verbose=verbose, **jobs)
+        waveforms_ext = self.sorting_analyzer.get_extension("waveforms")
+        mapped = waveforms_ext.data["waveforms"]
+        loaded = _load_into_memory(mapped, self._preload_fraction)
+        self.run_info["pipeline_pca_waveforms_in_memory"] = loaded is not None
+        if loaded is not None:
+            print(f"[postprocess] PCA reads waveforms from memory ({loaded.nbytes / 1024**3:.2f} GiB)", flush=True)
+            waveforms_ext.data["waveforms"] = loaded
+        try:
+            with threadpool_limits(limits=jobs["max_threads_per_worker"], user_api="blas"):
+                super()._run(verbose=verbose, **jobs)
+        finally:
+            if loaded is not None:
+                # Keep the extension on its file-backed array, and free the copy.
+                waveforms_ext.data["waveforms"] = mapped
+                del loaded
 
     def _channel_count(self, unit_id):
         sparsity = self.sorting_analyzer.sparsity

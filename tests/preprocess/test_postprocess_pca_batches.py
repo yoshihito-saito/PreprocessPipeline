@@ -121,3 +121,52 @@ def test_other_pca_modes_use_native_extension(mode):
                                        job_kwargs={"n_jobs": 1, "progress_bar": False})
     assert type(ext) is ComputePrincipalComponents
 
+
+
+def _fit(analyzer, preload_fraction):
+    ext = _BoundedGlobalPrincipalComponents(analyzer)
+    ext._preload_fraction = preload_fraction
+    ext.set_params(n_components=3, mode="by_channel_global")
+    ext.run(progress_bar=False)
+    return ext
+
+
+def test_memory_loaded_waveforms_give_the_same_pca(tmp_path, capsys):
+    analyzer = make_analyzer(tmp_path / "analyzer")
+    waveforms = analyzer.get_extension("waveforms").data["waveforms"]
+    assert isinstance(waveforms, np.memmap)
+    from_file = _fit(analyzer, preload_fraction=0)
+    assert "from memory" not in capsys.readouterr().out
+    in_memory = _fit(analyzer, preload_fraction=0.5)
+    assert "PCA reads waveforms from memory" in capsys.readouterr().out
+    assert in_memory.run_info["pipeline_pca_waveforms_in_memory"] is True
+    assert from_file.run_info["pipeline_pca_waveforms_in_memory"] is False
+    for name in ("components_", "singular_values_", "mean_", "var_", "explained_variance_"):
+        np.testing.assert_array_equal(getattr(in_memory.get_pca_model(), name),
+                                      getattr(from_file.get_pca_model(), name))
+    np.testing.assert_array_equal(in_memory.get_data(), from_file.get_data())
+    # The extension keeps its file-backed array once the fit is done.
+    assert analyzer.get_extension("waveforms").data["waveforms"] is waveforms
+
+
+def test_waveforms_stay_on_disk_without_enough_memory(tmp_path, monkeypatch):
+    import src.postprocess.principal_components as pcs
+
+    analyzer = make_analyzer(tmp_path / "analyzer")
+    nbytes = analyzer.get_extension("waveforms").data["waveforms"].nbytes
+    monkeypatch.setattr(pcs, "_available_memory_bytes", lambda: nbytes)  # needs twice the size
+    assert _fit(analyzer, preload_fraction=0.5).run_info["pipeline_pca_waveforms_in_memory"] is False
+    monkeypatch.setattr(pcs, "_available_memory_bytes", lambda: None)
+    assert _fit(analyzer, preload_fraction=0.5).run_info["pipeline_pca_waveforms_in_memory"] is False
+
+
+def test_chunked_load_copies_the_whole_array(tmp_path):
+    import src.postprocess.principal_components as pcs
+
+    data = np.arange(7 * 5 * 3, dtype="float32").reshape(7, 5, 3)
+    np.save(tmp_path / "a.npy", data)
+    mapped = np.load(tmp_path / "a.npy", mmap_mode="r")
+    loaded = pcs._load_into_memory(mapped, 1.0, chunk_bytes=100)
+    assert not isinstance(loaded, np.memmap)
+    np.testing.assert_array_equal(loaded, data)
+    assert pcs._load_into_memory(data, 1.0) is None  # already in memory
