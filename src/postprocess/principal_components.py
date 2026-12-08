@@ -14,7 +14,20 @@ from tqdm.auto import tqdm
 
 
 def _available_memory_bytes() -> int | None:
-    """MemAvailable from /proc/meminfo, or None where it cannot be read."""
+    """Available memory in bytes, or None where it cannot be read.
+
+    Uses psutil when it is installed (any platform), else MemAvailable from
+    /proc/meminfo (Linux).
+    """
+    try:
+        import psutil
+    except ImportError:
+        pass
+    else:
+        try:
+            return int(psutil.virtual_memory().available)
+        except (OSError, AttributeError, RuntimeError):
+            pass
     try:
         with open("/proc/meminfo", encoding="ascii") as f:
             for line in f:

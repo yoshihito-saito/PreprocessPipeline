@@ -131,7 +131,11 @@ def _fit(analyzer, preload_fraction):
     return ext
 
 
-def test_memory_loaded_waveforms_give_the_same_pca(tmp_path, capsys):
+def test_memory_loaded_waveforms_give_the_same_pca(tmp_path, capsys, monkeypatch):
+    import src.postprocess.principal_components as pcs
+
+    # Independent of the platform and of the machine's free memory.
+    monkeypatch.setattr(pcs, "_available_memory_bytes", lambda: 1024**3)
     analyzer = make_analyzer(tmp_path / "analyzer")
     waveforms = analyzer.get_extension("waveforms").data["waveforms"]
     assert isinstance(waveforms, np.memmap)
@@ -160,9 +164,10 @@ def test_waveforms_stay_on_disk_without_enough_memory(tmp_path, monkeypatch):
     assert _fit(analyzer, preload_fraction=0.5).run_info["pipeline_pca_waveforms_in_memory"] is False
 
 
-def test_chunked_load_copies_the_whole_array(tmp_path):
+def test_chunked_load_copies_the_whole_array(tmp_path, monkeypatch):
     import src.postprocess.principal_components as pcs
 
+    monkeypatch.setattr(pcs, "_available_memory_bytes", lambda: 1024**3)
     data = np.arange(7 * 5 * 3, dtype="float32").reshape(7, 5, 3)
     np.save(tmp_path / "a.npy", data)
     mapped = np.load(tmp_path / "a.npy", mmap_mode="r")
@@ -170,3 +175,12 @@ def test_chunked_load_copies_the_whole_array(tmp_path):
     assert not isinstance(loaded, np.memmap)
     np.testing.assert_array_equal(loaded, data)
     assert pcs._load_into_memory(data, 1.0) is None  # already in memory
+
+
+def test_available_memory_is_read_on_this_platform():
+    import src.postprocess.principal_components as pcs
+
+    available = pcs._available_memory_bytes()
+    assert available is None or available > 0
+    pytest.importorskip("psutil")
+    assert available is not None and available > 0
