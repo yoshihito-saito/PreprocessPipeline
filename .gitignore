@@ -77,6 +77,8 @@ tests
 !/tests/preprocess/test_highamp_intervals.py
 !/tests/preprocess/test_postprocess_split_memory.py
 !/tests/preprocess/test_postprocess_pca_batches.py
+!/tests/preprocess/test_postprocess_fast_features.py
+!/tests/preprocess/test_postprocess_waveform_reuse.py
 !/tests/stability/
 /tests/stability/*
 !/tests/stability/test_channel_mad.py

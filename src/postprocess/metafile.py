@@ -40,6 +40,8 @@ class PostprocessConfig:
     analyzer_format: str = "binary_folder"
     analyzer_cache_dir: Path | None = None
     delete_analyzer_cache: bool = True
+    # Copy final-stage waveforms from the curation stage's stored ones when possible.
+    reuse_stage_waveforms: bool = True
     skip_curation: bool = False
     analyzer_sparse: bool = True
     sparsity_method: str = "radius"

@@ -1,4 +1,6 @@
-﻿import numpy as np
+﻿import time
+
+import numpy as np
 import scipy.linalg
 import spikeinterface as si
 from sklearn.preprocessing import StandardScaler
@@ -7,42 +9,87 @@ from joblib import Parallel, delayed, effective_n_jobs
 from threadpoolctl import threadpool_limits
 
 
-def _extract_waveforms(rec, frs, ch_ids, nb, na, *, max_chunk_samples=65536):
-    """Read one bounded chunk at a time, preserving input spike order."""
-    frs = np.asarray(frs, dtype=np.int64)
-    ns = nb + na
-    valid = (frs - nb >= 0) & (frs + na <= rec.get_total_samples())
-    output = np.zeros((frs.size, ns, len(ch_ids)), dtype=np.float32)
-    valid_indices = np.flatnonzero(valid)
-    order = np.argsort(frs[valid])
-    ordered_indices = valid_indices[order]
-    limit = max(ns, int(max_chunk_samples))
+def _read_waveform_requests(rec, requests, nb, na, *, max_chunk_samples=65536, log=None,
+                            return_in_uV=True):
+    """Read many spike sets' waveforms in one forward pass over the recording.
 
+    Parameters
+    ----------
+    rec : BaseRecording
+        Recording to read with ``get_traces(..., return_in_uV=True)``.
+    requests : sequence of (array_like, array_like)
+        ``(frames, channel_indices)`` per request; channel indices are positions in
+        ``rec.get_channel_ids()`` and set the output channel order.
+    nb, na : int
+        Samples before and after each spike frame.
+    max_chunk_samples : int, default 65536
+        Maximum contiguous recording read, or one waveform if that is longer.
+    log : callable, optional
+        Called with a short progress message about every 10% of spikes.
+    return_in_uV : bool, default True
+        Passed to ``get_traces``; False returns raw sample values as float32.
+
+    Returns
+    -------
+    list of np.ndarray
+        One float32 array of shape ``(len(frames), nb + na, len(channel_indices))``
+        per request, in request spike order. Spikes whose window leaves the
+        recording, or that fall in a chunk the recording fails to read, stay zero.
+
+    Notes
+    -----
+    All requested spikes are sorted by frame and read in contiguous chunks that
+    cover every channel any request needs, so a spinning disk sees one forward
+    scan instead of a random read per spike.
+    """
+    ns = nb + na
+    outputs = [np.zeros((np.size(f), ns, len(c)), dtype=np.float32) for f, c in requests]
+    if not requests:
+        return outputs
+    union = np.unique(np.concatenate([np.asarray(c, dtype=np.int64).reshape(-1) for _, c in requests]))
+    if union.size == 0:
+        return outputs
+    local = [np.searchsorted(union, np.asarray(c, dtype=np.int64)) for _, c in requests]
+    frames = np.concatenate([np.asarray(f, dtype=np.int64).reshape(-1) for f, _ in requests])
+    req = np.concatenate([np.full(np.size(f), i, dtype=np.int64) for i, (f, _) in enumerate(requests)])
+    row = np.concatenate([np.arange(np.size(f), dtype=np.int64) for f, _ in requests])
+    valid = (frames - nb >= 0) & (frames + na <= rec.get_total_samples())
+    order = np.flatnonzero(valid)[np.argsort(frames[valid], kind="stable")]
+    frames, req, row = frames[order], req[order], row[order]
+    ch_ids_rec = rec.get_channel_ids()
+    union_ids = [ch_ids_rec[i] for i in union]
+    limit = max(ns, int(max_chunk_samples))
+    window = np.arange(ns)
+
+    n = frames.size
+    next_report = 0.1
+    t0 = time.monotonic()
     first = 0
-    while first < ordered_indices.size:
-        start = int(frs[ordered_indices[first]]) - nb
-        end = int(frs[ordered_indices[first]]) + na
-        stop = first + 1
-        while stop < ordered_indices.size:
-            frame = int(frs[ordered_indices[stop]])
-            if frame - nb > end + 2 * ns or frame + na - start > limit:
-                break
-            end = max(end, frame + na)
-            stop += 1
+    while first < n:
+        start = int(frames[first]) - nb
+        # Every spike whose window ends within start + limit joins this read.
+        stop = max(first + 1, int(np.searchsorted(frames, start + limit - na, side="right")))
+        end = int(frames[stop - 1]) + na
         try:
             chunk = rec.get_traces(start_frame=start, end_frame=end,
-                                   channel_ids=ch_ids, return_in_uV=True)
+                                   channel_ids=union_ids, return_in_uV=return_in_uV)
         except Exception:
             chunk = None
         if chunk is not None:
-            for index in ordered_indices[first:stop]:
-                offset = int(frs[index]) - nb - start
-                if offset + ns <= chunk.shape[0]:
-                    output[index] = chunk[offset:offset + ns]
+            offsets = frames[first:stop] - nb - start
+            in_chunk = offsets + ns <= chunk.shape[0]
+            r_chunk, rows, offsets = req[first:stop][in_chunk], row[first:stop][in_chunk], offsets[in_chunk]
+            for r in np.unique(r_chunk):
+                m = r_chunk == r
+                idx = offsets[m][:, None] + window
+                outputs[r][rows[m]] = chunk[idx[:, :, None], local[r][None, None, :]]
         # Drop the previous read before allocating the next chunk.
         del chunk
         first = stop
-    return output, int((~valid).sum())
+        if log is not None and first >= next_report * n:
+            log(f"read {first}/{n} spikes ({100 * first / n:.0f}%), {time.monotonic() - t0:.0f} s")
+            next_report = np.floor(10 * first / n) / 10 + 0.1
+    return outputs
 
 
 def _ptp_amplitudes(waveforms, best_ch):
@@ -88,6 +135,7 @@ def autosplit_outliers_pca(
     max_workers: int = 4,
     waveform_batch_size: int = 256,
     waveform_chunk_samples: int = 65536,
+    waveform_memory_bytes: int = 8 * 1024**3,
 ):
     """
     Split per-unit outliers using PCA features and Mahalanobis distance with an optional waveform rescue gate.
@@ -140,12 +188,18 @@ def autosplit_outliers_pca(
         Requested parallel jobs for unit processing. -1 requests all available CPUs.
         Uses thread-based parallelism (safe for SpikeInterface recordings).
     max_workers : int, default 4
-        Upper bound on simultaneous unit jobs, whose dense PCA arrays can be large.
-        Each job uses one BLAS thread; this limit affects scheduling, not split criteria.
+        Upper bound on simultaneous distance-gate unit jobs, whose dense PCA arrays can
+        be large. Each job uses one BLAS thread; this limit affects scheduling, not split
+        criteria.
     waveform_batch_size : int, default 256
         Maximum candidate waveforms evaluated together by the rescue gate.
     waveform_chunk_samples : int, default 65536
         Maximum contiguous recording read, or one waveform if that is longer.
+    waveform_memory_bytes : int, default 8 GiB
+        Budget for the rescue gate's waveforms. The gate reads the waveforms of every
+        unit in one forward pass over the recording; units are split into more passes
+        only when their waveforms together exceed this budget. A single unit larger
+        than the budget gets its own pass.
 
     Returns
     -------
@@ -157,7 +211,8 @@ def autosplit_outliers_pca(
 
     for name, value in (("max_workers", max_workers),
                         ("waveform_batch_size", waveform_batch_size),
-                        ("waveform_chunk_samples", waveform_chunk_samples)):
+                        ("waveform_chunk_samples", waveform_chunk_samples),
+                        ("waveform_memory_bytes", waveform_memory_bytes)):
         if not isinstance(value, (int, np.integer)) or value < 1:
             raise ValueError(f"{name} must be a positive integer")
     rng = np.random.default_rng(random_state)
@@ -248,9 +303,15 @@ def autosplit_outliers_pca(
         return (Xn @ tn)
 
     # ==========================================================================
-    #  3. Per-unit processing task (parallelizable)
+    #  3. Per-unit distance gate (PCA only; parallelizable)
     # ==========================================================================
-    def _process_unit(uid, rng_seed):
+    if use_waveform_gate:
+        nb = int(round(analyzer_ms_before * fs / 1000.0))
+        na = int(round(analyzer_ms_after * fs / 1000.0))
+        n_samp = recording.get_num_samples(segment_index=0)
+
+    def _gate_unit(uid, rng_seed):
+        """Return ("done", result) or ("gated", uid, frames, out_mask, rescue_plan, log)."""
         rng_u = np.random.default_rng(rng_seed)
         log_lines = []
 
@@ -259,7 +320,7 @@ def autosplit_outliers_pca(
             spike_frames = sorting.get_unit_spike_train(unit_id=uid)
         except Exception:
             log_lines.append(f"unit {uid}: spike_train load error")
-            return uid, None, None, {"action": "error_load_spike_train", "clean_new_id": None}, log_lines
+            return "done", (uid, None, None, {"action": "error_load_spike_train", "clean_new_id": None}, log_lines)
 
         n_total = int(spike_frames.size)
 
@@ -268,7 +329,7 @@ def autosplit_outliers_pca(
             log_lines.append(
                 f"unit {uid} (orig): discarded ({n_total} spikes) [below min_spikes={min_spikes}]"
             )
-            return uid, None, None, {"clean_new_id": None, "action": "discard_small", "n_total": n_total}, log_lines
+            return "done", (uid, None, None, {"clean_new_id": None, "action": "discard_small", "n_total": n_total}, log_lines)
 
         # --- Load PCA ---
         try:
@@ -281,7 +342,7 @@ def autosplit_outliers_pca(
 
         if pca_data is None:
             log_lines.append(f"unit {uid} (orig): keep all ({n_total} spikes) [no-pca]")
-            return uid, spike_frames, None, {"action": "passthrough_no_pca", "n_total": n_total}, log_lines
+            return "done", (uid, spike_frames, None, {"action": "passthrough_no_pca", "n_total": n_total}, log_lines)
 
         features_flat = pca_data.reshape(n_total, -1)
         n_dims = features_flat.shape[1]
@@ -289,7 +350,7 @@ def autosplit_outliers_pca(
         # --- A. Distance Gate ---
         d_dist = _compute_stable_dist(features_flat)
         if d_dist is None:
-            return uid, spike_frames, None, {"action": "error_math"}, log_lines
+            return "done", (uid, spike_frames, None, {"action": "error_math"}, log_lines)
 
         if threshold_mode == "empirical":
             thr_val = np.quantile(d_dist, 1.0 - contamination)
@@ -320,25 +381,19 @@ def autosplit_outliers_pca(
                 thr_val = np.quantile(d_dist, 1.0 - c_relax)
             out_mask = d_dist > thr_val
 
-        # --- B. Waveform Refinement (Rescue) ---
+        # --- B. Plan the waveform rescue; waveforms are read later for all units at once ---
+        plan = None
         if use_waveform_gate and recording is not None:
             cand_idx = np.flatnonzero(out_mask)
             clean_idx = np.flatnonzero(~out_mask)
 
             if cand_idx.size > 0 and clean_idx.size > 0:
-                nb = int(round(analyzer_ms_before * fs / 1000.0))
-                na = int(round(analyzer_ms_after * fs / 1000.0))
-
                 if templates is not None and uid in uid_to_uindex:
                     tmpl_full = templates[uid_to_uindex[uid]]
                     ptp = np.ptp(tmpl_full, axis=0)
                 else:
                     ptp = np.ones(recording.get_num_channels())
                 ch_inds = np.argsort(ptp)[-wf_n_chans:][::-1] if wf_n_chans < ptp.size else np.arange(ptp.size)
-                ch_ids_rec = recording.get_channel_ids()
-                sel_ch_ids = [ch_ids_rec[i] for i in ch_inds]
-
-                n_samp = recording.get_num_samples(segment_index=0)
 
                 if wf_template_max and clean_idx.size > wf_template_max:
                     tmpl_pick = rng_u.choice(clean_idx, size=int(wf_template_max), replace=False)
@@ -349,45 +404,45 @@ def autosplit_outliers_pca(
                 tmpl_pick = tmpl_pick[valid_tmpl]
 
                 if tmpl_pick.size > 10:
-                    W_clean, _ = _extract_waveforms(
-                        recording, spike_frames[tmpl_pick], sel_ch_ids, nb, na,
-                        max_chunk_samples=waveform_chunk_samples,
-                    )
-                    valid_clean = np.any(W_clean != 0, axis=(1, 2))
-                    W_clean = W_clean[valid_clean]
+                    valid_cand = (spike_frames[cand_idx] - nb >= 0) & (spike_frames[cand_idx] + na <= n_samp)
+                    plan = (ch_inds, tmpl_pick, cand_idx[valid_cand])
 
-                    if W_clean.shape[0] > 10:
-                        clean_template = np.mean(W_clean, axis=0)
-                        best_ch = int(np.argmax(np.ptp(clean_template, axis=0)))
-                        clean_amp = _ptp_amplitudes(W_clean, best_ch)
+        return "gated", (uid, spike_frames, out_mask, plan, log_lines)
 
-                        valid_cand = (spike_frames[cand_idx] - nb >= 0) & (spike_frames[cand_idx] + na <= n_samp)
-                        c_valid_idx = cand_idx[valid_cand]
+    def _rescue(spike_frames, out_mask, plan, W_tmpl, W_cand_all):
+        """Clear outlier flags for candidates that match the unit's clean template."""
+        _, _, c_valid_idx = plan
+        valid_clean = np.any(W_tmpl != 0, axis=(1, 2))
+        W_clean = W_tmpl[valid_clean]
+        if W_clean.shape[0] <= 10:
+            return
 
-                        for first in range(0, c_valid_idx.size, waveform_batch_size):
-                            batch_indices = c_valid_idx[first:first + waveform_batch_size]
-                            W_cand, _ = _extract_waveforms(
-                                recording, spike_frames[batch_indices], sel_ch_ids, nb, na,
-                                max_chunk_samples=waveform_chunk_samples,
-                            )
-                            valid_wf = np.any(W_cand != 0, axis=(1, 2))
-                            W_valid = W_cand[valid_wf]
-                            c_valid = batch_indices[valid_wf]
+        clean_template = np.mean(W_clean, axis=0)
+        best_ch = int(np.argmax(np.ptp(clean_template, axis=0)))
+        clean_amp = _ptp_amplitudes(W_clean, best_ch)
 
-                            if c_valid.size > 0:
-                                s_cand = _cosine_scores(W_valid, clean_template, wf_center)
-                                cand_amp = _ptp_amplitudes(W_valid, best_ch)
-                                amp_ok = _mad_amplitude_mask(clean_amp, cand_amp, amp_mad_scale)
-                                rescued_mask = (s_cand >= wf_threshold) & amp_ok
-                                out_mask[c_valid[rescued_mask]] = False
+        for first in range(0, c_valid_idx.size, waveform_batch_size):
+            batch_indices = c_valid_idx[first:first + waveform_batch_size]
+            W_cand = W_cand_all[first:first + waveform_batch_size]
+            valid_wf = np.any(W_cand != 0, axis=(1, 2))
+            W_valid = W_cand[valid_wf]
+            c_valid = batch_indices[valid_wf]
 
+            if c_valid.size > 0:
+                s_cand = _cosine_scores(W_valid, clean_template, wf_center)
+                cand_amp = _ptp_amplitudes(W_valid, best_ch)
+                amp_ok = _mad_amplitude_mask(clean_amp, cand_amp, amp_mad_scale)
+                rescued_mask = (s_cand >= wf_threshold) & amp_ok
+                out_mask[c_valid[rescued_mask]] = False
+
+    def _finish(uid, spike_frames, out_mask, log_lines):
         # --- C. Build results ---
         cln_fr = spike_frames[~out_mask]
         nz_fr = spike_frames[out_mask]
         outlier_fr = nz_fr if (nz_fr.size >= min_spikes and squeeze_all_outlier_to_new) else None
 
         if nz_fr.size == 0:
-            log_lines.append(f"unit {uid} (orig): keep all ({n_total} spikes)")
+            log_lines.append(f"unit {uid} (orig): keep all ({spike_frames.size} spikes)")
         elif outlier_fr is not None:
             log_lines.append(
                 f"unit {uid} (orig): keep {cln_fr.size} clean | split {nz_fr.size} outliers"
@@ -401,7 +456,8 @@ def autosplit_outliers_pca(
         return uid, cln_fr if cln_fr.size > 0 else None, outlier_fr, detail, log_lines
 
     # ==========================================================================
-    #  4. Run in parallel (threads â€” safe for SI recordings via mmap)
+    #  4. Run: distance gate in parallel threads, then the rescue's waveforms
+    #     for many units in one forward pass over the recording
     # ==========================================================================
     orig_unit_ids = sorting.get_unit_ids()
     seeds = rng.integers(0, 2**31, size=len(orig_unit_ids)).tolist()
@@ -411,10 +467,63 @@ def autosplit_outliers_pca(
               f"(requested={n_jobs}, cap={max_workers}); waveform_batch_size={waveform_batch_size}",
               flush=True)
     with threadpool_limits(limits=1, user_api="blas"):
-        results = Parallel(n_jobs=workers, prefer="threads")(
-            delayed(_process_unit)(uid, seed)
+        gated = Parallel(n_jobs=workers, prefer="threads")(
+            delayed(_gate_unit)(uid, seed)
             for uid, seed in zip(orig_unit_ids, seeds)
         )
+
+    results = [None] * len(gated)
+    pending = []  # (position, rescue bytes) for units with a rescue plan
+    for pos, (kind, payload) in enumerate(gated):
+        if kind == "done":
+            results[pos] = payload
+            continue
+        uid, spike_frames, out_mask, plan, log_lines = payload
+        if plan is None:
+            results[pos] = _finish(uid, spike_frames, out_mask, log_lines)
+        else:
+            ch_inds, tmpl_pick, c_valid_idx = plan
+            n_bytes = (tmpl_pick.size + c_valid_idx.size) * (nb + na) * len(ch_inds) * 4
+            pending.append((pos, n_bytes))
+
+    # Group units so each group's waveforms fit in waveform_memory_bytes; one pass per group.
+    groups = []
+    group, group_bytes = [], 0
+    for pos, n_bytes in pending:
+        if group and group_bytes + n_bytes > waveform_memory_bytes:
+            groups.append(group)
+            group, group_bytes = [], 0
+        group.append(pos)
+        group_bytes += n_bytes
+    if group:
+        groups.append(group)
+
+    if verbose and pending:
+        n_tmpl = sum(gated[pos][1][3][1].size for pos, _ in pending)
+        n_cand = sum(gated[pos][1][3][2].size for pos, _ in pending)
+        print(f"[autosplit] waveform gate: {len(pending)} units, {n_tmpl} template + {n_cand} candidate "
+              f"spikes, {sum(b for _, b in pending) / 1024**3:.2f} GiB in {len(groups)} read pass(es)",
+              flush=True)
+
+    for g, group in enumerate(groups, start=1):
+        requests = []
+        for pos in group:
+            uid, spike_frames, out_mask, (ch_inds, tmpl_pick, c_valid_idx), _ = gated[pos][1]
+            requests.append((spike_frames[tmpl_pick], ch_inds))
+            requests.append((spike_frames[c_valid_idx], ch_inds))
+        label = f"[autosplit] pass {g}/{len(groups)}"
+        waveforms = _read_waveform_requests(
+            recording, requests, nb, na, max_chunk_samples=waveform_chunk_samples,
+            log=(lambda msg, label=label: print(f"{label}: {msg}", flush=True)) if verbose else None,
+        )
+        del requests
+        for k, pos in enumerate(group):
+            uid, spike_frames, out_mask, plan, log_lines = gated[pos][1]
+            _rescue(spike_frames, out_mask, plan, waveforms[2 * k], waveforms[2 * k + 1])
+            waveforms[2 * k] = waveforms[2 * k + 1] = None
+            results[pos] = _finish(uid, spike_frames, out_mask, log_lines)
+        del waveforms
+    del gated
 
     # ==========================================================================
     #  5. Reconstruct output in original unit order
