@@ -26,12 +26,18 @@ from src.preprocess.gui.app import (
 from src.preprocess.gui.config_model import PipelineGuiSettings, load_local_session_resume
 
 
-def test_move_outputs_can_clean_local_session_folder(tmp_path: Path) -> None:
+def test_move_outputs_can_clean_local_session_folder(tmp_path: Path, monkeypatch) -> None:
+    from unittest.mock import Mock
+
+    remove = Mock()
+    monkeypatch.setattr("src.preprocess.gui.app.shutil.rmtree", remove)
     basepath = tmp_path / "sessionA"
     local_root = tmp_path / "preprocess_tmp"
     local_session = local_root / "sessionA"
     basepath.mkdir()
     local_session.mkdir(parents=True)
+    (local_session / "preprocess_run.yaml").write_text(yaml.safe_dump(
+        dict(session_output_dir=str(local_session), source_basepath=str(basepath))))
     (local_session / "sessionA.dat").write_bytes(b"dat")
     (local_session / "sessionA.rhd").write_bytes(b"rhd")
     (local_session / "sessionA.xml").write_text("<session />", encoding="utf-8")
@@ -46,7 +52,8 @@ def test_move_outputs_can_clean_local_session_folder(tmp_path: Path) -> None:
 
     assert (basepath / "quality_metrics.csv").exists()
     assert (basepath / "sessionA.xml").read_text(encoding="utf-8") == "<session />"
-    assert not local_session.exists()
+    remove.assert_any_call(local_session)
+    assert local_session.exists()
     assert result["cleaned"] is True
     assert result["clean_after_move"] is True
     assert {item["name"] for item in result["skipped"]} == {
@@ -356,6 +363,7 @@ def test_move_rewrites_recovery_paths_and_copies_custom_destination_metadata(tmp
     (source / "session.dat").write_bytes(b"dat")
     (source / "session.xml").write_text("<session />", encoding="utf-8")
     (source / "session.rhd").write_bytes(b"rhd")
+    (tmp_path / "raw").mkdir()
     record = source / "preprocess_run.yaml"
     record.write_text(f"session_output_dir: {source}\nsource_basepath: {tmp_path / 'raw'}\n", encoding="utf-8")
     (source / "sorter_partition_manifest.json").write_text(
@@ -495,6 +503,8 @@ def test_move_failure_keeps_source_and_destination_unchanged(tmp_path: Path, mon
     source_file = source / "result.mat"
     source_file.write_bytes(b"result")
     settings = PipelineGuiSettings(basepath=str(destination), local_root=str(local_root))
+    (source / "preprocess_run.yaml").write_text(yaml.safe_dump(
+        dict(session_output_dir=str(source), source_basepath=str(destination))))
 
     import src.preprocess.gui.app as app
 
@@ -531,6 +541,8 @@ def test_move_rejects_equal_size_staging_corruption_before_source_deletion(
     source_file = source / "result.mat"
     source_file.write_bytes(b"original")
     settings = PipelineGuiSettings(basepath=str(destination), local_root=str(local_root))
+    (source / "preprocess_run.yaml").write_text(yaml.safe_dump(
+        dict(session_output_dir=str(source), source_basepath=str(destination))))
 
     import src.preprocess.gui.app as app
 
@@ -638,3 +650,89 @@ def test_copy_artifact_cleanup_does_not_follow_symlinks(tmp_path: Path) -> None:
     for root in (source, destination):
         assert not (root / ".preprocess-output-backups").is_symlink()
     assert not (destination / ".preprocess-output-contract.json").is_symlink()
+
+
+def test_recording_never_becomes_disposable_output(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+    import src.preprocess.gui.app as gui
+    from src.preprocess.gui.config_model import resolve_existing_session_settings
+
+    raw = tmp_path / "raw/S"
+    work = tmp_path / "work/S"
+    other = tmp_path / "other"
+    for path in (raw, work, other):
+        path.mkdir(parents=True)
+    (raw / "epoch").mkdir()
+    (raw / "epoch/amplifier.dat").write_bytes(b"original")
+    settings = PipelineGuiSettings(basepath=str(raw), local_root=str(work.parent))
+    remove = Mock()
+    monkeypatch.setattr(gui.shutil, "rmtree", remove)
+    monkeypatch.setattr(gui.shutil, "copy2", Mock(side_effect=AssertionError("Unexpected copy")))
+    monkeypatch.setattr(gui.os, "replace", Mock(side_effect=AssertionError("Unexpected publish")))
+    for name in (None, "S.session.mat", "preprocessSession_manifest.json", "S.dat"):
+        if name:
+            (raw / name).write_text(json.dumps(dict(basepath=str(raw), local_output_dir=str(raw))))
+        assert not resolve_existing_session_settings(settings)
+        assert settings.local_output_dir == work
+    settings.local_root = str(raw.parent)
+    assert any(check.label == "Local output" and check.status == "error"
+               for check in gui.run_preflight(settings, "preprocess"))
+    with pytest.raises(ValueError, match="overlaps"):
+        gui._move_local_output_to_storage(settings, destination_dir=other, move_dat=False,
+                                          overwrite=True, clean_after_move=True)
+    for folder in (raw, raw.parent, work):
+        settings.local_root = str(folder.parent)
+        (folder / "preprocess_run.yaml").write_text(yaml.safe_dump(
+            dict(session_output_dir=str(folder), source_basepath=str(raw))))
+        if folder != work:
+            with pytest.raises(ValueError, match="overlaps"):
+                gui._delete_verified_output(folder, settings, folder.stat())
+    with pytest.raises(ValueError, match="ownership"):
+        gui._delete_verified_output(other, settings, other.stat())
+    nested = work / "unrelated/experiment/recording"
+    nested.mkdir(parents=True)
+    (nested / "continuous.dat").touch()
+    with pytest.raises(ValueError, match="original recording"):
+        gui._delete_verified_output(work, settings, work.stat())
+    remove.assert_not_called()
+    assert (raw / "epoch/amplifier.dat").read_bytes() == b"original"
+
+
+def test_resume_and_storage_browse_preserve_original(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+    from types import SimpleNamespace
+    from PySide6.QtWidgets import QApplication
+    import src.preprocess.gui.app as gui
+
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    app = QApplication.instance() or QApplication([])
+    raw, output, destination = tmp_path / "raw/S", tmp_path / "work/renamed", tmp_path / "storage"
+    for path in (raw, output, destination):
+        path.mkdir(parents=True)
+    (raw / "amplifier.dat").touch()
+    (output / "preprocess_run.yaml").write_text(yaml.safe_dump(
+        dict(session_output_dir=str(output), source_basepath=str(raw))))
+    settings = PipelineGuiSettings(basepath=str(raw), existing_session_dir=str(output),
+                                   local_root=str(output.parent))
+    monkeypatch.setattr(gui, "load_local_session_resume", lambda p: SimpleNamespace(
+        settings=settings, run_dir=None, metadata_source="preprocess_run.yaml"))
+    window = MainWindow()
+    try:
+        monkeypatch.setattr(window, "_select_directory", lambda *_: str(output))
+        window._browse_local_session_to_resume()
+        restored = window._collect_settings()
+        assert restored.local_output_dir == output and restored.preprocess_source_path == raw
+        monkeypatch.setattr(window, "_select_directory", lambda *_: str(destination))
+        window._browse_move_storage_dir()
+        window._browse_move_storage_dir()
+        assert window.basepath.text() == str(destination)
+        assert window._move_original_settings.preprocess_source_path == raw
+        assert window._move_original_settings.local_output_dir == output
+        remove = Mock()
+        monkeypatch.setattr(gui.shutil, "rmtree", remove)
+        gui._delete_verified_output(output, window._move_original_settings, output.stat())
+        remove.assert_called_once_with(output)
+        assert output.exists()
+    finally:
+        window.deleteLater()
+        app.processEvents()

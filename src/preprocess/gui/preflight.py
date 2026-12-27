@@ -248,8 +248,12 @@ def run_preflight(settings: PipelineGuiSettings, mode: RunMode) -> list[CheckRes
                 "but a preprocess rerun will be rejected",
             )
         )
+    source = settings.preprocess_source_path
     if output_dir is None:
         checks.append(CheckResult("Local output", "error", "basepath is required first"))
+    elif (source is not None and mode in ("all", "preprocess")
+          and (source.resolve().is_relative_to(output_dir) or output_dir.is_relative_to(source.resolve()))):
+        checks.append(CheckResult("Local output", "error", "Choose a working directory separate from raw recordings."))
     else:
         checks.append(CheckResult("Local output", "ok" if output_dir.parent.exists() else "warn", str(output_dir)))
 

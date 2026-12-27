@@ -311,6 +311,71 @@ def _default_output_storage_dir(settings: PipelineGuiSettings) -> Path | None:
     return basepath.resolve()
 
 
+def _guard_output_tree(root: Path, settings: PipelineGuiSettings, *, deleting: bool) -> None:
+    """Never treat a recording or a parent of one as disposable working space."""
+    import stat
+    import yaml
+
+    root = root.resolve(strict=True)
+    originals = [settings.preprocess_source_path, *map(Path, settings.multi_day_session_paths)]
+    owned = False
+    if deleting:
+        for filename, output_key, source_key in (
+            ("preprocess_run.yaml", "session_output_dir", "source_basepath"),
+            ("preprocessSession_manifest.json", "local_output_dir", "basepath"),
+        ):
+            receipt = root / filename
+            if not receipt.is_file():
+                continue
+            data = yaml.safe_load(receipt.read_text(encoding="utf-8"))
+            if (not isinstance(data, dict) or not data.get(output_key)
+                    or not Path(data[output_key]).is_absolute() or not root.samefile(data[output_key])):
+                raise ValueError(f"Cannot verify local output ownership from {receipt}")
+            saved = (data.get("analysis") or {}).get("settings") or {}
+            source = data.get(source_key) or saved.get("source_basepath") or saved.get("basepath")
+            if not source or not Path(source).is_absolute():
+                raise ValueError(f"Missing original recording path in {receipt}")
+            if (not settings.multi_day_enabled and settings.preprocess_source_path is not None
+                    and not settings.preprocess_source_path.samefile(source)):
+                raise ValueError(f"Original recording does not match {receipt}")
+            originals.append(Path(source))
+            originals.extend(Path(p) for p in saved.get("multi_day_session_paths", []))
+            owned = True
+        if (not owned or root.parent != settings.local_root_path.resolve()
+                or (root / ".pipeline-active-run.json").exists()):
+            raise ValueError(f"Cannot verify local output ownership. Copy without deleting: {root}")
+
+    for original in set(originals):
+        if original is None:
+            continue
+        source = Path(original).expanduser().resolve(strict=deleting)
+        if (root.is_relative_to(source) or source.is_relative_to(root)
+                or (source.exists() and (any(root.samefile(p) for p in (source, *source.parents))
+                                         or any(source.samefile(p) for p in root.parents)))):
+            raise ValueError(f"Local output overlaps an original recording: {source}")
+
+    def scan(folder):
+        for item in folder.iterdir():
+            if item.name.lower() in {"amplifier.dat", "continuous.dat", "structure.oebin",
+                                      "neuropixels_ap.dat", "info.rhd", "wild_preprocess_run.json"}:
+                raise ValueError(f"Local output contains original recording data: {item}")
+            status = item.lstat()
+            if (stat.S_ISLNK(status.st_mode)
+                    or getattr(status, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+                if deleting:
+                    raise ValueError(f"Cannot verify linked output for deletion: {item}")
+            elif stat.S_ISDIR(status.st_mode):
+                scan(item)
+    scan(root)
+
+
+def _delete_verified_output(root: Path, settings: PipelineGuiSettings, identity: os.stat_result) -> None:
+    if not os.path.samestat(identity, root.stat()):
+        raise ValueError("Local output directory changed during transfer.")
+    _guard_output_tree(root, settings, deleting=True)
+    shutil.rmtree(root)
+
+
 def _move_local_output_to_storage(
     settings: PipelineGuiSettings,
     *,
@@ -371,6 +436,8 @@ def _move_local_output_to_storage(
             "Resume or resolve the persistent Run before moving its outputs."
         )
 
+    original_identity = src_root.stat()
+    _guard_output_tree(src_root, settings, deleting=clean_after_move)
     session_xml_name = f"{basename}.xml"
     destination_xml = dst_root / session_xml_name
     destination_has_xml = destination_xml.exists() or destination_xml.is_symlink()
@@ -753,7 +820,7 @@ def _move_local_output_to_storage(
         _report(f"Deleting verified local output: {src_root}")
         try:
             if src_root.exists():
-                shutil.rmtree(src_root)
+                _delete_verified_output(src_root, settings, original_identity)
             cleaned = True
         except Exception as exc:
             raise OSError(
@@ -2510,6 +2577,8 @@ class MainWindow(QMainWindow):
         self._legacy_process_group_pid: int | None = None
         self._move_storage_override: Path | None = None
         self._move_source_snapshot: tuple[Path, str] | None = None
+        self._move_original_settings: PipelineGuiSettings | None = None
+        self._resume_paths: tuple[str, str, Path, Path | None] | None = None
         self._active_run_dir: Path | None = None
         self._active_run_session_dir: Path | None = None
         self._slurm_capabilities: SlurmCapabilities | None = None
@@ -2946,6 +3015,7 @@ class MainWindow(QMainWindow):
         self.basepath.textChanged.connect(self._schedule_refresh)
         self.basepath.editingFinished.connect(self._reload_basepath_metadata)
         self.local_root.textChanged.connect(self._schedule_refresh)
+        self.local_root.textEdited.connect(self._clear_move_storage_override)
         self.multi_day_name.textChanged.connect(self._schedule_refresh)
         self.basepath.textChanged.connect(self._reset_behavior_discovery_state)
         self.local_root.textChanged.connect(self._reset_behavior_discovery_state)
@@ -5072,6 +5142,8 @@ class MainWindow(QMainWindow):
             return
 
         self._apply_settings(recovered.settings, preserve_missing_paths=True)
+        self._resume_paths = (self.basepath.text(), self.local_root.text(), session_dir,
+                              recovered.settings.preprocess_source_path or recovered.settings.basepath_path)
         self._clear_move_storage_override()
         if recovered.run_dir is not None:
             self._set_active_run(recovered.run_dir, session_dir=session_dir)
@@ -5114,6 +5186,7 @@ class MainWindow(QMainWindow):
         path = self._select_directory("Select local output root", self.local_root.text() or str(Path.cwd()))
         if path:
             self.local_root.setText(path)
+            self._clear_move_storage_override()
             self._auto_load_existing_chanmap()
             self._schedule_refresh()
 
@@ -6625,7 +6698,11 @@ class MainWindow(QMainWindow):
             postprocess=postprocess,
             execution=execution,
         )
-        if self.tabs.currentIndex() != 1:
+        if self._resume_paths and self._resume_paths[:2] == (self.basepath.text(), self.local_root.text()):
+            _, _, output, original = self._resume_paths
+            settings.existing_session_dir = str(output)
+            settings.source_basepath = str(original or "")
+        elif self.tabs.currentIndex() != 1:
             resolve_existing_session_settings(settings)
         return settings
 
@@ -6647,6 +6724,8 @@ class MainWindow(QMainWindow):
     ) -> None:
         self._move_storage_override = None
         self._move_source_snapshot = None
+        self._move_original_settings = None
+        self._resume_paths = None
         self._np_controls_key = None
         self._refresh_suspended = True
         try:
@@ -7009,11 +7088,12 @@ class MainWindow(QMainWindow):
     def _clear_move_storage_override(self, *_args: Any) -> None:
         self._move_storage_override = None
         self._move_source_snapshot = None
+        self._move_original_settings = None
         self._update_move_storage_destination()
 
     def _browse_move_storage_dir(self) -> None:
         try:
-            settings = self._collect_settings()
+            settings = self._move_original_settings or self._collect_settings()
             if settings.local_output_dir is None or not settings.basename:
                 raise ValueError("Select Basepath before choosing a storage destination.")
             start = self.move_storage_dir.text().strip() or settings.basepath or str(Path.cwd())
@@ -7021,6 +7101,7 @@ class MainWindow(QMainWindow):
             if not path:
                 return
             destination = Path(path).expanduser().resolve()
+            self._move_original_settings = settings
             self._move_source_snapshot = (settings.local_output_dir.resolve(), settings.basename)
             self._move_storage_override = destination
             self.move_storage_dir.setText(str(destination))
@@ -7058,7 +7139,7 @@ class MainWindow(QMainWindow):
                 )
                 return
         try:
-            settings = self._collect_settings()
+            settings = self._move_original_settings or self._collect_settings()
             destination = self._move_storage_override or _default_output_storage_dir(settings)
             source_dir = self._move_source_snapshot[0] if self._move_source_snapshot else None
             source_basename = self._move_source_snapshot[1] if self._move_source_snapshot else None

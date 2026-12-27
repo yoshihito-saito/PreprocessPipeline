@@ -181,13 +181,16 @@ def _looks_like_processed_session(path: Path) -> bool:
         for pattern in SORTING_OUTPUT_PATTERNS
         for item in path.glob(pattern)
     )
-    return primary.exists() and (any(item.exists() for item in supporting) or has_sorting)
+    return (primary.is_file() and (any(item.exists() for item in supporting) or has_sorting)
+            and not _raw_recording_is_present(path))
 
 
 def _raw_recording_is_present(path: Path) -> bool:
     if has_wildx_np_marker(path):
         return True
-    if (path / "structure.oebin").exists():
+    if ((path / "structure.oebin").exists()
+            or any(path.glob("*/Record Node */experiment*/recording*/structure.oebin"))
+            or any(path.glob("Record Node */experiment*/recording*/structure.oebin"))):
         return True
     if ((path / "amplifier.dat").exists() or (path / "continuous.dat").exists()
             or (path / "neuropixels_ap.dat").exists()):
@@ -263,12 +266,21 @@ def resolve_existing_session_settings(settings: "PipelineGuiSettings") -> bool:
     """Resolve a processed folder selected through the existing Basepath field."""
 
     selected = settings.basepath_path
+    if (settings.existing_session_dir and settings.source_basepath and selected is not None
+            and Path(settings.source_basepath).resolve() == selected.resolve()
+            and Path(settings.existing_session_dir).resolve().parent == settings.local_root_path.resolve()
+            and Path(settings.existing_session_dir).resolve() != selected.resolve()):
+        return True  # Explicit resume with a separate, possibly renamed output.
     if settings.multi_day_enabled or selected is None or not _looks_like_processed_session(selected):
         settings.existing_session_dir = ""
         settings.source_basepath = ""
         return False
     settings.existing_session_dir = str(selected.resolve())
     source = _source_from_existing_session(selected)
+    if source == selected.resolve():
+        settings.existing_session_dir = ""
+        settings.source_basepath = ""
+        return False
     settings.source_basepath = str(source) if source is not None else ""
     return True
 
