@@ -106,6 +106,7 @@ class PreprocessConfig:
     camera_sync_auto: bool = False
     camera_fps: float = 40.0
     camera_pulses_delta_range: float = 0.01
+    save_concatenated_dat: bool = True
 
 
 @dataclass

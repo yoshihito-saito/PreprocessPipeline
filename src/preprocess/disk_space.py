@@ -100,7 +100,8 @@ def preprocess_space_components(
         if config.overwrite or not (output_dir / filename).is_file():
             components[name] = int(size)
 
-    pending("processed recording", f"{basename}.dat", binary_bytes)
+    if config.save_concatenated_dat:
+        pending("processed recording", f"{basename}.dat", binary_bytes)
     if config.save_raw:
         pending("raw recording", f"{basename}_raw.dat", binary_bytes)
     lfp_samples = math.ceil(samples * float(config.lfp_fs) / sampling_frequency)

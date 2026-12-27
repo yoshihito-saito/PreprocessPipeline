@@ -62,6 +62,8 @@ def stage_fingerprints(analysis: Any) -> dict[str, str]:
         else dict(analysis.get("artifact_sha256", {}))
     )
     preprocess = dict(settings.get("preprocess", {}))
+    if preprocess.get("save_concatenated_dat") is True:
+        preprocess.pop("save_concatenated_dat")  # preserve legacy fingerprints
     sorting_keys = {
         "run_sorter",
         "sorter",
@@ -95,6 +97,7 @@ def stage_fingerprints(analysis: Any) -> dict[str, str]:
         "overwrite",
         "worker_count",
         "cell_explorer_sorting_folders",
+        "astersort_labels",
     ):
         postprocess.pop(key, None)
     postprocess["chanmap_sha256"] = artifacts.get("chanmap", "")
@@ -357,6 +360,7 @@ def _legacy_preprocess_compatible(session_dir: Path, settings: Any) -> bool:
         "save_manifest_json",
         "save_log_mat",
     }
+    prior.setdefault("save_concatenated_dat", True)
     comparable_keys = set(current) - excluded
     if not comparable_keys.issubset(prior):
         return False
@@ -433,7 +437,8 @@ def preprocess_output_inventory(result: Any, config: Any) -> dict[str, Any]:
         entries.append(entry)
         return entry
 
-    add(result.dat_path, "dat")
+    if getattr(config, "save_concatenated_dat", True):
+        add(result.dat_path, "dat")
     add(result.session_mat_path, "session_mat")
     add(result.mergepoints_mat_path, "mergepoints_mat")
     add(output_dir / f"{basename}.xml", "xml")
@@ -727,6 +732,7 @@ _BINARY_PARTIAL_TOKEN = re.compile(r"^(?:[0-9a-fA-F]{12}|[0-9a-fA-F]{32})$")
 def cleanup_preprocess_binary_partials(
     session_dir: Path | str,
     basename: str,
+    *, include_ephys: bool = True,
 ) -> dict[str, Any]:
     """Remove producer-owned incomplete binary outputs from one session root.
 
@@ -745,8 +751,6 @@ def cleanup_preprocess_binary_partials(
         raise NotADirectoryError(f"Preprocess session output is not a directory: {root}")
 
     target_names = {
-        f"{clean_basename}.dat",
-        f"{clean_basename}_raw.dat",
         f"{clean_basename}.lfp",
         "analogin.dat",
         "digitalin.dat",
@@ -754,6 +758,9 @@ def cleanup_preprocess_binary_partials(
         "supply.dat",
         "time.dat",
     }
+
+    if include_ephys:
+        target_names.update((f"{clean_basename}.dat", f"{clean_basename}_raw.dat"))
 
     def owned_partial(name: str) -> bool:
         folded = name.casefold()
@@ -1336,9 +1343,16 @@ def _legacy_preprocess_result(session_dir: Path, settings: Any) -> tuple[dict[st
     if not manifest:
         return None
     basename = str(manifest.get("basename") or session_dir.name)
+    segmented = manifest.get("recording_format") == "segments"
+    if segmented == getattr(settings.preprocess, "save_concatenated_dat", True):
+        return None
+    if segmented:
+        try:
+            _validate_segment_result(manifest)
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
     dat_path = Path(str(manifest.get("dat_path") or session_dir / f"{basename}.dat"))
     required = [
-        dat_path,
         Path(str(manifest.get("session_mat_path") or session_dir / f"{basename}.session.mat")),
         Path(
             str(
@@ -1349,6 +1363,8 @@ def _legacy_preprocess_result(session_dir: Path, settings: Any) -> tuple[dict[st
         session_dir / f"{basename}.xml",
         session_dir / "chanMap.mat",
     ]
+    if not segmented:
+        required.append(dat_path)
     config = settings.to_preprocess_config()
     if bool(config.make_lfp):
         required.append(Path(str(manifest.get("lfp_path") or session_dir / f"{basename}.lfp")))
@@ -1378,10 +1394,10 @@ def _legacy_preprocess_result(session_dir: Path, settings: Any) -> tuple[dict[st
     if any(not path.exists() or (path.is_file() and path.stat().st_size == 0) for path in required):
         return None
     n_channels = int(manifest.get("n_channels") or 0)
-    if n_channels < 1 or dat_path.stat().st_size % (n_channels * np.dtype("int16").itemsize):
+    if n_channels < 1 or (not segmented and dat_path.stat().st_size % (n_channels * np.dtype("int16").itemsize)):
         return None
     sample_counts = [int(value) for value in manifest.get("subsession_sample_counts", [])]
-    if sample_counts:
+    if sample_counts and not segmented:
         actual_frames = dat_path.stat().st_size // (n_channels * np.dtype("int16").itemsize)
         if actual_frames != sum(sample_counts):
             return None
@@ -1423,10 +1439,10 @@ def _legacy_preprocess_result(session_dir: Path, settings: Any) -> tuple[dict[st
         "basepath": str(Path(source).resolve()),
         "basename": basename,
         "local_output_dir": str(session_dir.resolve()),
-        "dat_path": str(dat_path.resolve()),
+        "dat_path": None if segmented else str(dat_path.resolve()),
         "lfp_path": str(manifest.get("lfp_path") or "") or None,
-        "session_mat_path": str(required[1].resolve()),
-        "mergepoints_mat_path": str(required[2].resolve()),
+        "session_mat_path": str(required[0].resolve()),
+        "mergepoints_mat_path": str(required[1].resolve()),
         "analog_event_paths": list(manifest.get("analog_event_paths", [])),
         "digital_event_paths": list(manifest.get("digital_event_paths", [])),
         "intermediate_dat_paths": dict(manifest.get("intermediate_dat_paths", {})),
@@ -1635,11 +1651,24 @@ def _completed_previous_result(
     return result, validated
 
 
+def _validate_segment_result(pre):
+    from src.preprocess.segments import read_segments
+
+    info = read_segments(Path(pre["local_output_dir"]), require_omitted=True)
+    rows = info["segments"]
+    if (pre.get("dat_path") or pre["n_channels"] != info["channels"] or pre["sr"] != info["rate"]
+            or pre["subsession_sample_counts"] != [s["stop"] - s["start"] for s in rows]
+            or [Path(p).resolve() for p in pre["subsession_paths"]] != [Path(s["path"]) for s in rows]):
+        raise ValueError("Preprocess result differs from original segments.")
+
+
 def _revalidate_previous_outputs(stage: StageName, result: dict[str, Any]) -> list[str]:
     outputs = dict(result.get("outputs") or {})
     np_validated = []
     if stage == StageName.PREPROCESS:
         pre = dict(outputs.get("preprocess_result") or {})
+        if pre.get("recording_format") == "segments":
+            _validate_segment_result(pre)
         is_wildx_np = pre.get("recording_format") == "wildx_np" or any(
             Path(str(path)).name == "neuropixels_ap.dat" for path in pre.get("subsession_paths", []))
         if is_wildx_np:
@@ -1684,6 +1713,8 @@ def _revalidate_previous_outputs(stage: StageName, result: dict[str, Any]) -> li
         pre = dict(outputs.get("preprocess_result") or {})
         output_dir = Path(str(pre.get("local_output_dir") or ""))
         basename = str(pre.get("basename") or output_dir.name)
+        if pre.get("recording_format") == "segments":
+            raise RuntimeError("Segmented result lacks an output inventory")
         dat_path = Path(str(pre.get("dat_path") or output_dir / f"{basename}.dat"))
         required = [
             dat_path,

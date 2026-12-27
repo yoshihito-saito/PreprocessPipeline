@@ -411,9 +411,18 @@ def _prepare_effective_chanmap_for_final_channel_space(
 
     loaded = loadmat(str(source_chanmap))
     payload = {key: value for key, value in loaded.items() if not key.startswith("__")}
+    remapped_payload, source_to_final = remap_acquisition_chanmap(payload, selections, n_final, source_chanmap)
+    if remapped_payload is None:
+        return source_chanmap, None
+    publish(remapped_payload)
+    return canonical_path, source_to_final
+
+
+def remap_acquisition_chanmap(payload, selections, n_final, source_chanmap):
+    """Apply the preprocessing column convention without publishing a new map."""
     raw_channels = _chanmap_payload_channel_indices(payload)
     if raw_channels is None:
-        return source_chanmap, None
+        return None, None
     if raw_channels.size == 0:
         raise ValueError(f"chanMap has no channel entries: {source_chanmap}")
 
@@ -470,8 +479,7 @@ def _prepare_effective_chanmap_for_final_channel_space(
     remapped_payload["chanMap0ind"] = final_channels.reshape(-1, 1)
     remapped_payload["chanMap"] = final_channels.astype(np.float64).reshape(-1, 1) + 1.0
 
-    publish(remapped_payload)
-    return canonical_path, source_to_final
+    return remapped_payload, source_to_final
 
 
 def _normalize_reject_channels_for_final_channel_space(
@@ -631,6 +639,9 @@ def run_preprocess_session(
     _step("Make session metafile context")
     basepath, basename = resolve_basepath_and_basename(config.basepath)
     output_dir = resolve_local_output_dir(basepath, basename, config)
+    from .segments import validate_dat_mode, describe_segments
+
+    validate_dat_mode(config, output_dir, basename, sorter_for_disk_check)
     # NP receipts determine the actual stream width/rate before XML is read.
     np_paths = None
     np_recordings = []
@@ -784,6 +795,23 @@ def run_preprocess_session(
         foldernames=catalog.subsession_names,
         sample_counts=catalog.sample_counts,
     )
+    ephys_channel_indices_by_subsession = getattr(catalog, "ephys_channel_indices_by_subsession", None)
+    if not ephys_channel_indices_by_subsession:
+        ephys_channel_indices_by_subsession = None
+    recordings = load_subsession_recordings(
+        dat_paths=catalog.amplifier_paths,
+        sampling_frequency=effective_sr,
+        num_channels=effective_n_channels,
+        dtype=config.dtype,
+        gain_to_uV=config.gain_to_uV,
+        offset_to_uV=config.offset_to_uV,
+        recording_paths=catalog.recording_paths,
+        recording_stream_names=catalog.recording_stream_names,
+        ephys_channel_indices_by_subsession=ephys_channel_indices_by_subsession,
+    )
+    segments = None
+    if not np_recordings and np.dtype(config.dtype) == np.dtype("<i2"):
+        segments = describe_segments(catalog, merge_data, effective_sr, effective_n_channels, recordings)
     if np_recordings:
         merge_data.source_epochs = epoch_metadata(np_recordings)
     mergepoints_path = output_dir / f"{basename}.MergePoints.events.mat"
@@ -945,9 +973,6 @@ def run_preprocess_session(
     )
 
     _step("Load and concatenate amplifier dat")
-    ephys_channel_indices_by_subsession = getattr(catalog, "ephys_channel_indices_by_subsession", None)
-    if not ephys_channel_indices_by_subsession:
-        ephys_channel_indices_by_subsession = None
     effective_chanmap_mat_path, reject_channel_remap = _prepare_effective_chanmap_for_final_channel_space(
         chanmap_mat_path=config.chanmap_mat_path,
         output_dir=output_dir,
@@ -955,17 +980,6 @@ def run_preprocess_session(
         ephys_channel_indices_by_subsession=ephys_channel_indices_by_subsession,
         overwrite=config.overwrite,
         basename=basename,
-    )
-    recordings = load_subsession_recordings(
-        dat_paths=catalog.amplifier_paths,
-        sampling_frequency=effective_sr,
-        num_channels=effective_n_channels,
-        dtype=config.dtype,
-        gain_to_uV=config.gain_to_uV,
-        offset_to_uV=config.offset_to_uV,
-        recording_paths=catalog.recording_paths,
-        recording_stream_names=catalog.recording_stream_names,
-        ephys_channel_indices_by_subsession=ephys_channel_indices_by_subsession,
     )
     recording_concat = concatenate_recordings_si(recordings)
 
@@ -1026,7 +1040,7 @@ def run_preprocess_session(
     artifact_high_timestamps_sec = np.empty(0, dtype=np.float64)
     artifact_high_group_ids = np.empty(0, dtype=np.int64)
     _step("Run CMR preprocess (optional)")
-    if config.do_preprocess:
+    if config.do_preprocess and (config.save_concatenated_dat or ttl_artifact_enabled or highamp_artifact_enabled):
         if hasattr(recording_raw, "get_channel_ids"):
             recording_preprocessed = preprocess_selected_channels_preserve_shape(
                 recording_raw=recording_raw,
@@ -1319,7 +1333,7 @@ def run_preprocess_session(
             )
             intermediate_dat_paths["artifact_high_events"] = high_events_path
 
-    _step("Write final dat output")
+    _step("Write final dat output (optional)")
     if config.zero_bad and bad_0 and hasattr(recording_preprocessed, "get_channel_ids"):
         recording_preprocessed = zero_selected_channels_preserve_shape(
             recording_raw=recording_preprocessed,
@@ -1330,14 +1344,16 @@ def run_preprocess_session(
         if hasattr(recording_preprocessed, "get_num_channels")
         else int(effective_n_channels)
     )
-    dat_path: Path | None = output_dir / f"{basename}.dat"
-    write_concatenated_dat(
-        recording=recording_preprocessed,
-        output_dat_path=dat_path,
-        dtype=config.dtype,
-        overwrite=config.overwrite,
-        job_kwargs=config.job_kwargs,
-    )
+    dat_path = None
+    if config.save_concatenated_dat:
+        dat_path = output_dir / f"{basename}.dat"
+        write_concatenated_dat(
+            recording=recording_preprocessed,
+            output_dat_path=dat_path,
+            dtype=config.dtype,
+            overwrite=config.overwrite,
+            job_kwargs=config.job_kwargs,
+        )
 
     _step("Write LFP output (optional)")
     lfp_path: Path | None = None
@@ -1358,13 +1374,6 @@ def run_preprocess_session(
                 job_kwargs=config.job_kwargs,
             )
 
-    session_dat_path = output_dir / f"{basename}.dat"
-    if not session_dat_path.exists():
-        raise FileNotFoundError(
-            "neurocode_strict session generation requires concatenated dat. "
-            "Enable save_raw or sorter, or ensure basename.dat exists in output_dir."
-        )
-
     _step("Build session.mat")
     session_sr_lfp = float(config.lfp_fs) if config.make_lfp else (
         xml_meta.sr_lfp if xml_meta.sr_lfp is not None else config.lfp_fs
@@ -1374,7 +1383,7 @@ def run_preprocess_session(
         local_basepath=output_dir,
         session_basepath_mode=config.session_basepath_mode,
         basename=basename,
-        dat_path=session_dat_path,
+        dat_path=dat_path,
         dat_dtype=config.dtype,
         sr=effective_sr,
         sr_lfp=session_sr_lfp,
@@ -1383,6 +1392,11 @@ def run_preprocess_session(
         merge_data=merge_data,
         xml_meta=session_xml_meta,
     )
+    if segments is not None:
+        session_struct["extracellular"].update(
+            recordingSegments=segments, segmentedOnly=not config.save_concatenated_dat,
+            leastSignificantBit=float(recordings[0].get_channel_gains()[0]),
+        )
     if np_recordings:
         np_geometry = channel_map_data(np_recordings[0], config.reject_channels,
                                        probe_assignments=config.probe_assignments)
@@ -1469,7 +1483,7 @@ def run_preprocess_session(
         state_score_figure_paths=state_score_figure_paths,
         gain_to_uV=config.gain_to_uV if np_recordings else None,
         offset_to_uV=config.offset_to_uV if np_recordings else None,
-        recording_format="wildx_np" if np_recordings else None,
+        recording_format="wildx_np" if np_recordings else ("segments" if dat_path is None else None),
     )
 
     if config.sorter:

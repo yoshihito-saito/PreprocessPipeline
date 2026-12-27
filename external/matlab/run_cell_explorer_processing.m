@@ -12,6 +12,8 @@ addRequired(p, 'sortingFolder', @(x) ischar(x) || isstring(x) || iscell(x));
 addRequired(p, 'cellExplorerRoot', @ischar);
 addParameter(p, 'preferMergePointsDat', true, @islogical);
 addParameter(p, 'prePhy', false, @islogical);
+addParameter(p, 'asterSortInput', '', @ischar);
+addParameter(p, 'launchGUI', true, @islogical);
 addParameter(p, 'spikeLabels', {'good'}, @iscell);
 parse(p, basepath, sourceBasepath, sortingFolder, cellExplorerRoot, varargin{:});
 
@@ -39,7 +41,7 @@ if ~isfolder(cellExplorerRoot)
 end
 
 addpath(genpath(cellExplorerRoot));
-ensure_cell_explorer_mex(cellExplorerRoot);
+ensure_cell_explorer_mex(cellExplorerRoot, fileparts(p.Results.asterSortInput));
 try
     parallel.gpu.enableCUDAForwardCompatibility(true);
 catch
@@ -51,6 +53,10 @@ cd(basepath);
 
 [~, basename] = fileparts(basepath);
 sessionFile = fullfile(basepath, [basename, '.session.mat']);
+if ~isempty(p.Results.asterSortInput)
+    run_aster_sort(basepath, basename, sessionFile, sortingFolders, p.Results.asterSortInput, p.Results.launchGUI);
+    return
+end
 if exist(sessionFile, 'file')
     loaded = load(sessionFile, 'session');
     session = loaded.session;
@@ -137,6 +143,84 @@ save(sessionFile, 'session');
 launch_cell_explorer_gui(basepath, basename, cell_metrics);
 end
 
+function run_aster_sort(basepath, basename, sessionFile, folders, inputFile, launchGUI)
+if ~isempty(dir(fullfile(basepath, [basename, '.*.cellinfo.mat'])))
+    error('Existing CellExplorer results. Select a fresh processed session.');
+end
+load(sessionFile, 'session');
+handoff = load(inputFile);
+spikes = handoff.spikes;
+assert(strcmp(spikes.basename, basename) && spikes.sr == session.extracellular.sr);
+session.general.basePath = basepath;
+% Use the checked GUI snapshot. Never reread a possibly stale region CSV.
+coords = session.extracellular.chanCoords;
+for name = fieldnames(handoff.coordinates)'
+    axis = name{1};
+    assert(isfield(coords,axis) && isequal(coords.(axis)(:),handoff.coordinates.(axis)(:)), ...
+        'Session coordinates differ from chanMap. Regenerate preprocessing in a fresh folder.');
+end
+if isfield(handoff,'channelRegions')
+    labels = handoff.channelRegions;
+    assert(numel(labels) == session.extracellular.nChannels);
+    regions = unique(labels(~cellfun(@isempty,labels) & ~strcmpi(labels,'Unknown')));
+    keys = matlab.lang.makeValidName(regions);
+    assert(numel(unique(keys)) == numel(keys),'Distinct region names map to the same MATLAB field.');
+    session.brainRegions = struct();
+    for j = 1:numel(keys)
+        session.brainRegions.(keys{j}).channels = find(strcmp(labels,regions{j}));
+    end
+    if isempty(keys), session.brainRegions = []; end
+end
+session.spikeSorting = cell(1,numel(folders));
+for i = 1:numel(folders)
+    selected = strcmp(spikes.asterSortExport,folders{i});
+    if ~any(selected), continue, end
+    entry.relativePath = relative_path(basepath,folders{i});
+    entry.method = 'AsterSort';
+    entry.format = 'AsterSort';
+    entry.manuallyCurated = double(any(spikes.asterSortCurated(selected)));
+    entry.notes = ['AsterSort ', spikes.asterSortVersion{find(selected,1)}, ...
+        '. See per-unit provenance in spikes.asterSortOrigin and spikes.asterSortReviewed.'];
+    session.spikeSorting{i} = entry;
+end
+session.spikeSorting = session.spikeSorting(~cellfun(@isempty,session.spikeSorting));
+groups = session.extracellular.electrodeGroups.channels;
+for i = 1:spikes.numcells
+    assert(ismember(spikes.maxWaveformCh1(i),spikes.asterSortPeakCandidates{i}), ...
+        'Waveform peak outside the supported AsterSort probe.');
+    group = find(cellfun(@(c) any(c == spikes.maxWaveformCh1(i)), groups));
+    assert(isscalar(group),'Peak channel must map to exactly one electrode group.');
+    spikes.shankID(i) = group;
+end
+spikes.spindices = generateSpinDices(spikes.times);
+% CellExplorer otherwise searches all contacts again during localization.
+% Preserve measured waveforms for display, but omit unsupported spatial fits.
+metricSpikes = spikes;
+restricted = cellfun(@numel,spikes.asterSortPeakCandidates) < session.extracellular.nChannels;
+if any(restricted)
+    metricSpikes = rmfield(metricSpikes,'filtWaveform_all');
+end
+cell_metrics = ProcessCellMetrics('session',session,'spikes',metricSpikes, ...
+    'getWaveformsFromDat',false,'forceReload',true,'forceReloadSpikes',false, ...
+    'transferFilesFromClusterpath',false,'manualAdjustMonoSyn',false,'saveMat',false, ...
+    'metrics',{'waveform_metrics','acg_metrics'},'showGUI',false,'sessionSummaryFigure',false);
+if any(restricted)
+    cell_metrics.waveforms.filt_all = spikes.filtWaveform_all;
+    for i = 1:spikes.numcells
+        channels = spikes.asterSortPeakCandidates{i};
+        values = nan(1,session.extracellular.nChannels);
+        values(channels) = range(spikes.filtWaveform_all{i}(channels,:),2);
+        cell_metrics.waveforms.peakVoltage_all{i} = values;
+    end
+end
+cell_metrics = ensure_cell_explorer_gui_fields(cell_metrics);
+assert(isequal(cell_metrics.spikes.times,spikes.times),'CellExplorer changed imported spike rows.');
+publish_aster_sort_results(sessionFile, session, spikes, cell_metrics);
+if launchGUI
+    launch_cell_explorer_gui(basepath,basename,cell_metrics);
+end
+end
+
 function sortingFolders = normalize_sorting_folders(value)
 if ischar(value) || isstring(value)
     sortingFolders = cellstr(value);
@@ -155,7 +239,7 @@ if isempty(sortingFolders)
 end
 end
 
-function ensure_cell_explorer_mex(cellExplorerRoot)
+function ensure_cell_explorer_mex(cellExplorerRoot, buildDir)
 mexDir = fullfile(cellExplorerRoot, 'calc_CellMetrics', 'mex');
 if isfolder(mexDir)
     addpath(mexDir);
@@ -177,7 +261,11 @@ end
 
 originalDir = pwd;
 cleanupObj = onCleanup(@() cd(originalDir));
-cd(mexDir);
+if isempty(buildDir)
+    buildDir = mexDir;
+end
+cd(buildDir);
+addpath(buildDir);
 for i = 1:numel(mexFunctions)
     if exist(mexFunctions{i}, 'file') == 3
         continue
@@ -187,7 +275,7 @@ for i = 1:numel(mexFunctions)
         error('Required CellExplorer MEX source is missing: %s', sourceFile);
     end
     disp(['Compiling CellExplorer MEX helper: ', mexSources{i}]);
-    mex('-O', mexSources{i});
+    mex('-O', sourceFile);
 end
 end
 
