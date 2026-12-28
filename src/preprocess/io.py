@@ -1545,11 +1545,15 @@ def _is_openephys_datetime_dir(path: Path) -> bool:
 
 def _discover_openephys_recordings(basepath: Path, ignore_folders: list[str]) -> list[Path]:
     recording_roots: list[Path] = []
+    multi_day = (basepath / "multi_day_manifest.json").is_file()
     for child in sorted(basepath.iterdir()):
         if not child.is_dir():
             continue
         pstr = str(child).lower()
         if any(tok.lower() in pstr for tok in ignore_folders):
+            continue
+        if multi_day and child.is_symlink() and (child / "structure.oebin").is_file():
+            recording_roots.append(child)
             continue
         if not _is_openephys_datetime_dir(child):
             continue
@@ -1866,12 +1870,25 @@ def ensure_xml(
     )
 
 
-def find_rhd_source(basepath: Path, basename: str, *, use_first_child_match: bool = False) -> Path | None:
+def find_rhd_source(
+    basepath: Path, basename: str, *, use_first_child_match: bool = False,
+    subsession_paths: list[Path] | None = None,
+) -> Path | None:
     preferred = [basepath / f"{basename}.rhd", basepath / "info.rhd"]
 
     for src in preferred:
         if src is not None and src.exists():
             return src
+
+    if subsession_paths is not None:
+        for path in subsession_paths:
+            directory = path if path.is_dir() else path.parent
+            if (directory / "structure.oebin").is_file():
+                continue
+            rhd = _find_local_intan_rhd(directory)
+            if rhd is not None:
+                return rhd
+        return None
 
     child_matches = _direct_child_file_candidates(basepath, "info.rhd", f"{basename}.rhd")
     if len(child_matches) == 1:
@@ -1900,13 +1917,15 @@ def ensure_rhd(
     *,
     use_first_child_match: bool = False,
     overwrite: bool = False,
+    subsession_paths: list[Path] | None = None,
 ) -> Path | None:
     target = local_output_dir / f"{basename}.rhd"
-    src = find_rhd_source(basepath, basename, use_first_child_match=use_first_child_match)
+    src = find_rhd_source(basepath, basename, use_first_child_match=use_first_child_match,
+                          subsession_paths=subsession_paths)
     if src is not None:
         return _copy_if_different(src, target, overwrite=overwrite)
 
-    if target.exists():
+    if target.exists() and subsession_paths is None:
         return target
 
     return None
@@ -1952,6 +1971,8 @@ def discover_subsessions(
     alt_sort: list[int] | None,
     ignore_folders: list[str] | None,
     subsession_order: list[str] | None = None,
+    subsession_exclusions: list[str] | None = None,
+    subsession_order_is_default: bool = False,
 ) -> list[Path]:
     ignore_folders = ignore_folders or []
 
@@ -1991,24 +2012,50 @@ def discover_subsessions(
         if not paths:
             raise ValueError(f"No usable WILD-NP AP epochs under {basepath}; exclusions: {excluded}")
 
-    if not paths:
+    if subsession_exclusions and not subsession_order:
+        raise ValueError("Subsession exclusions require the complete discovered subsession order.")
+    if not paths and not subsession_order:
         return []
 
     if subsession_order:
+        natural = None
+        if subsession_order_is_default:
+            natural = paths if np_directories else sorted(paths, key=_subsession_sort_key)
         paths = _apply_explicit_subsession_order(
             paths,
             basepath=basepath,
             subsession_order=subsession_order,
         )
+        if natural is not None and (paths != natural or subsession_exclusions):
+            raise ValueError("The confirmed natural subsession order changed. Review the Basepath order again.")
     elif alt_sort:
         idx = _normalize_alt_sort_indices(alt_sort, len(paths))
         paths = [paths[i] for i in idx]
     elif not np_directories:
         paths = sorted(paths, key=_subsession_sort_key)
 
+    if subsession_exclusions:
+        excluded = [_resolve_subsession_entry(value, basepath) for value in subsession_exclusions]
+        if len(set(excluded)) != len(excluded):
+            raise ValueError("subsession_exclusions contains duplicate paths")
+        unmatched = set(excluded) - {path.resolve() for path in paths}
+        if unmatched:
+            raise ValueError("Unknown excluded subsessions: " + ", ".join(sorted(map(str, unmatched))))
+        excluded_paths = set(excluded)
+        paths = [path for path in paths if path.resolve() not in excluded_paths]
+        if not paths:
+            raise ValueError("At least one subsession must be selected.")
     if np_directories:
         session_recordings(paths)  # Explicit GUI order must also preserve chronology/contracts.
     return paths
+
+
+def _resolve_subsession_entry(value: str, basepath: Path) -> Path:
+    text = str(value).strip()
+    if not text:
+        raise ValueError("Subsession selection must not contain empty paths.")
+    path = Path(text).expanduser()
+    return (basepath / path).resolve() if not path.is_absolute() else path.resolve()
 
 
 def _apply_explicit_subsession_order(
@@ -2018,20 +2065,12 @@ def _apply_explicit_subsession_order(
     subsession_order: list[str],
 ) -> list[Path]:
     base = Path(basepath).expanduser().resolve()
-
-    def resolve_order_entry(value: str) -> Path:
-        text = str(value).strip()
-        if not text:
-            raise ValueError("subsession_order must not contain empty paths")
-        path = Path(text).expanduser()
-        if not path.is_absolute():
-            path = base / path
-        return path.resolve()
-
     discovered_by_path = {
         Path(path).expanduser().resolve(): Path(path) for path in discovered_paths
     }
-    requested = [resolve_order_entry(value) for value in subsession_order]
+    if len(discovered_by_path) != len(discovered_paths):
+        raise ValueError("Discovered recordings contain duplicate source paths.")
+    requested = [_resolve_subsession_entry(value, base) for value in subsession_order]
     if len(set(requested)) != len(requested):
         raise ValueError("subsession_order contains duplicate paths")
 
@@ -2561,7 +2600,7 @@ def save_params_and_manifest(
     result: PreprocessResult,
     output_dir: Path,
     script_path: Path | None = None,
-    *, reused_dat=None,
+    *, reused_dat=None, source_subsession_paths: list[Path] | None = None,
 ) -> None:
     def _sanitize_for_json(value):
         if isinstance(value, os.PathLike):
@@ -2642,6 +2681,8 @@ def save_params_and_manifest(
     if config.save_manifest_json:
         from .transfer import dat_evidence
 
+        if source_subsession_paths is not None:
+            manifest["source_subsession_paths"] = [str(path) for path in source_subsession_paths]
         manifest["dat_evidence"] = dat_evidence(result, save_raw=config.save_raw, reused=reused_dat)
         with open(output_dir / "preprocessSession_manifest.json", "w", encoding="utf-8") as f:
             json.dump(manifest, f, indent=2)

@@ -1136,8 +1136,8 @@ def test_gui_browse_local_session_resume_is_common_and_reconnects(
         assert window.chanmap_canvas.figure.axes[0].get_title() == "Probe layout"
         assert set_active_calls == [(run_dir.resolve(), session.resolve())]
         assert reconcile_calls == [True]
-        assert window.browse_local_session_resume in window.session_actions_menu.actions()
-        assert window.session_actions.isVisible()
+        assert window.browse_local_session_resume.parentWidget() is window.basepath.parentWidget().parentWidget()
+        assert window.browse_local_session_resume.isVisible()
         assert "font-size: 11px" in window.styleSheet()
         splitter_sizes = window.main_splitter.sizes()
         assert len(splitter_sizes) == 3
@@ -1417,7 +1417,7 @@ def test_single_session_order_table_moves_rows_and_returns_relative_paths(
         path.touch()
     table = SubsessionOrderTable(tmp_path, paths)
     try:
-        table.item(2, 0).setText("1")
+        table.item(2, 1).setText("1")
         application.processEvents()
         assert table.relative_paths() == [
             "third/amplifier.dat",

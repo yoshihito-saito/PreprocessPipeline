@@ -66,8 +66,11 @@ def run_pipeline(settings: PipelineGuiSettings, mode: RunMode) -> dict[str, Any]
     if mode in ("all", "preprocess"):
         from src.preprocess import run_preprocess_session
 
-        payload.update(prepare_preprocess_settings(settings))
-        pre_result = run_preprocess_session(settings.to_preprocess_config())
+        preparation = prepare_preprocess_settings(settings)
+        payload.update(preparation)
+        config = settings.to_preprocess_config()
+        config.subsession_order = preparation.get("staged_subsession_order", config.subsession_order)
+        pre_result = run_preprocess_session(config)
         payload["preprocess_result"] = {
             "sorter_output_dir": str(pre_result.sorter_output_dir) if pre_result.sorter_output_dir else "",
             "sorter_output_dirs": [

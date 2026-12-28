@@ -190,3 +190,117 @@ Preserve session values, numeric types and shapes when editable MATLAB controls 
 - In an isolated MATLAB batch using synthetic data and the unchanged source copy, the actual editor accepted Epoch, Analysis, Behavior, Time Series and Spike Sorting dialogs. Saving the returned session and reading the MAT file preserved the original sample count, numeric duration, rates, gains, coordinate types and shapes, spacing, epoch times, tracking rate, numeric tag and channel vector. Explicit changes to sample count, duration, channel selection and a Time Series count above 2^53 survived the next save and reload.
 - The first harness setup stopped before loading the editor. A blocked nested timer in the synthetic check was replaced with a figure listener. The completed run passed all assertions and exited successfully. A temporary cleanup hook warned after the graphics root was gone at batch shutdown.
 - Plot sizing and legacy scalar text conversion were reviewed in source. No real sessions were opened or repaired. Viewer validation and existing files are unchanged.
+
+
+## LFP event detection
+
+Run SWR, Delta waves, Dentate spikes and Theta cycles from the active session in LFP Analysis, using validated saved LFP and selected channel roles.
+
+1. Inspect the available neuro_py APIs, saved LFP metadata, event boundaries and viewer event contracts.
+2. Implement isolated, cancellable detection and CellExplorer event publication without editing the source session.
+3. Connect target configuration, explicit analysis intervals, progress and saved-result display to the existing GUI.
+4. Inspect the scoped diff and hand off synthetic verification scenarios, format and implementation limits.
+
+
+### LFP event detection implementation
+
+- LFP Analysis selects independent SWR, Delta, Dentate and Theta targets, recording seconds and optional sleep/EMG context. Detection uses the current zero-based channel tags. Existing SlowWave and DentateSpike tags remain usable; Dentate also requires a separate DentateMolecular assignment. Data paths and roles are snapshotted at launch.
+- The worker uses the pinned neuro_py revision, detached from the GUI. It reads only selected saved LFP channels in bounded overlapping windows. MergePoints or the derived LF sample-grid sidecar verifies boundaries when available. Explicit saved LFP preview is used when DAT and LFP time or channel correspondence cannot be established.
+- Each successful detector publishes a separate CellExplorer event file in a new local work folder. Its provenance records the settings and both channel number conventions. A later run cannot replace previous files. Cancel stops the worker and retains completed files. Saved results add or replace the detected lane for that target in the viewer; reopening validates the run manifest.
+- SWR uses a required sharp-wave partner and only a deliberately tagged optional noise channel. Delta does not use spikes. Dentate uses the jointly detected hilus and molecular events, with optional saved EMG. Its LFP-only adapter uses missing values in isolated scratch metadata solely to bypass upstream mandatory EMG loading. Theta uses the pinned cycle feature API with peak-to-peak intervals and trough anchors.
+- Diff reviewed in source. The implementation owner did not run detection, examine recordings or launch the GUI. The coordinator owns runtime verification.
+
+
+### Local session event publication and first review corrections
+
+- The requested output is now one canonical event file per type in the selected Local working directory's session folder. A resumed path qualifies only inside that Local root. Source/raw, unverified sessions, hard-linked destinations and reparse points are refused. The old per-run directories, manifest and folder picker are retired.
+- Existing files require a default-No confirmation that explicitly identifies the covered seconds and complete replacement, including manual edits and zero-event output. The worker compares the confirmed file identity and publishes only complete MAT files. Each output embeds source identity, timing, channels, detector settings and revisions.
+- The fixed Refresh local events action loads the current folder only. Lanes tied to unchanged files do not duplicate on refresh. Switching Local working directories invalidates a forced LFP preview and its attached detections. Saved LFP uses its adjacent channel metadata.
+- Explicit state selection overrides default Delta NREM gating. The output records the Delta detector's actual usable intervals clipped to the analysis core and selected state. Theta, Dentate and SWR retain their respective upstream loader fields.
+- Source diff reviewed. No runtime execution by the implementation owner.
+
+
+## Automatic LFP results and epoch overview
+
+Keep detector lanes current for the active verified recording, switch analysis display without discarding either preview's assignments, and provide an overview for navigating recording epochs.
+
+1. Separate the primary DAT preview from the compatible saved-LFP analysis preview and keep unsaved assignments attached to their source.
+2. Watch expected event files and coalesce changes. Load matching local results automatically and replace the existing lane per type.
+3. Add a clickable recording overview with named epochs and a current-window highlight.
+4. Review the scoped changes and hand off GUI verification.
+
+
+### Automatic results and preview implementation
+
+- A debounced Qt watcher tracks known result filenames and their containing directories, including atomic replacement. The display prefers the matching local file for each event type and refreshes one lane per type. Generated results require source provenance. Legacy results need a verified same-session relationship.
+- LFP Analysis keeps real DAT preview when its verified acquisition order, frame boundaries and channel layout match saved LFP. Relocated MergePoints folder names are compared by unique epoch names across path conventions. When unmatched, LFP Analysis uses a separate saved-LFP viewer. Switching tabs retains each viewer's assignments, including Bad, without transferring them across data sources.
+- Session epochs appears above the signal with named ranges, a view marker and click-to-center navigation. Recording, Anatomy and Settings replace the Session Actions popup. Resume local session is directly available.
+- Cancel closes the worker-specific control pipe. The child stops between analysis blocks and before publication, unwinds file locks and keeps completed writes. Previous requests that end at EOF still load.
+- Prior coordinator verification ran the four detectors on an authorized 120-second interval and observed 95 SWR, 65 Delta, 5 Dentate and 492 Theta events, with local reload, peak navigation and unchanged source size and modification time. No execution or recording access was performed by the implementation owner for the new interface.
+
+### Recording alignment and verification
+
+- DAT timing uses the acquisition frame counts and sample rate. Only accept the legacy six-significant-digit sample count for session tags when name, width, rate, epoch order and the full MergePoints grid agree independently. Keep LFP assignments separate when the session file differs. Changes to the DAT MergePoints file identity invalidate event alignment until reload.
+- The independent source review identified tag ownership, initial SWR selection and stale epoch order. Rechecked the fixes against the scoped diffs. Updated the existing Resume placement expectations. Architecture Map covered 19 related files with no scan warnings. Reviewed Qt connections and worker messages directly. No broad suite was run.
+- RM018 Day 39 opened read-only with 192 displayed channels and three source epochs totaling 412,930,907 frames at 20 kHz. The original session reported 412,931,000. The final GUI restored all 11 protected Bad channels, selected SWR and kept tag controls available. An epoch-bar click centered the requested time. Three local results loaded on open and the fourth appeared on file arrival. All four lanes matched the stored intervals and peaks once each. Session top-level file sizes and modification times were unchanged.
+- Reused the 120-second detector results for the final GUI check. This verifies the display workflow, not detection accuracy. Network loading was slow. Other acquisition formats, interruption, overwriting existing results and full-session detection were not exercised in this check. Changes preserving file identity, size and timestamps can evade detection.
+
+## LFP Analysis controls and channel identification
+
+Goal: Make multi-day access, channel numbering, and detector setup easier to discover in the integrated window.
+
+1. Expose multi-day selection and order from the session controls, and clarify the brain-region CSV actions.
+2. Keep the physical probe view intact and provide a complete, consistently sized channel-number view.
+3. Show assignments for every role, then place detection execution below channel assignment.
+4. Save and restore one verified CellExplorer tag copy in the local session folder.
+5. Review the scoped source diff for session, selection, and output handling.
+
+- Added the visible Multi-day menu beside Resume and renamed the brain-region CSV menu. Geometry draws all contact labels when they fit without overlap and has a complete Channel numbers tab for denser views.
+- Channel Tags shows the current 0-based assignments beside each role. The requested SWR configuration remains one Ripple and one Sharp wave channel, with one optional Ripple noise channel. Kept the existing event contract and detector worker.
+- Detection validates assignments and confirms replacement before publishing the isolated local tag copy. Reopening LFP Analysis checks the copy against the current source and layout before restoring it. The pipeline keeps explicit manual Bad settings separate from additional analysis Bad tags loaded automatically.
+- Implementation verification was limited to source and diff inspection. GUI behavior, MAT round trips, and runtime verification remain with the coordinator.
+
+### Follow-up: Multi-day selection and exclusions
+
+1. Put the Multi-day field below Basepath and use the existing order table immediately after Browse.
+2. Keep whole-session and individual epoch selections in the same table, then apply the order and selection together.
+3. Keep explicit manual exclusions in Ephys and verify their channel coordinates before applying them to a separate saved-LFP display.
+
+- Browse opens the shared order dialog before applying any changes. Whole-session and per-epoch checks stay associated with the source epoch paths when sessions move. An empty selection is rejected. Input XML and chanMap follow the first included session when that reference changes.
+- Channel Tags has no Bad assignment row. Existing session-copy Bad fields still undergo integrity checks. Live manual exclusions come from Ephys and are mapped onto a separate LFP only when the recording and channel layout match.
+- Source and diff inspection only. No application, detector, or recording was run during implementation.
+
+### Follow-up: Basepath selection and output names
+
+1. Put whole-session selection first and show the count of included sessions and epochs.
+2. Keep inactive candidates available for later selection and generate output names from included sessions.
+3. Clear resumed paths only when a different input selection or mode is accepted.
+
+- The first checklist column controls each whole Basepath, and the applied summary counts included days and epochs. Unchecked candidates remain in the saved list for reuse and source/output safety checks.
+- Automatic output names follow the included order. Changing the selected input or returning to a single Basepath clears an earlier Resume binding only after acceptance.
+- Verification was limited to source and scoped diff inspection.
+
+### Follow-up: Single-Basepath confirmation and acquisition selection
+
+1. Open the same order and inclusion editor after choosing a Basepath or when revisiting the current selection.
+2. Keep full candidate order separate from explicit exclusions and validate both against actual discovery before applying.
+3. Propagate the selected timeline through preview, metadata, preflight, Run snapshots, and compatibility checks.
+4. Keep unverified whole-recording LFP and event results outside a reordered or filtered acquisition preview.
+
+### Follow-up: Order epochs within each day
+
+1. Keep whole-day moves and make epoch rank editable within its own day.
+2. Preserve day and epoch selections across dialog edits, saved settings, and recovery.
+3. Publish the selected order in the staging manifest and pass the verified staged order to the worker and direct GUI pipeline.
+
+- Single-Basepath Browse and the Recording menu share the inclusion and numeric order dialog. Only confirmed changes update settings. The pipeline validates the full candidate list before applying explicit exclusions; the preview requires matching MergePoints before using saved LFP timing.
+- Multi-day preserves full candidate order for reopening the editor and publishes only the chosen epochs. The worker and direct pipeline validate a complete staged path order. Both retain existing link/output safety checks.
+- Preprocess reuse distinguishes explicit single-session order and exclusions. Persistent Multi-day runs from before the staged-order contract do not qualify by the old fingerprint. Legacy Multi-day reuse checks the source order against the staged and produced manifests; source identities that depend on mutable staged links are insufficient.
+- Scoped static inspection only. The existing Qt order assertion now targets the new Order column. The application, tests, and scientific recordings were not run during implementation.
+
+### Coordinator verification of channel assignments and recording order
+
+- Ran one SWR pair on RM018 Day 39 in the GUI using the same 120 seconds as before. Channels 86 and 107 yielded 95 events with identical intervals and peaks. Confirmed local tag copy readback and restoration on reopening. The selected contact scrolled into view, and Run detection stayed visible. After removal of the Bad control, the recording retained all 11 protected channels.
+- Selected Day 39 with Browse, moved postsleep to the front and unchecked presleep. The DAT preview contained the expected 187,009,991 and 67,511,418 frames in that order. In Multi-day, selected Days 37 through 39, moved Day 39 first, omitted Day 37 and one epoch of Day 38, and moved postsleep first within Day 39. The settings received five selected epochs in the requested order. These are temporary UI examples. No recording was changed.
+- Captured the final dialogs with one Day order cell to the left of each Basepath and cancelled both. Reviewed the scoped diff and 24 related modules with Architecture Map. Independent source review rechecked prior ordering, Resume, and reuse issues. The implementation records the accepted natural input list, checks prior selection when reusing work, and uses the staged source for resumed multi-day processing.
+- The processing and reuse paths were reviewed in source. No new multi-day staging, sorting, overwrite, full test suite, or other acquisition format run was performed for this change.

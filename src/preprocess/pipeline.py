@@ -1,7 +1,8 @@
 ﻿from __future__ import annotations
 
-from pathlib import Path
 from dataclasses import replace
+import json
+from pathlib import Path
 
 import numpy as np
 from scipy.io import loadmat, savemat
@@ -636,14 +637,16 @@ def run_preprocess_session(
     from .transfer import reusable_dat_files
 
     reused_dat = reusable_dat_files(output_dir, basename, config.overwrite) if config.save_manifest_json else None
+    subsession_paths = discover_subsessions(
+        basepath=basepath, sort_files=config.sort_files, alt_sort=config.alt_sort,
+        ignore_folders=config.ignore_folders, subsession_order=config.subsession_order,
+        subsession_exclusions=config.subsession_exclusions,
+        subsession_order_is_default=config.subsession_order_is_default,
+    )
+    if not subsession_paths:
+        raise FileNotFoundError(f"No subsession dat files found under {basepath}")
     # NP receipts determine the actual stream width/rate before XML is read.
-    np_paths = None
-    np_recordings = []
-    if has_wildx_np_marker(basepath):
-        np_paths = discover_subsessions(
-            basepath=basepath, sort_files=config.sort_files, alt_sort=config.alt_sort,
-            ignore_folders=config.ignore_folders, subsession_order=config.subsession_order)
-        np_recordings = session_recordings(np_paths)
+    np_recordings = session_recordings(subsession_paths) if has_wildx_np_marker(basepath) else []
     if np_recordings:
         if config.analog_inputs or config.digital_inputs:
             raise ValueError("WILDX NP mixed sensor/event streams require their own decoder; disable analog/digital export")
@@ -678,6 +681,7 @@ def run_preprocess_session(
         basename,
         use_first_child_match=bool(config.rhd_use_first_child_match),
         overwrite=config.overwrite,
+        subsession_paths=subsession_paths if config.subsession_order and not config.subsession_order_is_default else None,
     )
     xml_meta = load_xml_metadata(xml_path)
     session_xml_meta = load_session_xml_metadata(xml_path)
@@ -689,9 +693,6 @@ def run_preprocess_session(
             print(f"Warning: failed to parse info.rhd ({rhd_path}): {exc}")
 
     _step("Discover input recordings")
-    subsession_paths = np_paths if np_paths is not None else discover_subsessions(
-        basepath=basepath, sort_files=config.sort_files, alt_sort=config.alt_sort,
-        ignore_folders=config.ignore_folders, subsession_order=config.subsession_order)
     print("Subsession file order:")
     for idx, path in enumerate(subsession_paths, start=1):
         try:
@@ -699,15 +700,26 @@ def run_preprocess_session(
         except Exception:
             display_path = path
         print(f"  [{idx}] {display_path}")
-    if not subsession_paths:
-        raise FileNotFoundError(f"No subsession dat files found under {basepath}")
-
     catalog = build_acquisition_catalog(
         amplifier_paths=subsession_paths,
         n_amplifier_channels=int(xml_meta.n_channels),
         dtype=config.dtype,
         intan_header=intan_header,
     )
+    source_subsession_paths = [path.resolve() for path in catalog.amplifier_paths]
+    if reused_dat is not None:
+        manifest_path = output_dir / "preprocessSession_manifest.json"
+        if manifest_path.is_file():
+            inventory = json.loads(manifest_path.read_text(encoding="utf-8"))
+            recorded_sources = inventory.get("source_subsession_paths")
+            if recorded_sources is not None or (basepath / "multi_day_manifest.json").is_file():
+                previous = [Path(path) for path in (recorded_sources or inventory.get("subsession_paths", []))]
+            else:
+                previous = [Path(path).resolve() for path in inventory.get("subsession_paths", [])]
+            if previous != source_subsession_paths:
+                raise ValueError("Existing DATs use a different subsession selection or order. Use Overwrite or a new output.")
+        elif config.subsession_order:
+            raise ValueError("Cannot verify the subsession order of existing DATs. Use Overwrite or a new output.")
     print_catalog_summary(catalog)
     catalog_source_types = _catalog_source_types(catalog)
     source_ephys_rates = _catalog_aligned_optional_values(
@@ -1491,6 +1503,7 @@ def run_preprocess_session(
         output_dir=output_dir,
         script_path=Path(__file__).resolve(),
         reused_dat=reused_dat,
+        source_subsession_paths=source_subsession_paths,
     )
     _make_tree_world_rw(output_dir)
     return result

@@ -56,11 +56,24 @@ Kilosort4 source in `sorter/Kilosort4`; keep the repository checkout available.
 5. Under **Ephys > Run**, select **Local** or **Slurm**, set Stage resources,
    and start the Run.
 
+### Subsession order
+
+After choosing a Basepath, review its recordings in the order dialog. Clear **Use** to exclude
+a recording, or edit its **Order** to move it. **Update order** applies the selection. Reopen it
+from **Recording → Check basepath order**. The chosen order and exclusions are saved with the
+settings. LFP Analysis requires a saved LFP whose epoch identities and timings match the
+selected acquisition when the default order or inclusion changes.
+
 ### Multi-day session
 
-Use **Browse for multi-days**, select day directories in processing order,
-choose the subepochs to include, and enter a unique **Multi-day name**.
-Review the common channel map and settings, then start from **Ephys > Run**.
+Click **Browse…** on the **Multi-day** row below Basepath and select at least two Basepath folders.
+Use **Shift** to select a range. In the next dialog, clear **Use session** beside any Basepath
+you want to exclude. **Use epoch** adjusts individual epochs. Edit **Day order** or use the
+move buttons to move a whole day. Edit **Epoch order** to move one epoch within that day.
+At least one epoch is required when you click **Apply**. The automatic
+output name uses the included sessions in order. Edit **Output name** to use a custom name.
+Click the Multi-day field to reopen the list or choose **Use single session**. You can also select
+a single folder using **Basepath → Browse…**. Review the channel map and settings before running.
 
 ### Run options
 
@@ -177,3 +190,40 @@ Main session outputs include:
 
 See [tests/README.md](tests/README.md) for test groups and execution commands.
 GitHub Actions runs selected basic regressions on Linux and Windows.
+
+### LFP event detection
+
+Install the optional detector dependencies in the existing preprocessing environment with
+`python -m pip install -e ".[lfp]"`. This pins neuro_py to the supported revision;
+neuro_py installs nelpy from its upstream Git repository. The Signal Viewer can be used without this extra.
+
+Open **LFP Analysis** for a single Basepath, choose detector targets, assign channels, and click
+**Run detection**. Select a contact in the signal, **Geometry**, or **Channel numbers**, then
+click a role. Click that role again with the same channel selected to clear it. SWR uses one
+Ripple channel and one Sharp wave channel, with one optional Ripple noise channel.
+Leave the range blank for the entire saved LFP. LFP Analysis keeps the DAT
+preview when the saved LFP clock and channel layout match it. Otherwise it automatically opens
+the matching saved LFP. Each preview keeps its own unsaved channel assignments. Click the
+**Session epochs** bar above the signal to center the display at a time in the recording.
+Delta uses the existing SlowWave role. Dentate detection uses Dentate hilus
+(the existing DentateSpike role) and the separate Dentate molecular role. Select **All** states
+and clear **Use saved sleep / EMG** for LFP-only analysis.
+
+Each run automatically saves the channel assignments as a separate
+`<basename>.lfp-viewer.session.mat` in the Local work session folder. A matching automatic
+copy loads on opening LFP Analysis. Use **Tag files** for manual import and export.
+The original session metadata stays unchanged. Detections save one CellExplorer event file
+per type in the same local folder. Replacing an existing event file requires explicit confirmation.
+A successful rerun replaces the entire selected result, even for a partial range or zero events.
+Failed detection leaves the prior file in place. Matching local events load automatically when
+opening a session and when a result is saved or changed on disk. The detector metadata records the
+source LFP, input identity, intervals, channel numbers, parameters and library revision.
+
+Use **Resume local session…** for a previous local output. The **Brain regions** menu loads
+and edits CSV channel labels. **Recording** handles epoch order and signal reload, and
+**Settings** handles configuration files. Set manual Bad channels in **Ephys**. Loading channel
+tags restores the analysis roles while keeping the current Ephys exclusions.
+Dentate detections are unclassified and use the `dentateSpikes` event name. For neuro_py's
+`load_dentate_spikes`, specify `dentate_spike_type=["dentateSpikes"]`.
+The worker filters and detects within verified recording segments and uses overlapping bounded
+analysis windows for long segments. Thresholds are estimated within those windows.

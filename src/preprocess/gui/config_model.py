@@ -475,6 +475,13 @@ class PipelineGuiSettings:
     postprocess: PostprocessGuiSettings = field(default_factory=PostprocessGuiSettings)
     execution: ExecutionGuiSettings = field(default_factory=ExecutionGuiSettings)
     lfp_detection_targets: list[str] = field(default_factory=list)
+    subsession_exclusions: list[str] = field(default_factory=list)
+    multi_day_subepoch_order: list[str] = field(default_factory=list)
+    subsession_order_is_default: bool = False
+
+    @property
+    def custom_subsession_selection(self) -> bool:
+        return bool(self.subsession_exclusions or (self.subsession_order and not self.subsession_order_is_default))
 
     @property
     def basepath_path(self) -> Path | None:
@@ -639,7 +646,9 @@ class PipelineGuiSettings:
                 if self.existing_session_dir and self.local_output_dir is not None
                 else self.local_root_path
             ),
-            subsession_order=list(self.subsession_order),
+            subsession_order=[] if self.multi_day_enabled else list(self.subsession_order),
+            subsession_exclusions=[] if self.multi_day_enabled else list(self.subsession_exclusions),
+            subsession_order_is_default=not self.multi_day_enabled and self.subsession_order_is_default,
             save_raw=p.save_raw,
             analog_inputs=p.analog_inputs,
             camera_adc_channel=self.behavior.camera_adc_channel or None,
@@ -1084,6 +1093,8 @@ def _legacy_session_resume(session_dir: Path) -> LocalSessionResume | None:
         settings = PipelineGuiSettings.from_json(json.dumps({
             "basepath": source,
             "subsession_order": list(params.get("subsession_order") or []),
+            "subsession_exclusions": list(params.get("subsession_exclusions") or []),
+            "subsession_order_is_default": bool(params.get("subsession_order_is_default", False)),
             "xml_path": str(params.get("xml_path") or ""),
             "chanmap_path": str(params.get("chanmap_mat_path") or ""),
             "preprocess": preprocess,

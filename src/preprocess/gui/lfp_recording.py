@@ -2,9 +2,10 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from hashlib import sha256
 from io import BytesIO
 from itertools import pairwise
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import os
 import struct
 from tempfile import NamedTemporaryFile
@@ -29,7 +30,7 @@ from src.preprocess.wildx_np import channel_map_data, session_recordings
 from .anatomical_map import channel_groups_from_chanmap_data, load_anatomical_map_csv
 
 
-ROLES = ("Ripple", "RippleNoise", "Theta", "SharpWave", "SlowWave", "DentateSpike", "Bad")
+ROLES = ("Ripple", "RippleNoise", "Theta", "SharpWave", "SlowWave", "DentateSpike", "DentateMolecular", "Bad")
 EVENT_COLORS = ("#57d8b1", "#ffb75d", "#ff8290", "#88acf5", "#c7a4ec", "#88d0ed")
 
 
@@ -69,6 +70,7 @@ class EventLane:
     artifact: bool = False
     paired_peaks: np.ndarray | None = None
     unpaired_peaks: np.ndarray | None = None
+    source_path: Path | None = None
 
     def in_window(self, first: float, last: float) -> tuple[np.ndarray, np.ndarray]:
         stop = np.searchsorted(self.timestamps[:, 0], last, side="right")
@@ -174,7 +176,7 @@ def _file_stamp(path: Path) -> tuple[int, int] | None:
 
 class LfpRecording:
     def __init__(
-        self, path: Path, chanmap: Path | None = None, *, xml_path: Path | None = None,
+        self, path: Path, chanmap: Path | None = None, *, xml_path: Path | None = None, load_events: bool = True,
     ) -> None:
         self.path = path.resolve()
         self.session_path = self.path.with_suffix(".session.mat")
@@ -194,7 +196,7 @@ class LfpRecording:
         del signal
         self.basepath = self.path.parent
         self.source_kind = "LFP"
-        self._configure_recording(session, xml_path, chanmap, use_saved_epochs=True)
+        self._configure_recording(session, xml_path, chanmap, load_events=load_events, use_saved_epochs=True)
 
     def _configure_recording(
         self, session: dict, xml_path: Path | None, chanmap: Path | None, *,
@@ -203,6 +205,7 @@ class LfpRecording:
         self.sample_count = sum(chunk.samples for chunk in self.chunks)
         self.duration = self.sample_count / self.rate
         self.source_paths = tuple(dict.fromkeys(chunk.path for chunk in self.chunks))
+        self.session_stamp = _file_stamp(self.session_path) if self.session_path is not None else None
         self.general = session.get("general", {})
         if not isinstance(self.general, dict):
             raise ValueError("session.general must be a scalar structure.")
@@ -231,6 +234,7 @@ class LfpRecording:
         self.xml_stamp = _file_stamp(self.xml_path)
         self.notes: list[str] = []
         self.filter_edges: tuple[int, ...] | None = None
+        self.epoch_names = getattr(self, "epoch_names", ())
         self.mergepoints_path = self.basepath / f"{self.basename}.MergePoints.events.mat" if use_saved_epochs else None
         self.mergepoints_stamp: tuple[int, int] | None = None
         self.filter_boundary_error: str | None = None
@@ -270,6 +274,10 @@ class LfpRecording:
         if self.xml_mapping_error is not None:
             self.pipeline_channel_ids = None
             self.channel_mapping_issue = self.xml_mapping_error
+        epochs = session.get("epochs", [])
+        self.session_epochs = [epoch for epoch in np.asarray(epochs, dtype=object).reshape(-1)
+                               if isinstance(epoch, dict)]
+        self.event_timeline_verified = load_events
         self.lanes: list[EventLane] = []
         if load_events:
             self.load_events(session)
@@ -312,6 +320,9 @@ class LfpRecording:
                 raise ValueError("The MergePoints duration differs from the LFP length by more than a sample.")
             # A half-open epoch starts at the first output sample at or after its start time.
             internal = np.ceil(positions[1:, 0] - sample_tolerance).clip(0, self.sample_count)
+        labels = tuple(_epoch_basename(label) for label in np.asarray(data.get("foldernames", []), dtype=str).reshape(-1))
+        if len(labels) == len(seconds):
+            self.epoch_names = labels
         return tuple(dict.fromkeys((0, *(int(position) for position in internal), self.sample_count)))
 
     def display_filter_boundary_error(self) -> str | None:
@@ -452,7 +463,7 @@ class LfpRecording:
     def cleared_roles(self, tags: dict[str, list[int]]) -> list[str]:
         return [role for role in ROLES[:-1] if role in self.source_role_fields and not tags[role]]
 
-    def read_copy(self, path: Path) -> dict[str, list[int]]:
+    def read_copy(self, path: Path, *, auto_source: str | None = None) -> dict[str, list[int]]:
         if self.channel_mapping_issue is not None:
             raise ValueError(self.channel_mapping_issue)
         if not self.metadata_current():
@@ -469,6 +480,8 @@ class LfpRecording:
             raise ValueError("The selected copy points to a different source session folder.")
         tags = self.read_tags(session)
         info = loadmat(path, simplify_cells=True, variable_names=["preprocessLfpViewer"]).get("preprocessLfpViewer")
+        if auto_source is not None and (not isinstance(info, dict) or info.get("autoSource") != auto_source):
+            raise ValueError("This tag copy is not an automatic save for the current recording.")
         if info is None:
             if set(tags["Bad"]) - self.protected:
                 raise ValueError("The selected copy does not identify which extra Bad channels were assigned manually.")
@@ -493,6 +506,16 @@ class LfpRecording:
             if set(tags["Bad"]) != set(manual) | self.protected:
                 raise ValueError("The copy's Bad channels do not match the current exclusions and its manual Bad list.")
             tags["Bad"] = manual
+        if auto_source is not None:
+            original_length = info.get("contentLength")
+            checksum = info.get("contentSHA256")
+            if not isinstance(original_length, (int, np.integer)) or not isinstance(checksum, str):
+                raise ValueError("The automatic tag copy has no valid integrity marker.")
+            expected_marker = _copy_marker(_viewer_copy_info(self, tags, auto_source, original_length, checksum))
+            with path.open("rb") as handle:
+                if (original_length < 128 or original_length + len(expected_marker) != os.fstat(handle.fileno()).st_size
+                        or _hash_prefix(handle, original_length) != checksum or handle.read() != expected_marker):
+                    raise ValueError("The automatic tag copy was modified. Move it aside before saving new tags.")
         return tags
 
     def load_contacts(self, chosen: Path | None, *, hardware_map: dict | None = None) -> None:
@@ -584,7 +607,7 @@ class LfpRecording:
                    "artifacthigh": ("Artifact high", 2)}
         for path in paths:
             field = path.name[len(stem):-len(".events.mat")]
-            if field.lower() in {"mergepoints", "digitalin"}:
+            if field.lower() in {"mergepoints", "digitalin", "ripples", "swr", "deltawaves", "dentatespikes", "thetacycles"}:
                 continue
             name, color = primary.get(field.lower(), (field, 3 + len(self.lanes) % 3))
             try:
@@ -608,7 +631,7 @@ class LfpRecording:
                     self.lanes.append(EventLane(
                         name, EVENT_COLORS[color], stamps[order], np.sort(peaks[np.isfinite(peaks)]),
                         color in (1, 2), peaks[valid][order] if paired else None,
-                        unpaired[np.isfinite(unpaired)],
+                        unpaired[np.isfinite(unpaired)], path.resolve(),
                     ))
             except (OSError, TypeError, ValueError, NotImplementedError, OverflowError, MatReadError) as exc:
                 self.notes.append(f"{path.name}: {exc}")
@@ -667,6 +690,10 @@ def _verified_rate(rates: list[float]) -> float:
     return rates[0]
 
 
+def _epoch_basename(value: str) -> str:
+    return PurePosixPath(value.replace("\\", "/").rstrip("/")).name
+
+
 def _aligned_dat_events(folder: Path, basename: str, names: list[str], chunks: list[SignalChunk], rate: float) -> bool:
     mergepoints = folder / f"{basename}.MergePoints.events.mat"
     if len(chunks) == 1 and not mergepoints.is_file():
@@ -675,27 +702,38 @@ def _aligned_dat_events(folder: Path, basename: str, names: list[str], chunks: l
         return False
     try:
         data = loadmat(mergepoints, simplify_cells=True, variable_names=["MergePoints"])["MergePoints"]
-        recorded = list(np.asarray(data["foldernames"], dtype=str).reshape(-1))
-        times = np.asarray(data["timestamps"], dtype=float).reshape(-1, 2)
+        recorded = [_epoch_basename(value) for value in np.asarray(data["foldernames"], dtype=str).reshape(-1)]
+        actual = [_epoch_basename(value) for value in names]
+        times = _interval_rows(data["timestamps"])
+        samples = _interval_rows(data["timestamps_samples"]) if "timestamps_samples" in data else None
     except (OSError, KeyError, TypeError, ValueError, NotImplementedError, MatReadError):
         return False
     ends = np.cumsum([chunk.samples for chunk in chunks])
     expected = np.column_stack((np.r_[0, ends[:-1]], ends))
-    return recorded == names and np.array_equal(np.rint(times * rate), expected)
+    if (not all(actual) or len(set(actual)) != len(actual) or recorded != actual
+            or times.shape != expected.shape or not np.isfinite(times).all()):
+        return False
+    positions = times * rate
+    tolerance = 32 * np.finfo(float).eps * max(1, int(ends[-1]))
+    return (np.allclose(positions, expected, rtol=0, atol=tolerance)
+            and (samples is None or np.array_equal(samples, expected)))
 
 
 class DatRecording(LfpRecording):
     def __init__(
         self, basepath: Path, *, xml_path: Path | None = None, chanmap: Path | None = None,
-        order: list[str] | None = None, probe_assignments: list[dict] | None = None,
+        order: list[str] | None = None, exclusions: list[str] | None = None, order_is_default: bool = False,
+        probe_assignments: list[dict] | None = None,
     ) -> None:
         self.basepath = basepath
         self.basename = basepath.name
         self.source_kind = "DAT"
         adjacent_xml = basepath / f"{self.basename}.xml"
         xml_path = xml_path or (adjacent_xml if adjacent_xml.is_file() else None)
+        self.explicit_subsession_selection = bool(exclusions or (order and not order_is_default))
         paths = discover_subsessions(basepath, sort_files=True, alt_sort=None, ignore_folders=[],
-                                     subsession_order=order)
+                                     subsession_order=order, subsession_exclusions=exclusions,
+                                     subsession_order_is_default=order_is_default)
         direct = basepath / f"{self.basename}.dat"
         if not paths and order:
             raise ValueError("The requested epoch order has no matching acquisition files in this Basepath.")
@@ -810,6 +848,8 @@ class DatRecording(LfpRecording):
         if not rates and session_rate is not None:
             rates.append(session_rate)
         self.rate = _verified_rate(rates)
+        self.epoch_names = tuple(names)
+        self.acquisition_clock_verified = bool(paths and not needs_session_width and not needs_session_rate)
         self.path = self.chunks[0].path
         expected_samples = sum(chunk.samples for chunk in self.chunks)
         samples_match = ("nSamples" in extra and extra["nSamples"] == expected_samples) or (
@@ -817,14 +857,36 @@ class DatRecording(LfpRecording):
         )
         if paths and (needs_session_width or needs_session_rate) and not samples_match:
             raise ValueError("The session metadata does not verify the total sample count of the raw DAT epochs.")
-        metadata_matches = (bool(session) and names_match and samples_match and session_width == self.count
-                            and session_rate is not None and np.isclose(session_rate, self.rate))
-        self.session_path = session_candidate if metadata_matches else None
-        aligned = metadata_matches and (
-            not paths or _aligned_dat_events(basepath, self.basename, names, self.chunks, self.rate)
+        self.dat_event_mergepoints = basepath / f"{self.basename}.MergePoints.events.mat"
+        self._dat_event_mergepoints_identity = self.event_mergepoints_identity()
+        epoch_order_matches = not paths or _aligned_dat_events(basepath, self.basename, names, self.chunks, self.rate)
+        epoch_order_matches = epoch_order_matches and self.event_mergepoints_current()
+        if self.explicit_subsession_selection and self._dat_event_mergepoints_identity is None:
+            epoch_order_matches = False
+        # Older MATLAB edit controls rounded the displayed value to six
+        # significant digits. Trust the independently verified epoch grid.
+        rounded_samples = (
+            not samples_match and self.acquisition_clock_verified and epoch_order_matches
+            and self._dat_event_mergepoints_identity is not None
+            and extra.get("nSamples") == float(f"{expected_samples:.6g}")
         )
+        metadata_matches = (bool(session) and names_match and (samples_match or rounded_samples)
+                            and session_width == self.count and session_rate is not None
+                            and np.isclose(session_rate, self.rate))
+        if self.explicit_subsession_selection and not epoch_order_matches:
+            metadata_matches = False
+        self.session_path = session_candidate if metadata_matches else None
+        aligned = metadata_matches and epoch_order_matches
+        view_session = session if metadata_matches else {}
+        if self.explicit_subsession_selection and not metadata_matches and (
+            bool(session) and names_match and session_width == self.count
+            and session_rate is not None and np.isclose(session_rate, self.rate)
+        ):
+            view_session = {"channelTags": session.get("channelTags", {})}
+        if rounded_samples and metadata_matches:
+            view_session = {**session, "epochs": []}
         self._configure_recording(
-            session if metadata_matches else {}, xml_path, chanmap, hardware_map=hardware_map,
+            view_session, xml_path, chanmap, hardware_map=hardware_map,
             load_events=aligned, use_saved_epochs=not paths,
         )
         if self.session_path is None:
@@ -835,13 +897,26 @@ class DatRecording(LfpRecording):
             self.notes.append("Saved event timing is unavailable because the raw epoch order cannot be verified.")
 
 
+    def event_mergepoints_identity(self) -> tuple[int, int, int, int] | None:
+        try:
+            info = self.dat_event_mergepoints.stat()
+        except FileNotFoundError:
+            return None
+        return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+
+    def event_mergepoints_current(self) -> bool:
+        return self.event_mergepoints_identity() == self._dat_event_mergepoints_identity
+
+
 def open_basepath_recording(
     basepath: Path, *, xml_path: Path | None = None, chanmap: Path | None = None, order: list[str] | None = None,
+    exclusions: list[str] | None = None, order_is_default: bool = False,
     probe_assignments: list[dict] | None = None,
 ) -> LfpRecording:
     basepath = basepath.resolve(strict=True)
     try:
         return DatRecording(basepath, xml_path=xml_path, chanmap=chanmap, order=order,
+                            exclusions=exclusions, order_is_default=order_is_default,
                             probe_assignments=probe_assignments)
     except _NoDatRecording:
         lfp = basepath / f"{basepath.name}.lfp"
@@ -943,7 +1018,37 @@ def _set_channels(data: bytes | None, channels: list[int]) -> bytes:
     return _pack_struct(prefix, fields)
 
 
-def save_session_copy(recording: LfpRecording, destination: Path, tags: dict[str, list[int]]) -> None:
+def _copy_marker(info: dict) -> bytes:
+    buffer = BytesIO()
+    savemat(buffer, {"preprocessLfpViewer": info})
+    return buffer.getvalue()[128:]
+
+
+def _hash_prefix(handle, length: int) -> str:
+    digest = sha256()
+    handle.seek(0)
+    while length > 0:
+        block = handle.read(min(length, 1024 * 1024))
+        if not block:
+            raise ValueError("The tag copy ended before its integrity marker.")
+        digest.update(block)
+        length -= len(block)
+    return digest.hexdigest()
+
+
+def _viewer_copy_info(recording, tags, auto_source=None, length=None, checksum=None) -> dict:
+    info = {
+        "version": 1,
+        "manualBad": np.asarray([ch + 1 for ch in tags["Bad"]], dtype=np.float64),
+        "mapLayout": recording.map_layout or "",
+    }
+    if auto_source is not None:
+        info.update(autoSource=auto_source, contentLength=np.int64(length), contentSHA256=checksum)
+    return info
+
+
+def save_session_copy(recording: LfpRecording, destination: Path, tags: dict[str, list[int]], *,
+                      auto_source: str | None = None) -> None:
     """Publish a separate Level 5 MAT only once, after fully writing its temporary file."""
     recording.validate_assignment_save(tags)
     source = recording.session_path
@@ -1005,12 +1110,6 @@ def save_session_copy(recording: LfpRecording, destination: Path, tags: dict[str
     payload = _pack_struct(prefix, fields)
     if compressed:
         payload = _element(_MI_COMPRESSED, zlib.compress(payload))
-    info = BytesIO()
-    savemat(info, {"preprocessLfpViewer": {
-        "version": 1,
-        "manualBad": np.asarray([ch + 1 for ch in tags["Bad"]], dtype=np.float64),
-        "mapLayout": recording.map_layout or "",
-    }})
     end_stat = source.stat()
     if (end_stat.st_size, end_stat.st_mtime_ns) != (source_stat.st_size, source_stat.st_mtime_ns):
         raise ValueError("The source session changed during copying. Reopen the LFP before saving.")
@@ -1022,7 +1121,9 @@ def save_session_copy(recording: LfpRecording, destination: Path, tags: dict[str
             handle.write(header)
             for name, buffer in variables:
                 handle.write(payload if name == "session" else buffer.getbuffer()[128:])
-            handle.write(info.getbuffer()[128:])
+            length = handle.tell()
+            checksum = _hash_prefix(handle, length) if auto_source is not None else None
+            handle.write(_copy_marker(_viewer_copy_info(recording, tags, auto_source, length, checksum)))
             handle.flush()
             os.fsync(handle.fileno())
         os.link(temp_path, destination)

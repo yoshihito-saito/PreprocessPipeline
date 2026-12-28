@@ -12,6 +12,7 @@ from matplotlib.colors import to_hex
 from PySide6.QtCore import QBuffer, QElapsedTimer, QIODevice, QPointF, QRectF, QSignalBlocker, QTimer, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QImage, QKeySequence, QMouseEvent, QPainter, QPainterPath, QPen, QPixmap, QShortcut
 from scipy import signal
+from scipy.io import loadmat
 from scipy.io.matlab import MatReadError
 from scipy.spatial import cKDTree
 from PySide6.QtWidgets import (
@@ -21,7 +22,9 @@ from PySide6.QtWidgets import (
     QWidgetAction,
 )
 
-from .lfp_recording import ROLES, DisplayFilterBoundaryError, LfpRecording, save_session_copy
+from .lfp_recording import (
+    EVENT_COLORS, ROLES, DisplayFilterBoundaryError, EventLane, LfpRecording, _interval_rows, save_session_copy,
+)
 
 
 BACKGROUND = "#101216"
@@ -38,7 +41,8 @@ GUTTER = 82
 FOOTER = 44
 ROLE_LABELS = {
     "Ripple": "Ripple", "RippleNoise": "Ripple noise", "Theta": "Theta",
-    "SharpWave": "Sharp wave", "SlowWave": "Slow wave", "DentateSpike": "Dentate spike", "Bad": "Bad",
+    "SharpWave": "Sharp wave", "SlowWave": "Delta / slow wave", "DentateSpike": "Dentate hilus",
+    "DentateMolecular": "Dentate molecular", "Bad": "Bad",
 }
 PALETTES = (
     "summer", "white", "Greys", "Purples", "Blues", "Greens", "Oranges", "Reds",
@@ -575,7 +579,7 @@ class ProbeCanvas(QWidget):
         self._project_contacts()
 
     def _contact_area(self) -> QRectF:
-        return QRectF(0, 23, self.width(), max(1, self.height() - 23))
+        return QRectF(0, 23, self.width(), max(1, self.height() - 40))
 
     def _project_contacts(self) -> None:
         self._overlap_timer.stop()
@@ -634,7 +638,6 @@ class ProbeCanvas(QWidget):
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         p.fillRect(self.rect(), QColor(BACKGROUND))
         p.setPen(QColor(MUTED))
-        self.label_hits.clear()
         if not self.groups:
             p.drawText(self.rect().adjusted(10, 0, -10, 0),
                        Qt.AlignmentFlag.AlignCenter.value | Qt.TextFlag.TextWordWrap.value, "No probe geometry")
@@ -656,39 +659,41 @@ class ProbeCanvas(QWidget):
 
         p.save()
         p.setClipRect(area)
-        used = []
-        labels = []
+        edge = self.marker_radius + 3
+        obstacles = []
+        visible = {}
         for channel in sorted(self.hits, key=lambda ch: ch in self.viewer.selected):
             dot = self.hits[channel]
-            if not area.adjusted(-8, -8, 8, 8).contains(dot):
-                continue
-            selected = channel in self.viewer.selected
-            diamond = channel in self.diamonds
-            spacing = self.point_spacing[channel]
-            radius = self.marker_radius
-            self.viewer.draw_contact(p, channel, dot, radius=radius, diamond=diamond)
-            extent = radius + (3 if selected else 1)
-            used.append(QRectF(dot.x() - extent, dot.y() - extent, 2 * extent, 2 * extent))
-            if area.contains(dot) and (spacing >= 9 or selected):
-                labels.append((selected, channel, dot, extent))
+            bounds = QRectF(dot.x() - edge, dot.y() - edge, 2 * edge, 2 * edge)
+            if bounds.intersects(area):
+                self.viewer.draw_contact(p, channel, dot, radius=self.marker_radius,
+                                         diamond=channel in self.diamonds)
+                obstacles.append(bounds)
+                if area.contains(dot):
+                    visible[channel] = dot
+
         p.setFont(_channel_number_font(p.font()))
         metrics = p.fontMetrics()
-        for selected, channel, dot, extent in sorted(labels, key=lambda item: not item[0]):
-            text = str(channel)
-            width = metrics.horizontalAdvance(text)
-            height = metrics.height()
+        height = metrics.height()
+        label_hits = {}
+        for channel, dot in visible.items():
+            width = metrics.horizontalAdvance(str(channel)) + 1
             top = dot.y() - height / 2
-            positions = (dot.x() + extent + 2, dot.x() - width - extent - 2)
-            for x in positions:
+            for x in (dot.x() + edge + 2, dot.x() - edge - width - 2):
                 rect = QRectF(x, top, width, height)
-                if not area.contains(rect) or any(rect.intersects(other) for other in used):
-                    continue
-                visible = self.viewer.channel_in_view(channel)
-                p.setPen(QColor(TEXT if selected else MUTED if visible else HIDDEN))
-                p.drawText(rect, Qt.AlignmentFlag.AlignVCenter, text)
-                self.label_hits[channel] = rect
-                used.append(rect.adjusted(-2, 0, 2, 0))
+                if area.contains(rect) and not any(rect.intersects(other) for other in obstacles):
+                    label_hits[channel] = rect
+                    obstacles.append(rect.adjusted(-2, 0, 2, 0))
+                    break
+            else:
+                label_hits.clear()
                 break
+        self.label_hits = label_hits
+        for channel, rect in label_hits.items():
+            color = (TEXT if channel in self.viewer.selected else
+                     MUTED if self.viewer.channel_in_view(channel) else HIDDEN)
+            p.setPen(QColor(color))
+            p.drawText(rect, Qt.AlignmentFlag.AlignVCenter, str(channel))
         if self.drag_start is not None and self.drag_end is not None:
             box = QRectF(self.drag_start, self.drag_end).normalized()
             p.fillRect(box, _rgba(SELECTION_EDGE, 36))
@@ -696,6 +701,10 @@ class ProbeCanvas(QWidget):
             p.setBrush(Qt.BrushStyle.NoBrush)
             p.drawRect(box)
         p.restore()
+        if visible and not self.label_hits:
+            p.setPen(QColor(MUTED))
+            p.drawText(QRectF(3, area.bottom(), self.width() - 6, 17), Qt.AlignmentFlag.AlignCenter,
+                       "Zoom for labels · Channel numbers lists all")
 
     def _contact_at(self, point: QPointF) -> tuple[int | None, tuple[int, ...], bool]:
         area = self._contact_area()
@@ -844,11 +853,106 @@ class ProbeCanvas(QWidget):
         elif choices:
             text = "Contacts share this position. Click to choose a channel."
         elif ambiguous:
-            text = "Contacts are too close to select here. Zoom in or choose the channel in Groups."
+            text = "Contacts are too close to select here. Zoom in or use Channel numbers."
         else:
             QToolTip.hideText()
             return
         QToolTip.showText(event.globalPosition().toPoint(), text, self)
+
+
+class EpochOverview(QWidget):
+    """Show the recording timeline and seek the waveform with one click."""
+
+    def __init__(self, viewer: LfpViewer) -> None:
+        super().__init__(viewer)
+        self.viewer = viewer
+        self.segments = self._recording_segments()
+        self.setFixedHeight(35)
+        self.setMouseTracking(True)
+        self.setAccessibleName("Session epochs")
+
+    def _recording_segments(self) -> list[tuple[str, float, float]]:
+        from .lfp_detection import verified_edges
+
+        recording = self.viewer.recording
+        saved = []
+        raw_epochs_verified = (
+            recording.source_kind == "DAT"
+            and (getattr(recording, "acquisition_clock_verified", False) or recording.filter_edges is not None)
+        )
+        if (recording.event_timeline_verified and not raw_epochs_verified
+                and not recording.path.with_suffix(".lfp_metadata.json").is_file()):
+            for index, epoch in enumerate(recording.session_epochs, 1):
+                try:
+                    start, stop = float(epoch["startTime"]), float(epoch["stopTime"])
+                except (KeyError, TypeError, ValueError):
+                    continue
+                if math.isfinite(start) and math.isfinite(stop) and 0 <= start < stop <= recording.duration + 1 / recording.rate:
+                    saved.append((str(epoch.get("name") or f"Epoch {index}"), start, min(stop, recording.duration)))
+        if saved:
+            return sorted(saved, key=lambda item: item[1])
+        if recording.source_kind == "LFP":
+            try:
+                edges = verified_edges(recording)
+            except (KeyError, TypeError, ValueError, OSError):
+                edges = (0, recording.sample_count)
+        else:
+            edges = recording.filter_edges or tuple(np.r_[0, np.cumsum([chunk.samples for chunk in recording.chunks])])
+        names = recording.epoch_names
+        return [(names[index] if len(names) == len(edges) - 1 and names[index] else f"Epoch {index + 1}",
+                 start / recording.rate, stop / recording.rate)
+                for index, (start, stop) in enumerate(zip(edges, edges[1:]))]
+
+    def _bar(self) -> QRectF:
+        return QRectF(6, 15, max(1, self.width() - 12), 18)
+
+    def _x(self, time: float) -> float:
+        bar = self._bar()
+        return bar.x() + bar.width() * time / self.viewer.recording.duration
+
+    def _time(self, point: QPointF) -> float | None:
+        bar = self._bar()
+        if not bar.contains(point):
+            return None
+        return min(1.0, max(0.0, (point.x() - bar.left()) / bar.width())) * self.viewer.recording.duration
+
+    def paintEvent(self, _event) -> None:  # noqa: N802
+        painter = QPainter(self)
+        bar = self._bar()
+        painter.fillRect(self.rect(), QColor(BACKGROUND))
+        painter.setPen(QColor(MUTED))
+        painter.drawText(QRectF(6, 0, self.width() - 12, 14), Qt.AlignmentFlag.AlignVCenter, "Session epochs")
+        painter.fillRect(bar, QColor(GRID))
+        if self.viewer.recording.duration <= 0:
+            return
+        for index, (name, start, stop) in enumerate(self.segments):
+            left, right = self._x(start), self._x(stop)
+            rect = QRectF(left, bar.top(), max(1, right - left), bar.height()).intersected(bar)
+            painter.fillRect(rect, _rgba(EVENT_COLORS[index % len(EVENT_COLORS)], 220))
+            if rect.width() > 20:
+                text = painter.fontMetrics().elidedText(name, Qt.TextElideMode.ElideRight, max(1, int(rect.width() - 8)))
+                painter.setPen(QColor(BACKGROUND))
+                painter.drawText(rect.adjusted(4, 0, -4, 0), Qt.AlignmentFlag.AlignVCenter, text)
+        left, right = self._x(self.viewer.start), self._x(self.viewer.start + self.viewer.span)
+        window_width = min(bar.width(), max(3, right - left))
+        left = max(bar.left(), min(bar.right() - window_width, left))
+        painter.setPen(QPen(QColor(TEXT), 1))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawRect(QRectF(left, bar.top() + 0.5, window_width, bar.height() - 1))
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton and (time := self._time(event.position())) is not None:
+            self.viewer.set_range(time - self.viewer.span / 2, self.viewer.span)
+            event.accept()
+
+    def mouseMoveEvent(self, event) -> None:  # noqa: N802
+        time = self._time(event.position())
+        if time is None:
+            QToolTip.hideText()
+            return
+        names = [f"{name} · {start:.3f}–{stop:.3f} s"
+                 for name, start, stop in self.segments if start <= time <= stop]
+        QToolTip.showText(event.globalPosition().toPoint(), "\n".join(names) or f"{time:.3f} s", self)
 
 
 class LfpViewer(QWidget):
@@ -860,6 +964,9 @@ class LfpViewer(QWidget):
     ) -> None:
         super().__init__(parent)
         self.recording = recording
+        self._detected_lane_indices: dict[str, int] = {}
+        self._event_target_chosen = False
+        self._initial_swr_selected = False
         self.sample_count = recording.sample_count
         self._source_stamp = tuple(self._file_stamp(path) for path in recording.source_paths)
         self._source_timer = QElapsedTimer()
@@ -868,6 +975,13 @@ class LfpViewer(QWidget):
         self.metadata_stale = False
         self.tags = {role: list(channels) for role, channels in self.recording.source_tags.items()}
         self.tags["Bad"] = sorted(set(manual_bad or ()).intersection(range(recording.count)))
+        self.pipeline_manual_bad = set(self.tags["Bad"])
+        self.manual_bad_issue: str | None = None
+        self.tag_destination = None
+        self.tag_copy_stamp = None
+        self.local_tags_loaded = False
+        self.tag_copy_message = ""
+        self.tag_destination_blocked = False
         self.saved_tags = {role: list(channels) for role, channels in self.tags.items()}
         self.saved_protected = self.recording.protected
         self.hidden: set[int] = set()
@@ -905,6 +1019,8 @@ class LfpViewer(QWidget):
         layout.setSpacing(8)
         self.controls = self._build_controls()
         self._build_toolbar(layout)
+        self.epoch_bar = EpochOverview(self)
+        layout.addWidget(self.epoch_bar)
         layout.addWidget(self.bandpass_status)
         center = QFrame()
         center.setObjectName("signalSurface")
@@ -1173,6 +1289,7 @@ class LfpViewer(QWidget):
                     self.event_target.setCurrentIndex(i)
                     break
         self.event_target.currentIndexChanged.connect(self._clear_current_event)
+        self.event_target.activated.connect(self._event_target_activated)
         box.addWidget(self.event_target)
         box.addWidget(self.lane_checks)
         self.lane_limit_label = QLabel()
@@ -1231,8 +1348,10 @@ class LfpViewer(QWidget):
         self.group_scroll.setMinimumHeight(108)
         self.group_scroll.setWidget(self.channel_groups)
         self.channel_tabs = QTabWidget()
-        self.channel_tabs.addTab(self.group_scroll, "Groups")
+        self.channel_tabs.addTab(self.group_scroll, "Channel numbers")
         self.channel_tabs.addTab(self.probe, "Geometry")
+        self.channel_tabs.setTabToolTip(0, "Show every channel number for the current probe selection.")
+        self.channel_tabs.setTabToolTip(1, "Show physical contacts. Click to identify a channel.")
         self.channel_tabs.setTabEnabled(1, bool(self.recording.contacts))
         self.channel_tabs.setCurrentIndex(1 if self.recording.contacts else 0)
         self.geometry_fit = QToolButton()
@@ -1244,6 +1363,7 @@ class LfpViewer(QWidget):
         self.channel_tabs.currentChanged.connect(
             lambda _index: self.geometry_fit.setVisible(self.channel_tabs.currentWidget() is self.probe)
         )
+        self.channel_tabs.currentChanged.connect(self._channel_numbers_tab_changed)
         box.addWidget(self.channel_tabs, 1)
         legend = QLabel("0-based · Ctrl/Shift-click to select")
         geometry_hint = QLabel("Wheel to zoom · right drag to pan · left drag to crop")
@@ -1319,9 +1439,10 @@ class LfpViewer(QWidget):
         tags_panel = QGroupBox("Channel Tags")
         tags_box = QVBoxLayout(tags_panel)
         tags_box.setContentsMargins(8, 8, 8, 8)
-        tags_box.setSpacing(5)
+        tags_box.setSpacing(4)
         self.tags_selection_label = QLabel()
         self.tags_selection_label.setWordWrap(True)
+        self.tags_selection_label.setToolTip("Choose contacts in the signal or channel map to assign roles.")
         tags_box.addWidget(self.tags_selection_label)
         self.assignment_state = QLabel("Unsaved assignments")
         self.assignment_state.setObjectName("hintLabel")
@@ -1329,30 +1450,47 @@ class LfpViewer(QWidget):
         self.conflict_label = QLabel("Incompatible roles. Hover for channels.")
         self.conflict_label.setWordWrap(True)
         tags_box.addWidget(self.conflict_label)
+        instructions = QLabel("0-based IDs. Select a channel, then click a role. Click again to clear.")
+        instructions.setWordWrap(True)
+        instructions.setObjectName("hintLabel")
+        tags_box.addWidget(instructions)
         self.role_buttons = {}
+        self.role_values = {}
+        self.tags_selection_label.setAccessibleName("Selected channels for tag assignment")
         tags_grid = QGridLayout()
         tags_grid.setSpacing(4)
-        for i, role in enumerate(ROLES):
-            label = "Pipeline Bad" if role == "Bad" and self.recording.session_path is None else ROLE_LABELS[role]
+        tags_grid.setColumnStretch(1, 1)
+        role_order = ("Ripple", "SharpWave", "RippleNoise", "Theta", "SlowWave",
+                      "DentateSpike", "DentateMolecular")
+        for row, role in enumerate(role_order):
+            label = {"RippleNoise": "Ripple noise (optional)", "SlowWave": "Delta",
+                     "DentateMolecular": "Molecular"}.get(role, ROLE_LABELS[role])
             button = self._button(label, lambda checked, value=role: self.toggle_role(value))
             button.setCheckable(True)
             self.role_buttons[role] = button
-            tags_grid.addWidget(button, i // 3, i % 3)
+            value = QLabel()
+            value.setWordWrap(True)
+            self.role_values[role] = value
+            tags_grid.addWidget(button, row, 0)
+            tags_grid.addWidget(value, row, 1)
         tags_box.addLayout(tags_grid)
-        row = QHBoxLayout()
-        load = self._button("Load Tags…", self.open_assignments)
-        self.load_tags_button = load
-        load.setToolTip("Open channel assignments from a saved CellExplorer session copy")
-        row.addWidget(load)
-        self.save_button = self._button("Save Copy…", self.save_assignments)
-        self.save_button.setObjectName("primaryButton")
-        row.addWidget(self.save_button)
-        tags_box.addLayout(row)
+        tools = QToolButton()
+        tools.setText("Tag files")
+        tools.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        actions = QMenu(tools)
+        self.load_tags_button = actions.addAction("Import channel tags…", self.open_assignments)
+        self.save_button = actions.addAction("Export channel tags…", self.save_assignments)
+        self.discard_tags_action = actions.addAction("Discard tag edits", self.discard_tag_edits)
+        tools.setMenu(actions)
+        tags_box.addWidget(tools, 0, Qt.AlignmentFlag.AlignLeft)
         self.copy_status = QLabel()
         self.copy_status.setObjectName("hintLabel")
         self.copy_status.setWordWrap(True)
         tags_box.addWidget(self.copy_status)
         return tags_panel
+
+    def _visible_selection(self) -> set[int]:
+        return {channel for channel in self.selected if self.channel_in_view(channel)}
 
     def _bind_shortcuts(self) -> None:
         self._shortcuts = []
@@ -1437,6 +1575,91 @@ class LfpViewer(QWidget):
         lanes = len(self.enabled_lanes())
         room = self.canvas.height() - FOOTER if hasattr(self, "canvas") else 450
         return max(self.spacing, room - lanes * 19)
+
+    def add_detected_events(self, path: Path, target: str, duration: float, *,
+                            payload: dict | None = None, focus: bool = True) -> None:
+        from .lfp_detection import TARGETS
+
+        label, field, _, color = TARGETS[target]
+        if payload is None:
+            payload = loadmat(path, simplify_cells=True, variable_names=[field])[field]
+        stamps = _interval_rows(payload.get("timestamps", []))
+        peaks = np.asarray(payload.get("peaks", []), dtype=float).reshape(-1)
+        finite_peaks = peaks[np.isfinite(peaks)]
+        if (not np.isfinite(stamps).all() or np.any(stamps[:, 0] < 0)
+                or np.any(stamps[:, 1] > duration + 1e-9) or np.any(stamps[:, 0] > stamps[:, 1])
+                or np.any(finite_peaks < 0) or np.any(finite_peaks > duration + 1e-9)):
+            raise ValueError(f"Invalid event timing in {path.name}.")
+        order = np.argsort(stamps[:, 0], kind="stable")
+        paired = None
+        extras = finite_peaks
+        if len(stamps) == len(peaks):
+            in_interval = np.isfinite(peaks) & (peaks >= stamps[:, 0]) & (peaks <= stamps[:, 1])
+            paired = np.where(in_interval, peaks, np.nan)[order]
+            extras = peaks[np.isfinite(peaks) & ~in_interval]
+        name = {"Ripple": "SWR", "SlowWave": "Delta", "DentateSpike": "Dentate", "Theta": "Theta"}[target]
+        origin = path.resolve()
+        lane = EventLane(name, EVENT_COLORS[color], stamps[order], np.sort(finite_peaks),
+                         paired_peaks=paired, unpaired_peaks=extras, source_path=origin)
+        index = self._detected_lane_indices.get(target)
+        if index is None:
+            index = next((i for i, current in enumerate(self.recording.lanes)
+                          if current.source_path == origin), None)
+        if index is None:
+            index = len(self.recording.lanes)
+            self.recording.lanes.append(lane)
+            with QSignalBlocker(self.event_target), QSignalBlocker(self.lane_checks):
+                if not self.event_target.isEnabled():
+                    self.event_target.clear()
+                    self.event_target.setEnabled(True)
+                self.event_target.addItem(name, index)
+                item = QListWidgetItem(name)
+                item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+                item.setCheckState(Qt.CheckState.Checked)
+                self.lane_checks.addItem(item)
+        else:
+            self.recording.lanes[index] = lane
+            item = self.lane_checks.item(index)
+            item.setText(name)
+            self.event_target.setItemText(index, name)
+            item.setCheckState(Qt.CheckState.Checked)
+        self._detected_lane_indices[target] = index
+        source_tip = f"{label} result\n{path}"
+        item.setToolTip(source_tip)
+        self.event_target.setItemData(index, source_tip, Qt.ItemDataRole.ToolTipRole)
+        initial_swr = target == "Ripple" and not self._initial_swr_selected
+        if target == "Ripple":
+            self._initial_swr_selected = True
+        if focus or (initial_swr and not self._event_target_chosen):
+            self.event_target.setCurrentIndex(index)
+        if self.event_target.currentData() == index:
+            self._clear_current_event()
+        else:
+            self.update_channel_scroll()
+            self.canvas.update()
+
+    def remove_detected_events(self, targets: set[str] | None = None, *, paths: set[Path] | None = None) -> None:
+        indices = {index for target, index in self._detected_lane_indices.items()
+                   if targets is None or target in targets}
+        if paths:
+            indices.update(index for index, lane in enumerate(self.recording.lanes) if lane.source_path in paths)
+        if not indices:
+            return
+        with QSignalBlocker(self.event_target), QSignalBlocker(self.lane_checks):
+            for index in sorted(indices, reverse=True):
+                del self.recording.lanes[index]
+                self.event_target.removeItem(index)
+                self.lane_checks.takeItem(index)
+            for index in range(self.event_target.count()):
+                self.event_target.setItemData(index, index)
+            self.event_target.setEnabled(bool(self.recording.lanes))
+            if not self.recording.lanes:
+                self.event_target.addItem("No saved events")
+        self._detected_lane_indices = {
+            target: index - sum(previous < index for previous in indices)
+            for target, index in self._detected_lane_indices.items() if index not in indices
+        }
+        self._clear_current_event()
 
     def enabled_lanes(self) -> list[tuple[int, object]]:
         # Keep the chosen lane visible when there is room for only some checked lanes.
@@ -1545,6 +1768,7 @@ class LfpViewer(QWidget):
             self.scale_control.setValue(350.0 / self.amplitude)
             self.spacing_control.setValue(self.spacing)
         self.update_cursor_time()
+        self.epoch_bar.update()
         self.canvas.update()
 
     def update_cursor_time(self) -> None:
@@ -1555,6 +1779,9 @@ class LfpViewer(QWidget):
     def _lane_change(self, *_args) -> None:
         self.update_channel_scroll()
         self.canvas.update()
+
+    def _event_target_activated(self, _index: int) -> None:
+        self._event_target_chosen = True
 
     def _clear_current_event(self, *_args) -> None:
         self.current_event = None
@@ -1786,14 +2013,12 @@ class LfpViewer(QWidget):
     def eligible_for_role(self, role: str) -> set[int]:
         if self.metadata_stale:
             return set()
-        selected = {channel for channel in self.selected if self.channel_in_view(channel)}
-        if role == "Bad":
-            return (selected - self.recording.protected
-                    if self.recording.pipeline_channel_ids is not None else set())
+        selected = self._visible_selection()
         eligible = selected - self.bad_channels
-        if role in ("Ripple", "RippleNoise"):
-            other = "RippleNoise" if role == "Ripple" else "Ripple"
-            eligible -= set(self.tags[other])
+        if role == "RippleNoise":
+            eligible -= set(self.tags["Ripple"]) | set(self.tags["SharpWave"])
+        elif role == "Ripple":
+            eligible -= set(self.tags["RippleNoise"])
         return eligible
 
     def select_channel(self, channel: int, modifiers=Qt.KeyboardModifier.NoModifier, *, from_probe=True) -> None:
@@ -1840,16 +2065,24 @@ class LfpViewer(QWidget):
             visible = self.display_channels()
             if channel not in visible:
                 self.channel_scroll.setValue(max(0, self.available_channels().index(channel) - len(visible) // 2))
-        elif not from_probe:
-            if self.channel_tabs.currentIndex() == 0:
-                center = self.channel_groups.cell_rect(channel).center()
-                self.group_scroll.ensureVisible(round(center.x()), round(center.y()), 16, 24)
-            else:
-                self.probe.reveal_channel(channel)
+        elif not from_probe and self.channel_tabs.currentWidget() is self.probe:
+            self.probe.reveal_channel(channel)
         self.refresh_state()
+        if self.channel_tabs.currentWidget() is self.group_scroll and channel in self.selected:
+            self._scroll_to_channel_number(channel)
+
+    def _channel_numbers_tab_changed(self, _index: int) -> None:
+        if self.channel_tabs.currentWidget() is self.group_scroll and self.selected:
+            channel = min(self.selected)
+            QTimer.singleShot(0, self.group_scroll, lambda: self._scroll_to_channel_number(channel))
+
+    def _scroll_to_channel_number(self, channel: int) -> None:
+        if channel in self.channel_groups.positions:
+            center = self.channel_groups.cell_rect(channel).center()
+            self.group_scroll.ensureVisible(round(center.x()), round(center.y()), 16, 24)
 
     def toggle_role(self, role: str) -> None:
-        if self.metadata_stale or (role == "Bad" and self.recording.pipeline_channel_ids is None):
+        if self.metadata_stale or self.tag_destination_blocked or role == "Bad":
             return
         try:
             if not self.recording.metadata_current():
@@ -1859,20 +2092,23 @@ class LfpViewer(QWidget):
             self.mark_metadata_stale()
             return
         existing = self.tags[role]
-        selected = {channel for channel in self.selected if self.channel_in_view(channel)}
-        if selected.intersection(existing):
-            existing[:] = [ch for ch in existing if ch not in selected]
-        else:
-            existing.extend(sorted(self.eligible_for_role(role)))
+        selected = self._visible_selection()
+        if len(selected) == 1:
+            channel = next(iter(selected))
+            if channel in existing:
+                existing.remove(channel)
+            elif channel in self.eligible_for_role(role):
+                existing[:] = [channel]
         self.refresh_state()
         self.tagsChanged.emit()
 
-    def set_manual_bad(self, channels: list[int]) -> None:
-        current = sorted(set(channels).intersection(range(self.recording.count)))
-        if current != sorted(self.tags["Bad"]):
-            self.tags["Bad"] = current
-            if self.recording.session_path is None:
-                self.saved_tags["Bad"] = list(current)
+    def set_manual_bad(self, channels: list[int], *, issue: str | None = None) -> None:
+        current = set(channels).intersection(range(self.recording.count))
+        if current != self.pipeline_manual_bad or issue != self.manual_bad_issue:
+            self.pipeline_manual_bad = current
+            self.manual_bad_issue = issue
+            self.tags["Bad"] = sorted(current)
+            self.saved_tags["Bad"] = sorted(current)
             self.refresh_state()
 
     def mark_metadata_stale(self) -> None:
@@ -1909,14 +2145,23 @@ class LfpViewer(QWidget):
         self.tags_selection_label.setToolTip(self.selection_label.toolTip())
         self.show_all_button.setEnabled(bool(self.hidden or self.probe_crop is not None
                                              or self.waveform_crop is not None or self.active_probe is not None))
+        visible_selection = self._visible_selection()
+        available = not self.metadata_stale and not self._source_invalid and not self.tag_destination_blocked
         for role, button in self.role_buttons.items():
-            assigned = self.selected.intersection(self.tags[role])
-            button.setEnabled(not self.metadata_stale and
-                              (role != "Bad" or self.recording.pipeline_channel_ids is not None) and
+            assigned = visible_selection.intersection(self.tags[role])
+            button.setEnabled(available and len(visible_selection) == 1 and
                               bool(assigned or self.eligible_for_role(role)))
             button.setChecked(bool(assigned))
-            button.setToolTip(f"Remove {ROLE_LABELS[role]} from selected channels"
-                              if assigned else f"Assign {ROLE_LABELS[role]} to eligible selected channels")
+            if len(visible_selection) != 1:
+                action = "Select exactly one channel."
+            elif assigned:
+                action = "Clear the selected assignment."
+            elif self.tags[role]:
+                action = "Replace the assigned channel."
+            else:
+                action = "Assign the selected channel."
+            button.setToolTip(action)
+            self.role_values[role].setText(", ".join(map(str, self.tags[role])) or "—")
         name = (self.recording.map_path.name if self.recording.map_path is not None else
                 "Recorded probe geometry" if self.recording.map_layout is not None else "No chanMap loaded")
         self.map_status.setText(f"{name}  ·  {len(self.recording.protected)} protected")
@@ -1932,10 +2177,13 @@ class LfpViewer(QWidget):
         can_copy = self.recording.session_path is not None
         restriction = ("Metadata changed. Reload to apply new channel settings." if self.metadata_stale else
                        self.recording.channel_mapping_issue)
-        self.save_button.setEnabled(can_copy and not restriction and not conflicts and not self._source_invalid)
-        self.load_tags_button.setEnabled(can_copy and not restriction and not self._source_invalid)
-        self.copy_status.setText(restriction or (
-            "No matching session.mat. Roles are temporary; Pipeline Bad affects this session's settings."
+        self.save_button.setEnabled(can_copy and not restriction and not conflicts and not self._source_invalid
+                                    and not self.tag_destination_blocked and not self.manual_bad_issue)
+        self.load_tags_button.setEnabled(can_copy and not restriction and not self._source_invalid
+                                         and not self.tag_destination_blocked)
+        self.discard_tags_action.setEnabled(self.has_unsaved_assignments())
+        self.copy_status.setText(restriction or self.manual_bad_issue or self.tag_copy_message or (
+            "No matching session.mat. Roles are temporary."
             if not can_copy else ""
         ))
         self.copy_status.setVisible(bool(self.copy_status.text()))
@@ -1972,6 +2220,22 @@ class LfpViewer(QWidget):
             QMessageBox.StandardButton.Cancel,
         ) == QMessageBox.StandardButton.Discard
 
+    def mark_tags_saved(self) -> None:
+        self.saved_tags = {role: list(channels) for role, channels in self.tags.items()}
+        self.saved_protected = self.recording.protected
+        self.refresh_state()
+
+    def load_tag_values(self, tags) -> None:
+        self.tags = {role: list(channels) for role, channels in tags.items()}
+        # Copies retain Bad for CellExplorer and integrity checking; Ephys owns the live manual list.
+        self.tags["Bad"] = sorted(self.pipeline_manual_bad)
+        self.mark_tags_saved()
+
+    def discard_tag_edits(self) -> None:
+        if self.has_unsaved_assignments() and self.approve_discard():
+            self.load_tag_values(self.saved_tags)
+            self.tagsChanged.emit()
+
     def open_assignments(self) -> None:
         if not self.approve_discard():
             return
@@ -1981,17 +2245,18 @@ class LfpViewer(QWidget):
         )
         if filename:
             try:
-                self.tags = self.recording.read_copy(Path(filename))
+                tags = self.recording.read_copy(Path(filename))
             except (OSError, KeyError, TypeError, ValueError, NotImplementedError, MatReadError) as exc:
                 QMessageBox.warning(self, "Open assignments", str(exc))
                 return
-            self.saved_tags = {role: list(channels) for role, channels in self.tags.items()}
-            self.saved_protected = self.recording.protected
+            self.load_tag_values(tags)
             self.feedback.setText(f"Loaded assignments from {Path(filename).name}")
-            self.refresh_state()
             self.tagsChanged.emit()
 
     def save_assignments(self) -> None:
+        if self.manual_bad_issue:
+            QMessageBox.warning(self, "Save session copy", self.manual_bad_issue)
+            return
         if self.metadata_stale:
             QMessageBox.warning(self, "Save session copy", "Reload the Basepath preview before saving.")
             return
@@ -2026,10 +2291,8 @@ class LfpViewer(QWidget):
             except (OSError, KeyError, TypeError, ValueError, MatReadError, zlib.error) as exc:
                 QMessageBox.warning(self, "Save session copy", str(exc))
                 return
-            self.saved_tags = {role: list(channels) for role, channels in self.tags.items()}
-            self.saved_protected = self.recording.protected
             self.feedback.setText(f"Saved CellExplorer session copy: {Path(filename).name}")
-            self.refresh_state()
+            self.mark_tags_saved()
 
     def save_screenshot(self) -> None:
         filename, _ = QFileDialog.getSaveFileName(

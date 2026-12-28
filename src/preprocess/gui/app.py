@@ -21,7 +21,7 @@ from scipy.io import loadmat
 
 from PySide6.QtCore import (
     QEventLoop, QFileSystemWatcher, QPointF, QProcess, QProcessEnvironment,
-    QRectF, QSignalBlocker, Qt, QTimer, QUrl,
+    QRectF, QSignalBlocker, Qt, QTimer, QUrl, Signal,
 )
 from PySide6.QtGui import QColor, QDesktopServices, QPainter, QPalette, QPen, QTextCharFormat, QTextCursor
 from PySide6.QtWidgets import (
@@ -78,6 +78,8 @@ from src.preprocess.behavior import (
     process_dlc_behavior,
 )
 from src.preprocess.io import (
+    _apply_explicit_subsession_order,
+    _resolve_subsession_entry,
     chanmap_exclusions,
     discover_subsessions,
     load_session_xml_metadata,
@@ -89,7 +91,10 @@ from src.preprocess.transfer import (
     is_multiday_recovery, local_receipts, remove_inventory, replacement_plan, same_metadata,
     stored_dat_digests, valid_contract, verified_backups,
 )
-from src.preprocess.multiday import MULTI_DAY_MANIFEST, MULTI_DAY_SELECTED_SUBEPOCHS_CSV, discover_multi_day_subepochs
+from src.preprocess.multiday import (
+    MULTI_DAY_MANIFEST, MULTI_DAY_SELECTED_SUBEPOCHS_CSV, _common_parent, active_multi_day_sessions,
+    default_multi_day_name, discover_multi_day_subepochs,
+)
 from src.preprocess.wildx_np import (
     has_wildx_np_marker, session_recordings, prepare_session_metadata,
     channel_map_data,
@@ -319,7 +324,9 @@ def _default_output_storage_dir(settings: PipelineGuiSettings) -> Path | None:
                 raise ValueError(f"Cannot verify multi-day destination for {local}")
             reject_links(server)
             return server
-        return basepath.resolve().parent / settings.multi_day_name.strip()
+        sessions = list(map(Path, settings.multi_day_session_paths))
+        active = active_multi_day_sessions(sessions, list(map(Path, settings.multi_day_selected_subepoch_paths)))
+        return _common_parent(active) / settings.multi_day_name.strip() if active else None
     return basepath
 
 
@@ -2269,18 +2276,24 @@ class TrackerJumpDialog(QDialog):
 
 
 class SubsessionOrderTable(QTableWidget):
+    selectionChangedByUser = Signal()
+
     def __init__(
         self,
         basepath: Path,
         paths: list[Path],
         parent: QWidget | None = None,
+        *,
+        excluded: list[str] | None = None,
     ) -> None:
         super().__init__(parent)
         self._basepath = Path(basepath).expanduser().resolve()
         self._paths = [Path(path).expanduser().resolve() for path in paths]
-        self._populating = False
-        self.setColumnCount(3)
-        self.setHorizontalHeaderLabels(["Order", "Subsession", "Discovered path"])
+        self._excluded = {_resolve_subsession_entry(path, self._basepath) for path in (excluded or ())}
+        self.setColumnCount(4)
+        self.setHorizontalHeaderLabels(["Use", "Order", "Subsession", "Discovered path"])
+        self.setWordWrap(False)
+        self.setTextElideMode(Qt.TextElideMode.ElideMiddle)
         self.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.setDragEnabled(False)
@@ -2291,9 +2304,11 @@ class SubsessionOrderTable(QTableWidget):
         self.verticalHeader().setVisible(False)
         self.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
         self.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
-        self.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
-        self.setColumnWidth(0, 70)
-        self.setColumnWidth(1, 330)
+        self.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Fixed)
+        self.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+        self.setColumnWidth(0, 60)
+        self.setColumnWidth(1, 65)
+        self.setColumnWidth(2, 300)
         self.itemChanged.connect(self._handle_item_changed)
         self.refresh()
 
@@ -2318,45 +2333,67 @@ class SubsessionOrderTable(QTableWidget):
             return path.name
         return relative.parts[0]
 
+    def exclusions(self) -> list[str]:
+        return [label for path, label in zip(self._paths, self.relative_paths(), strict=True)
+                if path in self._excluded]
+
+    def selected_count(self) -> int:
+        return len(self._paths) - len(self._excluded)
+
     def refresh(self, select_row: int | None = None) -> None:
-        self._populating = True
-        try:
+        with QSignalBlocker(self):
             self.setRowCount(len(self._paths))
-            for row, path in enumerate(self._paths):
-                order_item = QTableWidgetItem(str(row + 1))
-                name_item = QTableWidgetItem(self._display_name(path))
-                try:
-                    path_text = path.relative_to(self._basepath).as_posix()
-                except ValueError:
-                    path_text = str(path)
-                path_item = QTableWidgetItem(path_text)
-                order_item.setFlags(order_item.flags() | Qt.ItemFlag.ItemIsEditable)
-                for item in (name_item, path_item):
+            for row, (path, label) in enumerate(zip(self._paths, self.relative_paths(), strict=True)):
+                use = QTableWidgetItem()
+                use.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable | Qt.ItemFlag.ItemIsUserCheckable)
+                use.setCheckState(Qt.CheckState.Unchecked if path in self._excluded else Qt.CheckState.Checked)
+                order = QTableWidgetItem(str(row + 1))
+                order.setToolTip("Edit the rank to move this subsession.")
+                self.setItem(row, 0, use)
+                self.setItem(row, 1, order)
+                for column, value in ((2, self._display_name(path)), (3, label)):
+                    item = QTableWidgetItem(value)
                     item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
-                self.setItem(row, 0, order_item)
-                self.setItem(row, 1, name_item)
-                self.setItem(row, 2, path_item)
-            if select_row is not None and 0 <= select_row < self.rowCount():
-                self.selectRow(select_row)
-        finally:
-            self._populating = False
+                    item.setToolTip(str(path))
+                    self.setItem(row, column, item)
+        if select_row is not None and 0 <= select_row < self.rowCount():
+            self.setCurrentCell(select_row, 1)
 
     def _handle_item_changed(self, item: QTableWidgetItem) -> None:
-        if self._populating or item.column() != 0:
-            return
-        source_index = item.row()
-        try:
-            target_index = int(item.text().strip()) - 1
-        except ValueError:
-            self.refresh(source_index)
-            return
-        target_index = max(0, min(target_index, len(self._paths) - 1))
-        if target_index == source_index:
-            self.refresh(source_index)
-            return
-        path = self._paths.pop(source_index)
-        self._paths.insert(target_index, path)
-        self.refresh(target_index)
+        row = item.row()
+        if item.column() == 0:
+            if item.checkState() == Qt.CheckState.Checked:
+                self._excluded.discard(self._paths[row])
+            else:
+                self._excluded.add(self._paths[row])
+            self.selectionChangedByUser.emit()
+        elif item.column() == 1:
+            try:
+                target = int(item.text()) - 1
+            except ValueError:
+                target = -1
+            if 0 <= target < len(self._paths):
+                self._paths.insert(target, self._paths.pop(row))
+                self.refresh(target)
+            else:
+                with QSignalBlocker(self):
+                    item.setText(str(row + 1))
+
+
+class MultiDaySummary(QLineEdit):
+    activated = Signal()
+
+    def mouseReleaseEvent(self, event) -> None:
+        super().mouseReleaseEvent(event)
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.activated.emit()
+
+    def keyPressEvent(self, event) -> None:
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Space):
+            self.activated.emit()
+            event.accept()
+        else:
+            super().keyPressEvent(event)
 
 
 class MultiDaySessionOrderTable(QTableWidget):
@@ -2365,6 +2402,9 @@ class MultiDaySessionOrderTable(QTableWidget):
         paths: list[str],
         selected_subepoch_paths: list[str] | None = None,
         parent: QWidget | None = None,
+        *,
+        subepoch_order: list[str] | None = None,
+        previous_sessions: set[str] | None = None,
     ) -> None:
         super().__init__(parent)
         self._paths = list(paths)
@@ -2372,10 +2412,17 @@ class MultiDaySessionOrderTable(QTableWidget):
             self._path_key(path) for path in (selected_subepoch_paths or []) if str(path).strip()
         }
         self._has_explicit_subepoch_selection = bool(self._selected_subepoch_paths)
-        self._populating = False
-        self._rows: list[dict[str, str]] = []
-        self.setColumnCount(4)
-        self.setHorizontalHeaderLabels(["Use", "Order", "Session", "Subepoch"])
+        self._rows = self._discover_rows()
+        if self._has_explicit_subepoch_selection and previous_sessions is not None:
+            self._selected_subepoch_paths.update(
+                row["subepoch_key"] for row in self._rows
+                if self._path_key(row["session_path"]) not in previous_sessions and row["subepoch_key"]
+            )
+        self._restore_subepoch_order(subepoch_order or selected_subepoch_paths or [])
+        self.setColumnCount(6)
+        self.setHorizontalHeaderLabels(["Use session", "Day order", "Basepath", "Epoch order", "Epoch", "Use epoch"])
+        self.setWordWrap(False)
+        self.setTextElideMode(Qt.TextElideMode.ElideMiddle)
         self.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.setDragEnabled(False)
@@ -2387,10 +2434,14 @@ class MultiDaySessionOrderTable(QTableWidget):
         self.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
         self.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
         self.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Fixed)
-        self.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
-        self.setColumnWidth(0, 58)
-        self.setColumnWidth(1, 70)
-        self.setColumnWidth(2, 240)
+        self.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.Fixed)
+        self.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
+        self.horizontalHeader().setSectionResizeMode(5, QHeaderView.ResizeMode.Fixed)
+        self.setColumnWidth(0, 108)
+        self.setColumnWidth(1, 90)
+        self.setColumnWidth(2, 248)
+        self.setColumnWidth(3, 100)
+        self.setColumnWidth(5, 94)
         self.itemChanged.connect(self._handle_item_changed)
         self.refresh()
 
@@ -2401,32 +2452,29 @@ class MultiDaySessionOrderTable(QTableWidget):
     def paths(self) -> list[str]:
         return list(self._paths)
 
-    def discovered_subepoch_count(self) -> int:
-        return len(self._all_subepoch_keys_in_order())
+    def _restore_subepoch_order(self, order: list[str]) -> None:
+        rank = {self._path_key(path): index for index, path in enumerate(order)}
+        for session in self._paths:
+            positions = [index for index, row in enumerate(self._rows)
+                         if row["session_path"] == session and row["subepoch_key"] in rank]
+            ordered = sorted((self._rows[index] for index in positions), key=lambda row: rank[row["subepoch_key"]])
+            for index, row in zip(positions, ordered, strict=True):
+                self._rows[index] = row
+
+    def candidate_subepoch_paths(self) -> list[str]:
+        return [row["subepoch_key"] for row in self._rows if row["subepoch_key"]]
 
     def selected_subepoch_paths(self) -> list[str]:
-        keys = self._all_subepoch_keys_in_order()
+        keys = self.candidate_subepoch_paths()
         if not self._has_explicit_subepoch_selection:
             return keys
         return [key for key in keys if key in self._selected_subepoch_paths]
 
-    def _all_subepoch_keys_in_order(self) -> list[str]:
-        keys: list[str] = []
-        seen: set[str] = set()
-        for row in self._rows:
-            key = row.get("subepoch_key", "")
-            if not key or key in seen:
-                continue
-            seen.add(key)
-            keys.append(key)
-        return keys
-
     def _discover_rows(self) -> list[dict[str, str]]:
         rows: list[dict[str, str]] = []
-        for order, path_text in enumerate(self._paths, start=1):
+        for path_text in self._paths:
             session_path = Path(path_text).expanduser()
             base_row = {
-                "order": str(order),
                 "session": session_path.name,
                 "session_path": path_text,
             }
@@ -2457,100 +2505,136 @@ class MultiDaySessionOrderTable(QTableWidget):
                 rows.append(
                     {
                         **base_row,
-                        "subepoch": f"{subepoch.subepoch_index}: {Path(source_path).name}",
+                        "subepoch": Path(source_path).name,
+                        "original_epoch": str(subepoch.subepoch_index),
                         "path": source_path,
                         "subepoch_key": source_path,
                     }
                 )
         return rows
 
+    def selected_sessions(self) -> list[str]:
+        selected = set(self.selected_subepoch_paths())
+        return list(dict.fromkeys(row["session_path"] for row in self._rows if row["subepoch_key"] in selected))
+
     def refresh(self, select_row: int | None = None) -> None:
-        self._populating = True
-        try:
-            self._rows = self._discover_rows()
+        order = {path: index for index, path in enumerate(self._paths)}
+        self._rows.sort(key=lambda row: order[row["session_path"]])
+        with QSignalBlocker(self):
             self.setRowCount(len(self._rows))
+            selected = set(self.selected_subepoch_paths())
+            epoch_counts: dict[str, int] = {}
+            previous_session = None
             for row, entry in enumerate(self._rows):
-                subepoch_key = entry.get("subepoch_key", "")
-                use_item = QTableWidgetItem("")
-                if subepoch_key:
-                    use_item.setFlags(
-                        Qt.ItemFlag.ItemIsEnabled
-                        | Qt.ItemFlag.ItemIsSelectable
-                        | Qt.ItemFlag.ItemIsUserCheckable
-                    )
-                    checked = (
-                        not self._has_explicit_subepoch_selection
-                        or subepoch_key in self._selected_subepoch_paths
-                    )
-                    use_item.setCheckState(
-                        Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked
-                    )
-                else:
-                    use_item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
-                order_item = QTableWidgetItem(str(row + 1))
-                order_item.setText(entry["order"])
-                session_item = QTableWidgetItem(entry["session"])
-                subepoch_item = QTableWidgetItem(entry["subepoch"])
-                if entry.get("path"):
-                    subepoch_item.setToolTip(entry["path"])
-                self.setItem(row, 0, use_item)
-                self.setItem(row, 1, order_item)
-                self.setItem(row, 2, session_item)
-                self.setItem(row, 3, subepoch_item)
-                order_item.setFlags(order_item.flags() | Qt.ItemFlag.ItemIsEditable)
-                for item in (session_item, subepoch_item):
-                    item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
-            if select_row is not None and 0 <= select_row < self.rowCount():
-                self.selectRow(select_row)
-        finally:
-            self._populating = False
+                session = entry["session_path"]
+                session_header = session != previous_session
+                previous_session = session
+                key = entry["subepoch_key"]
+                if key:
+                    epoch_counts[session] = epoch_counts.get(session, 0) + 1
+                items = (
+                    QTableWidgetItem(), QTableWidgetItem(str(order[session] + 1) if session_header else ""),
+                    QTableWidgetItem(entry["session"] if session_header else ""),
+                    QTableWidgetItem(str(epoch_counts[session]) if key else ""),
+                    QTableWidgetItem(entry["subepoch"]), QTableWidgetItem(),
+                )
+                for column, item in enumerate(items):
+                    item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
+                    self.setItem(row, column, item)
+                if session_header:
+                    items[1].setFlags(items[1].flags() | Qt.ItemFlag.ItemIsEditable)
+                    items[1].setToolTip("Edit this rank to move the whole day.")
+                if key:
+                    items[3].setFlags(items[3].flags() | Qt.ItemFlag.ItemIsEditable)
+                    items[3].setToolTip("Edit this rank to move the epoch within this day.")
+                    items[5].setFlags(items[5].flags() | Qt.ItemFlag.ItemIsUserCheckable)
+                    items[5].setCheckState(Qt.CheckState.Checked if key in selected else Qt.CheckState.Unchecked)
+                    items[4].setToolTip(f"Original epoch {entry['original_epoch']}\n{entry['path']}")
+                if session_header:
+                    items[2].setToolTip(session)
+            self._update_session_checks()
+        if select_row is not None and 0 <= select_row < self.rowCount():
+            self.selectRow(select_row)
+
+    def _update_session_checks(self) -> None:
+        selected = set(self.selected_subepoch_paths())
+        with QSignalBlocker(self):
+            for session in self._paths:
+                rows = [i for i, entry in enumerate(self._rows) if entry["session_path"] == session]
+                keys = {self._rows[row]["subepoch_key"] for row in rows} - {""}
+                if not keys:
+                    continue
+                item = self.item(rows[0], 0)
+                item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+                item.setToolTip("Include or exclude all epochs in this session.")
+                count = len(keys & selected)
+                state = (Qt.CheckState.Checked if count == len(keys) else
+                         Qt.CheckState.PartiallyChecked if count else Qt.CheckState.Unchecked)
+                item.setCheckState(state)
+
+    def move_current_session(self, offset: int) -> None:
+        row = self.currentRow()
+        if 0 <= row < len(self._rows):
+            session = self._rows[row]["session_path"]
+            self._move_session(session, self._paths.index(session) + offset)
+
+    def _move_session(self, session: str, target: int) -> None:
+        source = self._paths.index(session)
+        target = max(0, min(target, len(self._paths) - 1))
+        if source != target:
+            self._paths.insert(target, self._paths.pop(source))
+        self.refresh()
+        row = next(i for i, entry in enumerate(self._rows) if entry["session_path"] == session)
+        self.setCurrentCell(row, 2)
+        self.scrollToItem(self.item(row, 2))
 
     def _handle_item_changed(self, item: QTableWidgetItem) -> None:
-        if self._populating:
+        row, column = item.row(), item.column()
+        if not 0 <= row < len(self._rows):
             return
-        if item.column() == 0:
-            self._handle_subepoch_check_changed(item)
-            return
-        if item.column() != 1:
-            return
-        row = item.row()
-        if row < 0 or row >= len(self._rows):
-            return
-        session_path = self._rows[row]["session_path"]
-        try:
-            target = int(item.text().strip()) - 1
-        except ValueError:
-            self.refresh(row)
-            return
-        if not self._paths:
-            return
-        try:
-            source_index = self._paths.index(session_path)
-        except ValueError:
-            self.refresh(row)
-            return
-        target = max(0, min(target, len(self._paths) - 1))
-        if target == source_index:
-            self.refresh(row)
-            return
-        path = self._paths.pop(source_index)
-        self._paths.insert(target, path)
-        self.refresh()
-
-    def _handle_subepoch_check_changed(self, item: QTableWidgetItem) -> None:
-        row = item.row()
-        if row < 0 or row >= len(self._rows):
-            return
-        key = self._rows[row].get("subepoch_key", "")
-        if not key:
-            return
-        if not self._has_explicit_subepoch_selection:
-            self._selected_subepoch_paths = set(self._all_subepoch_keys_in_order())
+        entry = self._rows[row]
+        if column == 1 and item.flags() & Qt.ItemFlag.ItemIsEditable:
+            try:
+                target = int(item.text().strip()) - 1
+            except ValueError:
+                self.refresh(row)
+                return
+            self._move_session(entry["session_path"], target)
+        elif column == 3:
+            positions = [index for index, epoch in enumerate(self._rows)
+                         if epoch["session_path"] == entry["session_path"] and epoch["subepoch_key"]]
+            try:
+                rank = int(item.text()) - 1
+            except ValueError:
+                rank = -1
+            if row in positions and 0 <= rank < len(positions):
+                self._rows.insert(positions[rank], self._rows.pop(row))
+                self.refresh()
+                self.setCurrentCell(positions[rank], 3)
+            else:
+                self.refresh(row)
+        elif column in (0, 5):
+            if column == 5:
+                keys = {entry["subepoch_key"]}
+            else:
+                keys = {epoch["subepoch_key"] for epoch in self._rows
+                        if epoch["session_path"] == entry["session_path"]}
+            keys.discard("")
+            if not keys:
+                return
+            selected = set(self.selected_subepoch_paths())
+            if item.checkState() == Qt.CheckState.Checked:
+                selected.update(keys)
+            else:
+                selected.difference_update(keys)
+            self._selected_subepoch_paths = selected
             self._has_explicit_subepoch_selection = True
-        if item.checkState() == Qt.CheckState.Checked:
-            self._selected_subepoch_paths.add(key)
-        else:
-            self._selected_subepoch_paths.discard(key)
+            if column == 0:
+                with QSignalBlocker(self):
+                    for index, epoch in enumerate(self._rows):
+                        if epoch["subepoch_key"] in keys:
+                            self.item(index, 5).setCheckState(item.checkState())
+            self._update_session_checks()
 
 
 class CellExploreFolderTable(QTableWidget):
@@ -2723,6 +2807,12 @@ class MainWindow(QMainWindow):
         self._move_source_snapshot: tuple[Path, str] | None = None
         self._move_original_settings: PipelineGuiSettings | None = None
         self._lfp_viewer: LfpViewer | None = None
+        self._primary_recording_viewer: LfpViewer | None = None
+        self._analysis_recording_viewer: LfpViewer | None = None
+        self._analysis_preview_key: tuple | None = None
+        self._primary_analysis_match_key: tuple | None = None
+        self._declined_analysis_key: tuple | None = None
+        self._show_analysis_lfp = False
         self._recording_preview_key: tuple | None = None
         self._declined_preview_key: tuple | None = None
         self._accepted_basepath = ""
@@ -2771,8 +2861,12 @@ class MainWindow(QMainWindow):
         self._map_bad_channels: set[int] = set()
         self._xml_controls_key: tuple[Any, ...] | None = None
         self._subsession_order: list[str] = []
+        self._subsession_exclusions: list[str] = []
+        self._subsession_order_is_default = False
         self._multi_day_session_paths: list[str] = []
         self._multi_day_selected_subepoch_paths: list[str] = []
+        self._multi_day_subepoch_order: list[str] = []
+        self._multi_day_name_is_auto = True
         self._cell_explorer_sorting_folders: list[str] = []
         self._channel_regions: dict[int, str] = {}
         self._channel_regions_context: tuple[str, str] | None = None
@@ -2909,6 +3003,13 @@ class MainWindow(QMainWindow):
                 border: 1px solid #404040;
                 selection-background-color: #345879;
                 padding: 4px;
+            }
+            QMenuBar {
+                background: #1e1e1e;
+                color: #eeeeee;
+            }
+            QMenuBar::item:selected {
+                background: #345879;
             }
             QMenu::item {
                 padding: 5px 12px;
@@ -3132,9 +3233,14 @@ class MainWindow(QMainWindow):
         self.basepath.setPlaceholderText("Select session/basepath")
         browse_basepath = QPushButton("Browse…")
         browse_basepath.clicked.connect(self._browse_basepath)
-        self.multi_day_sessions = QLineEdit()
+        self.multi_day_sessions = MultiDaySummary()
         self.multi_day_sessions.setReadOnly(True)
-        self.multi_day_sessions.setPlaceholderText("No multi-day sessions selected")
+        self.multi_day_sessions.setPlaceholderText("Single session")
+        self.multi_day_sessions.setToolTip("Open to edit multi-day order and sorting selection.")
+        self.multi_day_sessions.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.multi_day_sessions.activated.connect(self._view_multi_day_sessions)
+        self.multi_day_button = QPushButton("Browse…")
+        self.multi_day_button.clicked.connect(self._browse_multi_days)
         self.multi_day_name = QLineEdit()
         self.multi_day_name.setPlaceholderText("multi-day name")
 
@@ -3144,38 +3250,32 @@ class MainWindow(QMainWindow):
         browse_local.clicked.connect(self._browse_local_root)
 
         layout.addRow("Basepath", self._field_with_button(self.basepath, browse_basepath))
+        layout.addRow("Multi-day", self._field_with_button(self.multi_day_sessions, self.multi_day_button))
         layout.addRow("Local work", self._field_with_button(self.local_root, browse_local))
         self.multi_day_details = QWidget()
         multi_day = QFormLayout(self.multi_day_details)
         multi_day.setContentsMargins(0, 0, 0, 0)
         multi_day.setSpacing(4)
-        multi_day.addRow("Multi-day", self.multi_day_sessions)
         multi_day.addRow("Output name", self.multi_day_name)
         self.multi_day_details.hide()
         layout.addRow(self.multi_day_details)
-        self.session_actions_menu = QMenu(panel)
-        self.browse_local_session_resume = self.session_actions_menu.addAction("Resume local session…")
-        self.browse_local_session_resume.triggered.connect(self._browse_local_session_to_resume)
-        self.session_actions_menu.addSeparator()
-        self.session_actions_menu.addAction("Check basepath order").triggered.connect(self._view_basepath_order)
-        self.session_actions_menu.addAction("Select multi-day sessions…").triggered.connect(self._browse_multi_days)
-        self.multi_day_order_action = self.session_actions_menu.addAction("Check multi-day order")
-        self.multi_day_order_action.triggered.connect(self._view_multi_day_sessions)
-        self.multi_day_order_action.setEnabled(False)
-        self.session_actions_menu.addSeparator()
-        self.anatomy_load_action = self.session_actions_menu.addAction("Load anatomy…")
+        self.browse_local_session_resume = QPushButton("Resume local session…")
+        self.browse_local_session_resume.clicked.connect(self._browse_local_session_to_resume)
+        layout.addRow(self.browse_local_session_resume)
+
+        recording_menu = self.menuBar().addMenu("Recording")
+        recording_menu.addAction("Reload signal preview").triggered.connect(self._reload_recording_preview)
+        recording_menu.addAction("Check basepath order").triggered.connect(self._view_basepath_order)
+
+        anatomy_menu = self.menuBar().addMenu("Brain regions")
+        self.anatomy_load_action = anatomy_menu.addAction("Load channel regions CSV…")
         self.anatomy_load_action.triggered.connect(self._load_anatomical_map)
-        self.anatomy_edit_action = self.session_actions_menu.addAction("Edit anatomy…")
+        self.anatomy_edit_action = anatomy_menu.addAction("Edit channel regions…")
         self.anatomy_edit_action.triggered.connect(self._edit_anatomical_map)
-        self.session_actions_menu.addSeparator()
-        self.session_actions_menu.addAction("Load config…").triggered.connect(self._load_config)
-        self.session_actions_menu.addAction("Save config…").triggered.connect(self._save_config)
-        self.session_actions = QToolButton()
-        self.session_actions.setText("Session Actions")
-        self.session_actions.setProperty("hasPopup", True)
-        self.session_actions.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
-        self.session_actions.setMenu(self.session_actions_menu)
-        layout.addRow(self.session_actions)
+
+        settings_menu = self.menuBar().addMenu("Settings")
+        settings_menu.addAction("Load config…").triggered.connect(self._load_config)
+        settings_menu.addAction("Save config…").triggered.connect(self._save_config)
 
         self.basepath.textChanged.connect(self._schedule_refresh)
         self.basepath.editingFinished.connect(self._reload_basepath_metadata)
@@ -3184,13 +3284,13 @@ class MainWindow(QMainWindow):
         self.multi_day_name.textChanged.connect(self._schedule_refresh)
         self.basepath.textChanged.connect(self._reset_behavior_discovery_state)
         self.local_root.textChanged.connect(self._reset_behavior_discovery_state)
-        self.multi_day_name.textEdited.connect(self._clear_move_storage_override)
+        self.multi_day_name.textEdited.connect(self._mark_multi_day_name_edited)
         return panel
 
     def _build_settings_tabs(self) -> QWidget:
         self.tabs = QTabWidget()
         self.ephys_page = self._build_ephys_tab()
-        self.lfp_analysis_page = self._scroll_area(self._build_lfp_analysis_page())
+        self.lfp_analysis_page = self._build_lfp_analysis_page()
         self.behavior_page = self._scroll_area(self._build_behavior_tab())
         self.tabs.addTab(self.ephys_page, "Ephys")
         self.tabs.addTab(self.lfp_analysis_page, "LFP Analysis")
@@ -3301,7 +3401,7 @@ class MainWindow(QMainWindow):
         footer.addWidget(self.execution_total_time)
         footer.addStretch(1)
         self.execution_details_button = QToolButton()
-        self.execution_details_button.setText("Details")
+        self.execution_details_button.setText("Step details")
         self.execution_details_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         self.execution_details_button.setMenu(self.execution_details_menu)
         footer.addWidget(self.execution_details_button)
@@ -3462,45 +3562,33 @@ class MainWindow(QMainWindow):
         return panel
 
     def _build_lfp_analysis_page(self) -> QWidget:
+        from .lfp_analysis import LfpAnalysisControls
+
         page = QWidget()
-        page.setObjectName("settingsPage")
-        box = QVBoxLayout(page)
+        frame = QVBoxLayout(page)
+        frame.setContentsMargins(0, 0, 0, 3)
+        frame.setSpacing(3)
+        settings = QWidget()
+        settings.setObjectName("settingsPage")
+        box = QVBoxLayout(settings)
         box.setContentsMargins(5, 7, 5, 7)
-        options = QGroupBox("Detection setup")
+        options = QGroupBox("LFP event detection")
         detection_layout = QVBoxLayout(options)
-        detection_layout.addWidget(self._hint_label("Setup only · detection not yet available"))
-        self.lfp_detection_targets = {}
-        labels = (
-            ("Ripple", "Sharp-wave ripples (SWR)"),
-            ("SlowWave", "Slow waves"),
-            ("DentateSpike", "Dentate spikes"),
-        )
-        for role, label in labels:
-            checkbox = QCheckBox(label)
-            checkbox.toggled.connect(self._refresh_lfp_analysis_options)
-            self.lfp_detection_targets[role] = checkbox
-            detection_layout.addWidget(checkbox)
-        self.lfp_detection_help = self._hint_label("")
-        detection_layout.addWidget(self.lfp_detection_help)
+        self.lfp_analysis = LfpAnalysisControls(self)
+        self.lfp_detection_targets = self.lfp_analysis.targets
+        detection_layout.addWidget(self.lfp_analysis)
         box.addWidget(options)
         self.lfp_tag_stack = QStackedWidget()
         self._no_lfp_tags = self._hint_label("Select a Basepath and choose channels on the signal or probe.")
         self.lfp_tag_stack.addWidget(self._no_lfp_tags)
         box.addWidget(self.lfp_tag_stack)
         box.addStretch(1)
+        frame.addWidget(self._scroll_area(settings), 1)
+        frame.addWidget(self.lfp_analysis.run_panel)
         return page
 
     def _refresh_lfp_analysis_options(self, *_args: Any) -> None:
-        targets = [role for role, field in self.lfp_detection_targets.items() if field.isChecked()]
-        viewer = self._lfp_viewer
-        detail = []
-        for role in targets:
-            channels = viewer.tags[role] if viewer is not None else []
-            name = self.lfp_detection_targets[role].text()
-            text = ", ".join(str(ch) for ch in channels)
-            detail.append(f"{name}: {text} (0-based)" if text else f"{name}: assign a channel in Channel Tags")
-        self.lfp_detection_help.setText("\n".join(detail))
-        self.lfp_detection_help.setVisible(bool(detail))
+        self.lfp_analysis.refresh()
 
     def _scroll_area(self, widget: QWidget) -> QScrollArea:
         area = QScrollArea()
@@ -4031,10 +4119,6 @@ class MainWindow(QMainWindow):
         self.lfp_recording_label.setObjectName("hintLabel")
         self.lfp_recording_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         toolbar.addWidget(self.lfp_recording_label, 1)
-        self.reload_recording_button = QPushButton("Reload")
-        self.reload_recording_button.setToolTip("Reload the signal and metadata from Basepath")
-        self.reload_recording_button.clicked.connect(self._reload_recording_preview)
-        toolbar.addWidget(self.reload_recording_button)
         signal_layout.addLayout(toolbar)
         self.signal_stack = QStackedWidget()
         signal_layout.addWidget(self.signal_stack, 1)
@@ -4227,7 +4311,7 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.move_clean_local)
         layout.addWidget(self.move_outputs)
         storage = QToolButton()
-        storage.setText("Storage")
+        storage.setText("Copy to storage")
         storage.setProperty("hasPopup", True)
         storage.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         storage_menu = QMenu(storage)
@@ -4301,11 +4385,12 @@ class MainWindow(QMainWindow):
             viewer.set_manual_bad(viewer.recording.viewer_bad_from_pipeline(sorted(self._manual_reject_channels)))
 
     def _sync_np_controls(self, settings: PipelineGuiSettings, basepath: Path) -> None:
-        key = (basepath.resolve(), tuple(settings.subsession_order))
+        key = (basepath.resolve(), tuple(settings.subsession_order), tuple(settings.subsession_exclusions))
         if key != self._np_controls_key:
             recordings = session_recordings(discover_subsessions(
                 basepath, sort_files=True, alt_sort=None, ignore_folders=[],
-                subsession_order=settings.subsession_order))
+                subsession_order=settings.subsession_order, subsession_exclusions=settings.subsession_exclusions,
+                subsession_order_is_default=settings.subsession_order_is_default))
             if not recordings:
                 raise ValueError(f"No data-bearing NP segments found under {basepath}")
             first = recordings[0]
@@ -4615,7 +4700,8 @@ class MainWindow(QMainWindow):
         if use_np:
             recordings = session_recordings(discover_subsessions(
                 basepath, sort_files=True, alt_sort=None, ignore_folders=[],
-                subsession_order=settings.subsession_order))
+                subsession_order=settings.subsession_order, subsession_exclusions=settings.subsession_exclusions,
+                subsession_order_is_default=settings.subsession_order_is_default))
             data = channel_map_data(
                 recordings[0], settings.preprocess.reject_channels,
                 probe_assignments=settings.preprocess.probe_assignments) if recordings else None
@@ -4801,7 +4887,7 @@ class MainWindow(QMainWindow):
         self._append_log(f"Saved anatomical map for CellExplorer: {saved}\n")
 
     def _refresh_signal_regions(self) -> None:
-        viewer = self._lfp_viewer
+        viewer = self._primary_recording_viewer
         if viewer is None or self.basepath.text().strip() != self._accepted_basepath:
             return
         count = viewer.recording.count
@@ -4858,13 +4944,18 @@ class MainWindow(QMainWindow):
 
     @staticmethod
     def _recording_root(settings: PipelineGuiSettings) -> Path | None:
+        if settings.custom_subsession_selection:
+            return settings.preprocess_source_path
         return Path(settings.existing_session_dir) if settings.existing_session_dir else settings.basepath_path
 
-    def _viewer_for_settings(self, settings: PipelineGuiSettings) -> LfpViewer | None:
-        viewer, root = self._lfp_viewer, self._recording_root(settings)
-        if viewer is not None and root is not None and viewer.recording.basepath == root.resolve():
-            return viewer
-        return None
+    def _viewer_for_settings(self, settings: PipelineGuiSettings, *, for_analysis: bool = False) -> LfpViewer | None:
+        root = self._recording_root(settings)
+        if root is None:
+            return None
+        if for_analysis and self._show_analysis_lfp and self.tabs.currentWidget() is self.lfp_analysis_page:
+            return self._analysis_recording_viewer
+        viewer = self._primary_recording_viewer
+        return viewer if viewer is not None and viewer.recording.basepath == root.resolve() else None
 
     def _viewer_metadata_matches(self, settings: PipelineGuiSettings, viewer: LfpViewer) -> bool:
         recording = viewer.recording
@@ -4901,25 +4992,30 @@ class MainWindow(QMainWindow):
                 return (str(path),)
             return str(path.resolve()), stat.st_size, stat.st_mtime_ns
 
+        source = settings.preprocess_source_path
         key = (
-            str(basepath), stamp(xml), stamp(chanmap), tuple(settings.subsession_order),
+            str(basepath), stamp(xml), stamp(chanmap), tuple(settings.subsession_order), tuple(settings.subsession_exclusions),
+            settings.subsession_order_is_default, stamp(source) if settings.subsession_order else None,
             settings.multi_day_enabled, json.dumps(settings.preprocess.probe_assignments, sort_keys=True),
         )
         if key == self._recording_preview_key:
-            return self._lfp_viewer is None or not self._lfp_viewer.metadata_stale
+            return self._primary_recording_viewer is None or not self._primary_recording_viewer.metadata_stale
         if key == self._declined_preview_key:
             return False
         if not self._approve_recording_change():
             self._declined_preview_key = key
-            if self._lfp_viewer is not None:
-                self._lfp_viewer.mark_metadata_stale()
-                self._sync_workspace_panels()
+            for viewer in self._opened_recording_viewers():
+                viewer.mark_metadata_stale()
+            self._sync_workspace_panels()
             return False
         self._recording_preview_key = key
         if basepath is None or settings.multi_day_enabled:
             self.signal_empty_text.setText(
                 "Multi-day signal preview is unavailable. Select one Basepath to preview its recording."
-                if settings.multi_day_enabled else "Select Basepath in Settings to preview a DAT recording."
+                if settings.multi_day_enabled else
+                "The original Basepath is required to verify the selected subsessions."
+                if settings.subsession_order or settings.subsession_exclusions else
+                "Select Basepath in Settings to preview a DAT recording."
             )
             self._sync_workspace_panels()
             return True
@@ -4927,14 +5023,24 @@ class MainWindow(QMainWindow):
             if has_wildx_np_marker(basepath):
                 xml = None
                 chanmap = None
+            order = settings.subsession_order
+            if settings.subsession_order_is_default and not settings.custom_subsession_selection and (
+                source is None or source.resolve() != basepath.resolve()
+            ):
+                if source is not None and source.is_dir():
+                    discover_subsessions(
+                        source, sort_files=True, alt_sort=None, ignore_folders=[], subsession_order=order,
+                        subsession_order_is_default=True,
+                    )
+                order = []
             recording = open_basepath_recording(
-                basepath, xml_path=xml, chanmap=chanmap, order=settings.subsession_order,
-                probe_assignments=settings.preprocess.probe_assignments,
+                basepath, xml_path=xml, chanmap=chanmap, order=order, exclusions=settings.subsession_exclusions,
+                order_is_default=settings.subsession_order_is_default, probe_assignments=settings.preprocess.probe_assignments,
             )
-            manual = (sorted(self._manual_reject_channels)
-                      if self._manual_bad_basepath == settings.basepath else [])
+            current_manual_bad = self._manual_bad_basepath == settings.basepath
+            manual = sorted(self._manual_reject_channels) if current_manual_bad else []
             pipeline_ids = recording.pipeline_channel_ids
-            if pipeline_ids is not None and self._manual_bad_basepath == settings.basepath:
+            if pipeline_ids is not None and current_manual_bad:
                 old_ids = self._manual_bad_ids
                 signal_columns = recording.chunks[0].columns
                 if old_ids is not None and old_ids != pipeline_ids:
@@ -4960,16 +5066,84 @@ class MainWindow(QMainWindow):
             self.signal_empty_text.setText(str(exc))
             self._sync_workspace_panels()
             return True
-        self._lfp_viewer = viewer
+        self._primary_recording_viewer = viewer
+        self._register_signal_viewer(viewer)
+        self._sync_workspace_panels()
+        return True
+
+    def _register_signal_viewer(self, viewer: LfpViewer) -> None:
         self.signal_stack.addWidget(viewer)
         self.probe_stack.addWidget(viewer.probe_panel)
         self.lfp_tag_stack.addWidget(viewer.tags_panel)
         viewer.tagsChanged.connect(self._on_recording_tags_changed)
-        self._sync_workspace_panels()
-        return True
+
+    def _sync_analysis_preview(self, settings: PipelineGuiSettings) -> None:
+        from scipy.io.matlab import MatReadError
+
+        from .lfp_detection import source_files
+        from .lfp_recording import LfpRecording
+        from .lfp_viewer import LfpViewer
+
+        if self.tabs.currentWidget() is not self.lfp_analysis_page:
+            return
+        primary = self._primary_recording_viewer
+        if settings.custom_subsession_selection or (settings.subsession_order and primary is None):
+            self._show_analysis_lfp = False
+            return
+        try:
+            path = self.lfp_analysis.saved_lfp(settings)
+            key = (path, {name: stamp for name, stamp in source_files(path).items()
+                          if not name.endswith((".SleepState.states.mat", ".EMGFromLFP.LFP.mat"))})
+        except (OSError, ValueError):
+            self._show_analysis_lfp = False
+            return
+        if key == self._analysis_preview_key:
+            self._show_analysis_lfp = self._analysis_recording_viewer is not None
+            return
+        if key in (self._declined_analysis_key, self._primary_analysis_match_key):
+            self._show_analysis_lfp = False
+            return
+        self._show_analysis_lfp = False
+        if primary is not None and primary.recording.source_kind == "LFP" and primary.recording.path == path:
+            return
+        try:
+            recording = LfpRecording(path)
+            if recording.general.get("name", recording.basename) != settings.basename:
+                raise ValueError("The saved LFP session metadata belongs to a different recording.")
+            if primary is not None and primary.recording.session_path == recording.session_path:
+                try:
+                    self.lfp_analysis._validate_timeline(primary, recording)
+                except ValueError:
+                    pass
+                else:
+                    self._primary_analysis_match_key = key
+                    return
+        except (OSError, KeyError, TypeError, ValueError, NotImplementedError, MatReadError) as exc:
+            self._declined_analysis_key = key
+            self.lfp_analysis.show_status("Saved LFP preview unavailable.", str(exc))
+            return
+        previous = self._analysis_recording_viewer
+        if previous is not None:
+            if not previous.approve_discard():
+                self._declined_analysis_key = key
+                self.lfp_analysis.show_status("Previous LFP assignments kept.",
+                                              "Restore that local session to edit its channel tags.")
+                return
+            self.lfp_analysis.clear_event_binding()
+            self._unregister_signal_viewer(previous)
+        viewer = LfpViewer(recording, self.signal_stack)
+        self._analysis_recording_viewer = viewer
+        self._analysis_preview_key = key
+        self._declined_analysis_key = None
+        self._show_analysis_lfp = True
+        self._register_signal_viewer(viewer)
+
+    def _opened_recording_viewers(self) -> tuple[LfpViewer, ...]:
+        return tuple(viewer for viewer in (self._primary_recording_viewer, self._analysis_recording_viewer)
+                     if viewer is not None)
 
     def _approve_recording_change(self) -> bool:
-        if self._lfp_viewer is not None and not self._lfp_viewer.approve_discard():
+        if not all(viewer.approve_discard() for viewer in self._opened_recording_viewers()):
             return False
         self._remove_lfp_viewer()
         self._recording_preview_key = None
@@ -4995,10 +5169,18 @@ class MainWindow(QMainWindow):
         except (OSError, ValueError):
             pass
         self._refresh_lfp_analysis_options()
+        self.lfp_analysis.schedule_event_scan()
 
     def _sync_workspace_panels(self) -> None:
         behavior_active = self._behavior_active()
-        viewer = self._lfp_viewer
+        previous = self._lfp_viewer
+        if self.tabs.currentWidget() is not self.lfp_analysis_page:
+            self._show_analysis_lfp = False
+        analysis = self._show_analysis_lfp
+        viewer = self._analysis_recording_viewer if analysis else self._primary_recording_viewer
+        self._lfp_viewer = viewer
+        if previous is not None and previous is not viewer:
+            previous.update_shortcut_scope(None)
         self.monitor_stack.setCurrentWidget(self.center_scroll_area if behavior_active else self._signal_page)
         self.signal_stack.setCurrentWidget(viewer if viewer is not None else self._empty_signal)
         self.probe_stack.setCurrentWidget(
@@ -5010,7 +5192,8 @@ class MainWindow(QMainWindow):
         self.anatomy_edit_action.setEnabled(not behavior_active)
         self.lfp_tag_stack.setCurrentWidget(viewer.tags_panel if viewer is not None else self._no_lfp_tags)
         self.reject_channels.setEnabled(
-            viewer is None or (not viewer.metadata_stale and viewer.recording.pipeline_channel_ids is not None)
+            viewer is None or analysis
+            or (not viewer.metadata_stale and viewer.recording.pipeline_channel_ids is not None)
         )
         self.lfp_recording_label.setText(
             f"{viewer.recording.basename} · {viewer.recording.source_kind}" if viewer is not None else ""
@@ -5023,32 +5206,65 @@ class MainWindow(QMainWindow):
         if self._lfp_viewer is not None:
             self._lfp_viewer.update_shortcut_scope(current)
 
-    def _remove_lfp_viewer(self) -> None:
-        viewer = self._lfp_viewer
-        if viewer is None:
-            return
-        self._lfp_viewer = None
+    def _unregister_signal_viewer(self, viewer: LfpViewer) -> None:
         self.signal_stack.removeWidget(viewer)
         self.probe_stack.removeWidget(viewer.probe_panel)
         self.lfp_tag_stack.removeWidget(viewer.tags_panel)
         viewer.release()
 
-    def _browse_basepath(self) -> None:
-        path = self._select_directory("Select basepath", self.basepath.text() or str(Path.cwd()))
-        if path:
-            self.basepath.setText(path)
-            self._reload_basepath_metadata()
+    def _remove_lfp_viewer(self) -> None:
+        self.lfp_analysis.clear_event_binding()
+        for viewer in self._opened_recording_viewers():
+            self._unregister_signal_viewer(viewer)
+        self._lfp_viewer = None
+        self._primary_recording_viewer = None
+        self._analysis_recording_viewer = None
+        self._analysis_preview_key = None
+        self._primary_analysis_match_key = None
+        self._declined_analysis_key = None
+        self._show_analysis_lfp = False
 
-    def _reload_basepath_metadata(self) -> None:
+    def _browse_basepath(self) -> None:
+        title = ("Select a Basepath and return to a single session" if self._multi_day_session_paths
+                 else "Select Basepath")
+        path = self._select_directory(title, self.basepath.text() or str(Path.cwd()))
+        if not path:
+            return
+        chosen = Path(path).expanduser()
+        previous = self._accepted_basepath
+        same_basepath = (not self._multi_day_session_paths and bool(previous)
+                         and chosen.resolve() == Path(previous).expanduser().resolve())
+        source = None
+        if same_basepath:
+            try:
+                source = self._collect_settings().preprocess_source_path
+            except (OSError, ValueError):
+                pass
+        selection = self._confirm_subsession_order(
+            source or chosen, self._subsession_order if same_basepath else [],
+            self._subsession_exclusions if same_basepath else [],
+        )
+        if selection is not None:
+            self._reload_basepath_metadata(path, selection=selection)
+
+    def _reload_basepath_metadata(
+        self, chosen_path: str | None = None, *, selection: tuple[list[str], list[str], bool] | None = None,
+    ) -> None:
         if self._refresh_suspended:
             return
-        selected = self.basepath.text().strip()
+        selected = (self.basepath.text() if chosen_path is None else chosen_path).strip()
         self.basepath.setModified(False)
-        if selected == self._accepted_basepath:
+        leaving_multi_day = bool(self._multi_day_session_paths) and (
+            chosen_path is not None or selected != self._accepted_basepath
+        )
+        if selected == self._accepted_basepath and not leaving_multi_day:
+            if selection is not None:
+                self._apply_subsession_selection(*selection)
             return
         if not self._approve_recording_change():
-            with QSignalBlocker(self.basepath):
-                self.basepath.setText(self._accepted_basepath)
+            if chosen_path is None:
+                with QSignalBlocker(self.basepath):
+                    self.basepath.setText(self._accepted_basepath)
             return
         same_basepath = False
         if selected and self._accepted_basepath:
@@ -5059,15 +5275,23 @@ class MainWindow(QMainWindow):
                 )
             except OSError:
                 pass
-        if not same_basepath:
+        if leaving_multi_day or not same_basepath:
+            self._resume_paths = None
             self._set_cell_explorer_sorting_folders([])
+        if leaving_multi_day:
+            self._set_multi_day_session_paths([], selected_subepoch_paths=[])
+        if chosen_path is not None:
+            self.basepath.setText(selected)
         self._accepted_basepath = selected
-        self._manual_bad_basepath = selected
-        self._manual_bad_ids = None
-        self._manual_bad_signal_columns = None
-        self._manual_reject_channels.clear()
+        if not same_basepath:
+            self._manual_bad_basepath = selected
+            self._manual_bad_ids = None
+            self._manual_bad_signal_columns = None
+            self._manual_reject_channels.clear()
+            self._set_subsession_order([])
+        if selection is not None:
+            self._set_subsession_order(*selection)
         self._clear_move_storage_override()
-        self._set_subsession_order([])
         behavior_only = self._behavior_active()
         try:
             self._refresh_suspended = True
@@ -5123,6 +5347,9 @@ class MainWindow(QMainWindow):
         paths: list[str],
         *,
         selected_subepoch_paths: list[str] | None = None,
+        active_sessions: list[str] | None = None,
+        loaded_name: str | None = None,
+        subepoch_order: list[str] | None = None,
     ) -> None:
         cleaned: list[str] = []
         seen: set[str] = set()
@@ -5136,9 +5363,18 @@ class MainWindow(QMainWindow):
             seen.add(key)
             cleaned.append(key)
         previous = list(self._multi_day_session_paths)
+        previous_first = self._accepted_basepath or (previous[0] if previous else "")
+        if cleaned and (self._subsession_order or self._subsession_exclusions):
+            first_path = Path((active_sessions or cleaned)[0]).expanduser()
+            prior_path = Path(previous_first).expanduser() if previous_first else None
+            try:
+                first_unchanged = prior_path is not None and first_path.resolve() == prior_path.resolve()
+            except OSError:
+                first_unchanged = first_path == prior_path
+            if not first_unchanged:
+                self._set_subsession_order([])
         self._multi_day_session_paths = cleaned
         self.multi_day_details.setVisible(bool(cleaned))
-        self.multi_day_order_action.setEnabled(bool(cleaned))
         if cleaned != previous and hasattr(self, "move_storage_dir"):
             self._clear_move_storage_override()
         if selected_subepoch_paths is not None:
@@ -5158,82 +5394,104 @@ class MainWindow(QMainWindow):
             self._multi_day_selected_subepoch_paths = []
         if not cleaned:
             self._multi_day_selected_subepoch_paths = []
-        selection_label = (
-            f"{len(self._multi_day_selected_subepoch_paths)} subepochs"
-            if self._multi_day_selected_subepoch_paths
-            else "all subepochs"
-        )
-        if not cleaned:
-            self.multi_day_sessions.clear()
-        elif len(cleaned) == 1:
-            self.multi_day_sessions.setText(f"1 session: {Path(cleaned[0]).name}; {selection_label}")
+            self._multi_day_subepoch_order = []
+        elif subepoch_order is not None:
+            self._multi_day_subepoch_order = list(subepoch_order)
+        elif cleaned != previous:
+            self._multi_day_subepoch_order = []
+        selected = self._multi_day_selected_subepoch_paths
+        if active_sessions is None:
+            active_sessions = list(cleaned)
+            if selected:
+                selected_paths = [Path(path) for path in selected]
+                candidates = [(path, Path(path).resolve()) for path in cleaned]
+                active_sessions = [path for path, root in candidates
+                                   if any(epoch.is_relative_to(root) for epoch in selected_paths)]
+        if cleaned:
+            epoch_label = f"{len(selected)} {'epoch' if len(selected) == 1 else 'epochs'}" if selected else "all epochs"
+            self.multi_day_sessions.setText(f"{len(active_sessions)} of {len(cleaned)} sessions · {epoch_label}")
         else:
-            self.multi_day_sessions.setText(
-                f"{len(cleaned)} sessions: {Path(cleaned[0]).name} -> {Path(cleaned[-1]).name}; "
-                f"{selection_label}"
-            )
+            self.multi_day_sessions.clear()
+
+        generated_name = default_multi_day_name([Path(path) for path in active_sessions]) if active_sessions else ""
+        if loaded_name is not None:
+            previous_default = default_multi_day_name([Path(path) for path in cleaned]) if cleaned else ""
+            self._multi_day_name_is_auto = not loaded_name or loaded_name in (generated_name, previous_default)
+            if not self._multi_day_name_is_auto:
+                self.multi_day_name.setText(loaded_name)
+        if self._multi_day_name_is_auto:
+            self.multi_day_name.setText(generated_name)
         if hasattr(self, "move_storage_dir"):
             self._update_move_storage_destination()
 
-    def _set_subsession_order(self, paths: list[str]) -> None:
-        cleaned: list[str] = []
-        seen: set[str] = set()
-        for item in paths:
-            text = str(item).strip()
-            if not text:
-                continue
-            path = Path(text).expanduser()
-            key = str(path) if path.is_absolute() else path.as_posix()
-            if key in seen:
-                continue
-            seen.add(key)
-            cleaned.append(key)
-        if cleaned != self._subsession_order and hasattr(self, "move_storage_dir"):
+    def _mark_multi_day_name_edited(self, name: str) -> None:
+        self._multi_day_name_is_auto = not name.strip()
+        self._clear_move_storage_override()
+
+    def _set_subsession_order(
+        self, paths: list[str], exclusions: list[str] | None = None, order_is_default: bool = False,
+    ) -> None:
+        excluded = list(exclusions or ())
+        if (paths != self._subsession_order or excluded != self._subsession_exclusions) and hasattr(self, "move_storage_dir"):
             self._clear_move_storage_override()
-        self._subsession_order = cleaned
+        self._subsession_order = list(paths)
+        self._subsession_exclusions = excluded
+        self._subsession_order_is_default = bool(paths and not excluded and order_is_default)
+
+    def _apply_subsession_selection(self, order: list[str], exclusions: list[str], order_is_default: bool) -> None:
+        if (order, exclusions, order_is_default) == (
+            self._subsession_order, self._subsession_exclusions, self._subsession_order_is_default
+        ):
+            return
+        if self._approve_recording_change():
+            self._set_subsession_order(order, exclusions, order_is_default)
+            self._schedule_refresh()
+            note = (f"{len(order) - len(exclusions)} recordings selected" if order
+                    else "using the default subsession order")
+            self._append_log(f"Updated subsession selection: {note}.\n")
 
     def _view_basepath_order(self) -> None:
         if self._multi_day_session_paths:
-            QMessageBox.information(
-                self,
-                "Subsession order",
-                "Multi-day mode is active. Use the Check order button on the multi-day row.",
-            )
-            return
-        basepath_text = self.basepath.text().strip()
-        if not basepath_text:
-            QMessageBox.information(
-                self,
-                "Subsession order",
-                "Select a basepath first.",
-            )
-            return
-        basepath = Path(basepath_text).expanduser()
-        if not basepath.is_dir():
-            QMessageBox.warning(
-                self,
-                "Subsession order",
-                f"Basepath does not exist:\n{basepath}",
-            )
+            self._view_multi_day_sessions()
             return
         try:
-            paths = discover_subsessions(
-                basepath=basepath,
-                sort_files=True,
-                alt_sort=None,
-                ignore_folders=[],
-                subsession_order=self._subsession_order or None,
-            )
-        except Exception as exc:
-            QMessageBox.critical(self, "Cannot check subsession order", str(exc))
+            settings = self._collect_settings()
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, "Subsession order", str(exc))
             return
-        if not paths:
-            QMessageBox.information(
-                self,
-                "Subsession order",
-                "No input recordings were discovered under this basepath.",
-            )
+        basepath = settings.preprocess_source_path or settings.basepath_path
+        if basepath is None:
+            QMessageBox.information(self, "Subsession order", "Select a Basepath first.")
             return
+        selection = self._confirm_subsession_order(basepath, self._subsession_order, self._subsession_exclusions)
+        if selection is not None:
+            self._apply_subsession_selection(*selection)
+
+    def _confirm_subsession_order(
+        self, basepath: Path, saved_order: list[str], exclusions: list[str],
+    ) -> tuple[list[str], list[str], bool] | None:
+        try:
+            discovered = discover_subsessions(basepath, sort_files=True, alt_sort=None, ignore_folders=[])
+        except (OSError, ValueError) as exc:
+            if self._behavior_active():
+                discovered = []
+            else:
+                QMessageBox.warning(self, "Cannot check subsession order", str(exc))
+                return None
+
+        paths = discovered
+        saved_issue = ""
+        if saved_order or exclusions:
+            try:
+                discover_subsessions(basepath, sort_files=True, alt_sort=None, ignore_folders=[],
+                                     subsession_order=saved_order, subsession_exclusions=exclusions)
+                paths = _apply_explicit_subsession_order(discovered, basepath=basepath, subsession_order=saved_order)
+            except (OSError, ValueError) as exc:
+                if not discovered:
+                    QMessageBox.warning(self, "Cannot check subsession order", str(exc))
+                    return None
+                saved_issue = f"Saved selection could not be applied. Review the discovered files.\n{exc}"
+                saved_order, exclusions = [], []
 
         dialog = QDialog(self)
         dialog.setWindowTitle("Subsession concat order")
@@ -5261,44 +5519,50 @@ class MainWindow(QMainWindow):
             """
         )
         layout = QVBoxLayout(dialog)
-        explanation = QLabel(
-            "Edit the Order value to define the exact concat order. "
-            "The saved order is validated against all discovered recordings before preprocessing."
+        layout.addWidget(self._hint_label(str(basepath)))
+        explanation = (
+            "Clear Use to exclude a recording. Edit Order to move it."
+            if paths else "No acquisition files were discovered. You can still select this Basepath."
         )
-        explanation.setWordWrap(True)
-        layout.addWidget(explanation)
-        table = SubsessionOrderTable(basepath, paths, dialog)
+        layout.addWidget(self._hint_label(saved_issue or explanation))
+        table = SubsessionOrderTable(basepath, paths, dialog, excluded=exclusions)
         table.setAlternatingRowColors(True)
         layout.addWidget(table, 1)
+        summary = QLabel()
+        layout.addWidget(summary)
 
-        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
-        update_button = buttons.addButton(
-            "Update order", QDialogButtonBox.ButtonRole.AcceptRole
-        )
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
+        apply_button = buttons.addButton("Update order", QDialogButtonBox.ButtonRole.AcceptRole)
+
+        def update_count() -> None:
+            count = table.selected_count()
+            summary.setText(f"{count} / {len(paths)} selected" if paths else "No subsessions to order")
+            apply_button.setEnabled(bool(count) or not paths)
+
+        validated: tuple[list[str], list[str], bool] | None = None
 
         def apply_order() -> None:
-            ordered_paths = table.paths()
-            if len(ordered_paths) != len(paths) or len(set(ordered_paths)) != len(paths):
-                QMessageBox.warning(dialog, "Update order", "Subsession table is incomplete.")
-                return
-            relative_order = table.relative_paths()
-            if relative_order != self._subsession_order and not self._approve_recording_change():
-                return
-            self._set_subsession_order(relative_order)
-            self._schedule_refresh()
-            self._append_log(
-                "Updated single-session concat order:\n"
-                + "".join(
-                    f"  [{index}] {path}\n"
-                    for index, path in enumerate(relative_order, start=1)
-                )
-            )
+            nonlocal validated
+            order = table.relative_paths()
+            excluded = table.exclusions()
+            if paths:
+                try:
+                    discover_subsessions(basepath, sort_files=True, alt_sort=None, ignore_folders=[],
+                                         subsession_order=order, subsession_exclusions=excluded)
+                except (OSError, ValueError) as exc:
+                    QMessageBox.warning(dialog, "Subsession selection", str(exc))
+                    return
+            natural_order = table.paths() == [path.resolve() for path in discovered]
+            validated = (order, excluded, bool(order and natural_order and not excluded))
             dialog.accept()
 
-        update_button.clicked.connect(apply_order)
+        table.selectionChangedByUser.connect(update_count)
+        update_count()
+        apply_button.clicked.connect(apply_order)
         buttons.rejected.connect(dialog.reject)
         layout.addWidget(buttons)
         dialog.exec()
+        return validated
 
     def _set_cell_explorer_sorting_folders(self, paths: list[str]) -> None:
         cleaned: list[str] = []
@@ -5451,17 +5715,15 @@ class MainWindow(QMainWindow):
         dialog.exec()
 
     def _view_multi_day_sessions(self) -> None:
-        if not self._multi_day_session_paths:
-            QMessageBox.information(
-                self,
-                "Multi-day sessions",
-                "No multi-day sessions selected. Use Browse for multi-days first.",
-            )
-            return
+        if self._multi_day_session_paths:
+            self._edit_multi_day_sessions(self._multi_day_session_paths)
+        else:
+            self._browse_multi_days()
 
+    def _edit_multi_day_sessions(self, paths: list[str]) -> None:
         dialog = QDialog(self)
-        dialog.setWindowTitle("Multi-day session order and subepochs")
-        dialog.resize(1200, 540)
+        dialog.setWindowTitle("Multi-day session order and sorting selection")
+        dialog.resize(990, 540)
         dialog.setStyleSheet(
             """
             QDialog {
@@ -5499,43 +5761,92 @@ class MainWindow(QMainWindow):
             """
         )
         layout = QVBoxLayout(dialog)
+        layout.addWidget(self._hint_label(
+            "Use session selects a full Basepath. Use epoch refines the selection. "
+            "Day order moves a whole Basepath. Epoch order moves one epoch within that day."
+        ))
+        prior_paths = set(map(MultiDaySessionOrderTable._path_key, self._multi_day_session_paths))
         table = MultiDaySessionOrderTable(
-            self._multi_day_session_paths,
-            self._multi_day_selected_subepoch_paths,
-            dialog,
+            paths, self._multi_day_selected_subepoch_paths, dialog,
+            subepoch_order=self._multi_day_subepoch_order, previous_sessions=prior_paths,
         )
         table.setAlternatingRowColors(True)
+        if table.rowCount():
+            table.setCurrentCell(0, 2)
         layout.addWidget(table)
+        summary = QLabel()
+        layout.addWidget(summary)
 
-        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
-        update_button = buttons.addButton("Update selection", QDialogButtonBox.ButtonRole.AcceptRole)
+        actions = QHBoxLayout()
+        up = QPushButton("Move session up")
+        down = QPushButton("Move session down")
+        up.clicked.connect(lambda: table.move_current_session(-1))
+        down.clicked.connect(lambda: table.move_current_session(1))
+        actions.addWidget(up)
+        actions.addWidget(down)
+        actions.addStretch(1)
+        if self._multi_day_session_paths:
+            single = QPushButton("Use single session")
+            single.setToolTip("Keep the current Basepath and clear the multi-day selection.")
+            single.clicked.connect(lambda: dialog.accept() if self._use_single_session() else None)
+            actions.addWidget(single)
+        layout.addLayout(actions)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
+        update_button = buttons.addButton("Apply", QDialogButtonBox.ButtonRole.AcceptRole)
+
+        def update_count() -> None:
+            epochs = table.selected_subepoch_paths()
+            summary.setText(
+                f"{len(table.selected_sessions())} / {len(table.paths())} sessions selected · "
+                f"{len(epochs)} / {len(table.candidate_subepoch_paths())} epochs selected"
+            )
+            update_button.setEnabled(bool(epochs))
+
+        table.itemChanged.connect(update_count)
+        update_count()
 
         def apply_order() -> None:
-            paths = table.paths()
-            if len(paths) != len(self._multi_day_session_paths):
-                QMessageBox.warning(dialog, "Update order", "Session table is incomplete.")
+            ordered_paths = table.paths()
+            if len(ordered_paths) < 2:
+                QMessageBox.warning(dialog, "Multi-day sessions", "Select at least two session folders.")
                 return
-            if table.discovered_subepoch_count() == 0:
-                QMessageBox.warning(dialog, "Update selection", "No subepochs were discovered.")
+            candidate_order = table.candidate_subepoch_paths()
+            if len(candidate_order) != len(set(candidate_order)):
+                QMessageBox.warning(dialog, "Subsessions", "Multiple recordings resolve to the same source epoch.")
                 return
             selected_subepochs = table.selected_subepoch_paths()
-            if not selected_subepochs:
-                QMessageBox.warning(dialog, "Update selection", "Select at least one subepoch.")
+            active_sessions = table.selected_sessions()
+            if not selected_subepochs or not active_sessions:
+                QMessageBox.warning(dialog, "Sorting selection", "Select at least one epoch for sorting.")
                 return
-            if (paths != self._multi_day_session_paths
-                    or selected_subepochs != self._multi_day_selected_subepoch_paths):
-                self._set_cell_explorer_sorting_folders([])
-            self._set_multi_day_session_paths(
-                paths,
-                selected_subepoch_paths=selected_subepochs,
-            )
-            if len(paths) >= 2:
-                self.basepath.setText(paths[0])
-            self._auto_load_existing_chanmap()
+            first_active = active_sessions[0]
+            basepath_changed = (not self.basepath.text().strip() or
+                                MultiDaySessionOrderTable._path_key(self.basepath.text())
+                                != MultiDaySessionOrderTable._path_key(first_active))
+            if (ordered_paths == self._multi_day_session_paths
+                    and selected_subepochs == self._multi_day_selected_subepoch_paths
+                    and candidate_order == self._multi_day_subepoch_order
+                    and not basepath_changed and self.multi_day_name.text().strip()):
+                dialog.accept()
+                return
+            if not self._approve_recording_change():
+                return
+            entering_multi_day = not self._multi_day_session_paths
+            self._resume_paths = None
+            self._clear_move_storage_override()
+            self._set_cell_explorer_sorting_folders([])
+            self._set_multi_day_session_paths(ordered_paths, selected_subepoch_paths=selected_subepochs,
+                                              active_sessions=active_sessions, subepoch_order=candidate_order)
+            self.basepath.setText(first_active)
+            self._accepted_basepath = self.basepath.text().strip()
+            if entering_multi_day or basepath_changed:
+                self._xml_controls_key = None
+                self.chanmap_path.clear()
+                self._auto_load_existing_xml()
+                self._auto_load_existing_chanmap()
             self._schedule_refresh()
-            self._append_log(
-                f"Updated multi-day session order and selected {len(selected_subepochs)} subepochs.\n"
-            )
+            self._append_log(f"Selected {len(selected_subepochs)} multi-day epochs for sorting.\n")
             dialog.accept()
 
         update_button.clicked.connect(apply_order)
@@ -5543,32 +5854,33 @@ class MainWindow(QMainWindow):
         layout.addWidget(buttons)
         dialog.exec()
 
-    def _browse_multi_days(self) -> None:
-        paths = self._select_directories(
-            "Select multi-day session folders",
-            self.basepath.text() or str(Path.cwd()),
-        )
-        if not paths or not self._approve_recording_change():
-            return
-        self._clear_move_storage_override()
-        cleaned = [str(Path(path).expanduser()) for path in paths]
-        if (cleaned != self._multi_day_session_paths or self._multi_day_selected_subepoch_paths):
-            self._set_cell_explorer_sorting_folders([])
-        self._set_multi_day_session_paths(cleaned, selected_subepoch_paths=[])
-        if not self.multi_day_name.text().strip() and len(cleaned) >= 2:
-            first = Path(cleaned[0]).name
-            last = Path(cleaned[-1]).name
-            self.multi_day_name.setText(f"multiday_{first}_to_{last}")
-        self.basepath.setText(cleaned[0])
-        self._accepted_basepath = self.basepath.text().strip()
+    def _use_single_session(self) -> bool:
+        if not self._multi_day_session_paths or not self._approve_recording_change():
+            return False
+        self._resume_paths = None
+        self._set_multi_day_session_paths([], selected_subepoch_paths=[])
+        self._set_cell_explorer_sorting_folders([])
         self.chanmap_path.clear()
-        existing_multiday_xml = Path(cleaned[0]).parent / self.multi_day_name.text().strip() / f"{self.multi_day_name.text().strip()}.xml"
-        if existing_multiday_xml.exists():
-            self.xml_path.setText(str(existing_multiday_xml))
-        else:
-            self._auto_load_existing_xml()
+        self._xml_controls_key = None
+        self._auto_load_existing_xml()
         self._auto_load_existing_chanmap()
         self._schedule_refresh()
+        return True
+
+    def _browse_multi_days(self) -> None:
+        basepath = self.basepath.text().strip()
+        start = Path(basepath).expanduser().parent if basepath else Path.cwd()
+        paths = self._select_directories(
+            "Select Basepaths for multi-day sorting (Shift selects a range)",
+            str(start),
+        )
+        if not paths:
+            return
+        cleaned = list(dict.fromkeys(map(MultiDaySessionOrderTable._path_key, paths)))
+        if len(cleaned) < 2:
+            QMessageBox.warning(self, "Multi-day sessions", "Select at least two different session folders.")
+            return
+        self._edit_multi_day_sessions(cleaned)
 
     def _browse_local_session_to_resume(self) -> None:
         start = self.local_root.text().strip() or str(Path.cwd())
@@ -7059,8 +7371,11 @@ class MainWindow(QMainWindow):
             loaded.multi_day_enabled = current.multi_day_enabled
             loaded.multi_day_session_paths = list(current.multi_day_session_paths)
             loaded.multi_day_selected_subepoch_paths = list(current.multi_day_selected_subepoch_paths)
+            loaded.multi_day_subepoch_order = list(current.multi_day_subepoch_order)
             loaded.multi_day_name = current.multi_day_name
             loaded.subsession_order = list(current.subsession_order)
+            loaded.subsession_exclusions = list(current.subsession_exclusions)
+            loaded.subsession_order_is_default = current.subsession_order_is_default
             loaded.chanmap_path = current.chanmap_path
             loaded.postprocess.sorting_phy_folder = current.postprocess.sorting_phy_folder
             loaded.postprocess.sorting_search_root = current.postprocess.sorting_search_root
@@ -7271,10 +7586,11 @@ class MainWindow(QMainWindow):
             multi_day_enabled=bool(self._multi_day_session_paths),
             multi_day_session_paths=list(self._multi_day_session_paths),
             multi_day_selected_subepoch_paths=list(self._multi_day_selected_subepoch_paths),
+            multi_day_subepoch_order=list(self._multi_day_subepoch_order),
             multi_day_name=self.multi_day_name.text().strip(),
-            subsession_order=(
-                [] if self._multi_day_session_paths else list(self._subsession_order)
-            ),
+            subsession_order=[] if self._multi_day_session_paths else list(self._subsession_order),
+            subsession_exclusions=[] if self._multi_day_session_paths else list(self._subsession_exclusions),
+            subsession_order_is_default=not self._multi_day_session_paths and self._subsession_order_is_default,
             preprocess=preprocess,
             behavior=behavior,
             postprocess=postprocess,
@@ -7290,7 +7606,7 @@ class MainWindow(QMainWindow):
         if (viewer is not None and viewer.recording.pipeline_channel_ids is not None
                 and self._viewer_metadata_matches(settings, viewer)):
             inactive = set(settings.preprocess.reject_channels) - set(viewer.recording.pipeline_channel_ids)
-            settings.preprocess.reject_channels = sorted(inactive | viewer.recording.pipeline_bad_from_viewer(viewer.tags["Bad"]))
+            settings.preprocess.reject_channels = sorted(inactive | viewer.recording.pipeline_bad_from_viewer(viewer.pipeline_manual_bad))
         return settings
 
     def _apply_config_settings(
@@ -7332,9 +7648,13 @@ class MainWindow(QMainWindow):
             self._set_multi_day_session_paths(
                 list(settings.multi_day_session_paths),
                 selected_subepoch_paths=list(settings.multi_day_selected_subepoch_paths),
+                loaded_name=settings.multi_day_name, subepoch_order=settings.multi_day_subepoch_order,
             )
-            self.multi_day_name.setText(settings.multi_day_name)
-            self._set_subsession_order(list(settings.subsession_order))
+            self._set_subsession_order(
+                settings.subsession_order if not settings.multi_day_enabled else [],
+                settings.subsession_exclusions if not settings.multi_day_enabled else [],
+                not settings.multi_day_enabled and settings.subsession_order_is_default,
+            )
             self.chanmap_path.setText(settings.chanmap_path)
             p = settings.preprocess
             self.analog_inputs.setChecked(p.analog_inputs)
@@ -7481,9 +7801,13 @@ class MainWindow(QMainWindow):
             settings = self._collect_settings()
             if not behavior_active:
                 if not self._refresh_recording_preview(settings):
+                    self.lfp_analysis.sync_destination(settings)
                     return
                 self._sync_xml_controls()
                 settings = self._collect_settings()
+                self._sync_analysis_preview(settings)
+                self._sync_workspace_panels()
+            self.lfp_analysis.sync_destination(settings)
             mode: RunMode = "postprocess" if self._postprocess_active() else "preprocess"
             try:
                 checks = run_preflight(settings, mode) if ephys_active else []
@@ -7605,26 +7929,24 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "Select storage failed", str(exc))
 
     def _viewer_blocks_output_changes(self, *targets: Path) -> bool:
-        viewer = self._lfp_viewer
-        if viewer is None or not viewer.has_unsaved_assignments():
-            return False
-        recording = viewer.recording
-        watched_paths = (*recording.source_paths, recording.session_path, recording.xml_path, recording.map_path)
-        for target in targets:
-            for watched in watched_paths:
-                if watched is None:
-                    continue
-                try:
-                    require_separate_paths(target, watched)
-                except ValueError:
-                    action = ("Use Reload to discard the temporary roles before continuing."
-                              if recording.session_path is None else
-                              "Save the assignments or use Reload to discard them before continuing.")
-                    QMessageBox.warning(
-                        self, "Unsaved channel assignments",
-                        "This operation would replace or remove files used by the Signal Viewer. " + action,
-                    )
-                    return True
+        for viewer in self._opened_recording_viewers():
+            if not viewer.has_unsaved_assignments():
+                continue
+            recording = viewer.recording
+            watched_paths = (*recording.source_paths, recording.session_path, recording.xml_path, recording.map_path)
+            for target in targets:
+                for watched in watched_paths:
+                    if watched is None:
+                        continue
+                    try:
+                        require_separate_paths(target, watched)
+                    except ValueError:
+                        QMessageBox.warning(
+                            self, "Unsaved channel assignments",
+                            "This operation would replace or remove files used by the Signal Viewer. "
+                            "Save the assignments or reload the recording to discard them before continuing.",
+                        )
+                        return True
         return False
 
     def _move_outputs_to_storage(self) -> None:
@@ -8840,9 +9162,13 @@ class MainWindow(QMainWindow):
         QMessageBox.critical(self, "Run failed", f"Pipeline process failed to start: {error.name}")
 
     def closeEvent(self, event: Any) -> None:
+        if self.lfp_analysis.process is not None:
+            QMessageBox.warning(self, "LFP detection active", "Cancel LFP detection or wait for it to finish before closing.")
+            event.ignore()
+            return
         if self._process is not None and self._process.state() != QProcess.ProcessState.NotRunning:
             if self._force_stop_requested:
-                if self._lfp_viewer is not None and not self._lfp_viewer.approve_discard():
+                if not all(viewer.approve_discard() for viewer in self._opened_recording_viewers()):
                     event.ignore()
                     return
                 self._send_signal_to_process_tree(signal.SIGKILL)
@@ -8879,7 +9205,7 @@ class MainWindow(QMainWindow):
             if dialog.clickedButton() is not terminate_button:
                 event.ignore()
                 return
-        if self._lfp_viewer is not None and not self._lfp_viewer.approve_discard():
+        if not all(viewer.approve_discard() for viewer in self._opened_recording_viewers()):
             event.ignore()
             return
         if cell_explorer_running:

@@ -261,6 +261,7 @@ def _run_preprocess(store: RunStore, spec: AttemptSpec) -> dict[str, Any]:
     # multi-day combined input; construct the scientific config only after
     # that rewrite while retaining the contract's canonical output identity.
     config = settings.to_preprocess_config()
+    config.subsession_order = preparation.get("staged_subsession_order", config.subsession_order)
     planned_sorter = (
         config.sorter if StageName.SORTING.value in store.load_run()["enabled_stages"] else None
     )

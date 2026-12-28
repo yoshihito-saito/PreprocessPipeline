@@ -89,7 +89,7 @@ def _local_cmr_check(settings: PipelineGuiSettings, *, apply_preprocess: bool | 
     enabled = p.do_preprocess if apply_preprocess is None else apply_preprocess
     if not enabled or str(p.reference).strip().lower() != "local":
         return None
-    basepath = settings.basepath_path
+    basepath = settings.preprocess_source_path or settings.basepath_path
     if basepath is None:
         return None
 
@@ -104,7 +104,8 @@ def _local_cmr_check(settings: PipelineGuiSettings, *, apply_preprocess: bool | 
         elif has_wildx_np_marker(basepath):
             recordings = session_recordings(discover_subsessions(
                 basepath, sort_files=True, alt_sort=None, ignore_folders=[],
-                subsession_order=settings.subsession_order))
+                subsession_order=settings.subsession_order, subsession_exclusions=settings.subsession_exclusions,
+                subsession_order_is_default=settings.subsession_order_is_default))
             data = channel_map_data(recordings[0], p.reject_channels, probe_assignments=p.probe_assignments)
         else:
             data = build_channel_map_data(
@@ -234,14 +235,18 @@ def run_preflight(settings: PipelineGuiSettings, mode: RunMode) -> list[CheckRes
         )
     source = settings.preprocess_source_path
     if mode in ("all", "preprocess") and output_dir is not None:
-        from src.preprocess.multiday import _common_parent, _safe_name, check_multiday_outputs
+        from src.preprocess.multiday import _common_parent, _safe_name, active_multi_day_sessions, check_multiday_outputs
 
         try:
             if source is not None:
                 ensure_separate_output(output_dir, source)
             if settings.multi_day_enabled and settings.multi_day_session_paths:
                 sessions = list(map(Path, settings.multi_day_session_paths))
-                server = _common_parent(sessions) / _safe_name(settings.multi_day_name)
+                selected = list(map(Path, settings.multi_day_selected_subepoch_paths))
+                active = active_multi_day_sessions(sessions, selected)
+                if not active:
+                    raise ValueError("No selected epochs belong to the Multi-day session folders.")
+                server = _common_parent(active) / _safe_name(settings.multi_day_name)
                 check_multiday_outputs(sessions, output_dir, server)
         except (ValueError, OSError) as exc:
             checks.append(CheckResult("Local output", "error", str(exc)))
@@ -250,13 +255,30 @@ def run_preflight(settings: PipelineGuiSettings, mode: RunMode) -> list[CheckRes
     elif not any(check.label == "Local output" for check in checks):
         checks.append(CheckResult("Local output", "ok" if output_dir.parent.exists() else "warn", str(output_dir)))
 
+    selected_paths = None
+    if mode in ("all", "preprocess") and not settings.multi_day_enabled and source is not None and (
+        settings.subsession_order or settings.subsession_exclusions
+    ):
+        try:
+            selected_paths = discover_subsessions(
+                source, sort_files=True, alt_sort=None, ignore_folders=[],
+                subsession_order=settings.subsession_order, subsession_exclusions=settings.subsession_exclusions,
+                subsession_order_is_default=settings.subsession_order_is_default,
+            )
+        except (OSError, ValueError) as exc:
+            checks.append(CheckResult("Subsession selection", "error", str(exc)))
+        else:
+            checks.append(CheckResult("Subsession selection", "ok", f"{len(selected_paths)} recordings selected"))
+
     np_recordings = []
     if basepath is not None:
-        if mode in ("all", "preprocess") and has_wildx_np_marker(basepath):
+        acquisition_root = source or basepath
+        if mode in ("all", "preprocess") and has_wildx_np_marker(acquisition_root):
             try:
-                np_recordings = session_recordings(discover_subsessions(
-                    basepath, sort_files=True, alt_sort=None, ignore_folders=[],
-                    subsession_order=settings.subsession_order))
+                np_recordings = session_recordings(selected_paths if selected_paths is not None else discover_subsessions(
+                    acquisition_root, sort_files=True, alt_sort=None, ignore_folders=[],
+                    subsession_order=settings.subsession_order, subsession_exclusions=settings.subsession_exclusions,
+                    subsession_order_is_default=settings.subsession_order_is_default))
                 first = np_recordings[0]
                 _, excluded = discover_wildx_np_recordings(basepath)
                 connected = np.asarray(channel_map_data(
@@ -298,9 +320,13 @@ def run_preflight(settings: PipelineGuiSettings, mode: RunMode) -> list[CheckRes
                     str(xml) if xml is not None and xml.exists() else "not set. Load XML before running."),
             )
         )
-        if not np_recordings and not _has_openephys_recording(basepath):
-            rhd = find_rhd_source(basepath, basepath.name)
-            if rhd is None and output_dir is not None:
+        has_open_ephys = (any((path / "structure.oebin").is_file() for path in selected_paths)
+                          if selected_paths is not None else _has_openephys_recording(basepath))
+        if not np_recordings and not has_open_ephys:
+            rhd_root = source if selected_paths is not None and source is not None else basepath
+            rhd_scope = selected_paths if settings.custom_subsession_selection else None
+            rhd = find_rhd_source(rhd_root, rhd_root.name, subsession_paths=rhd_scope)
+            if rhd is None and output_dir is not None and rhd_scope is None:
                 local_rhd = output_dir / f"{basepath.name}.rhd"
                 if local_rhd.exists():
                     rhd = local_rhd
