@@ -108,6 +108,7 @@ class PreprocessConfig:
     camera_pulses_delta_range: float = 0.01
     subsession_exclusions: list[str] = field(default_factory=list)
     subsession_order_is_default: bool = False
+    save_concatenated_dat: bool = True
 
 
 @dataclass

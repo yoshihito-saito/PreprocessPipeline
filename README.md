@@ -102,6 +102,75 @@ For external sorting, select its folder and the matching **Postprocess recording
 The recording's channel columns, sample order, and time origin must match the
 sorting. Enable `apply_preprocess` for raw inputs that need filtering/reference.
 
+### Original segments and AsterSort
+
+1. Choose the raw session and a separate, fresh local output root. Check the
+   segment order and channel map. Under **Inputs** clear **Save concatenated
+   electrophysiology DAT** (default on, JSON key `preprocess.save_concatenated_dat`).
+   Clear **save raw dat** and **Run sorter**. Leave **Make LFP** on for LFP.
+   Signal preprocessing can be turned off when artifact removal is off.
+2. Run **Preprocess only**. In this mode **Run all** also stops after preprocessing.
+   Event and timing sidecars may still include DAT files. The source files must
+   remain accessible and unchanged. The session's `extracellular.recordingSegments`
+   JSON records absolute paths, zero-based half-open samples, raw frame widths,
+   source columns in session order and per-channel microvolt gains and offsets.
+3. Run and save AsterSort independently against the same ordered original inputs.
+   In **Select results…**, add the run or individual `probe_<ID>` or `all` exports.
+   Choose labels (Good by default, optionally MUA or Unclassified), **Register
+   checked**, then **Run CellExplorer**. The current acquisition selection and
+   order must match the prepared session. Keep the original run receipts and any
+   `curation_recordings` alongside the export. No Phy or Postprocess pass is needed.
+
+This route supports headerless little-endian int16 segments from one session.
+WILDX NP and multi-day staging require the existing DAT workflow. AsterSort
+imports require a consistent input layout across segments and a session prepared
+with the segment metadata above. If source paths, clocks or curation evidence
+disagree, restore the matching originals. Use a separate processed copy if
+CellExplorer results already exist.
+
+AsterSort import supplies aligned spikes and waveforms directly to
+`ProcessCellMetrics` for waveform and autocorrelogram metrics. `spikes.UID` is
+session-wide. `asterSortExport` and `cluID` identify each source unit, `ids` are
+one-based export rows and `ts` are zero-based aligned samples. Waveforms use up
+to 600 evenly spaced complete windows per unit, with the bundled 4 ms window
+and 500-8000 Hz band (sampling rate above 16 kHz). Events near boundaries stay
+in the spike train. If no complete window exists, the adapter reflects within
+each source segment and marks `waveformPadded=1`. Treat those waveforms as
+edge estimates. No monosynaptic connectivity analysis is run on this route.
+
+For combined exports, the adapter maps each aligned spike's zero-based
+`spike_detection_channels.npy` column through the session layout and probe map.
+`asterSortDetectionColumns` retains these template peaks. `asterSortProbeID`
+and `asterSortProbeEvidence` describe their shared probe or the single-probe
+export scope. The waveform peak and its XML electrode group (`shankID`) are
+estimates within that scope. Import stops if a selected unit spans probes or
+lacks the evidence needed to resolve a combined export. Full waveforms stay
+available for inspection. When peak candidates are restricted, the adapter
+omits CellExplorer's unrestricted spatial fits for the batch.
+
+Current GUI region labels take precedence over the local anatomical CSV,
+including an explicitly cleared map. Coordinates must match the processed
+channel map and session. The import stages both results and a session copy,
+then replaces the session last. Use a filesystem supporting atomic rename.
+For native AsterSort publication, existing LFP detections and automatic tag copies
+remain usable when the recording files and LFP-related session metadata still match.
+CellExplorer and LFP detection cannot run concurrently for the same session.
+
+Keep the completed run's `sorting_run.toml`, effective map and retained
+recording receipts together. If a run was interrupted, select a completed
+probe explicitly. Recover interrupted curation saves in AsterSort first.
+Unclassified includes `unsorted` and blank groups. `asterSortLabel` retains
+the saved text. Disconnected channels and session Bad channels cannot be peaks.
+
+For edits on a single retained DAT or Zarr stream, `asterSortOriginalSegment`
+records the one-based acquisition containing each original row.
+`asterSortCrossedBoundary` flags centers shifted into another acquisition.
+These events retain their aligned timestamps and never contribute waveforms.
+Import stops if every center for a selected unit crossed a boundary.
+The private MAT v5 transfer uses a conservative 2 GiB per-structure limit.
+If the estimate reaches that limit, select fewer probes or labels and use
+a fresh output session. The adapter does not split or truncate spike trains.
+
 ### Behavior
 
 Select the **Behavior** tab before browsing a recording folder to skip ephys

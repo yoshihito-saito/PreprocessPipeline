@@ -25,6 +25,7 @@ from src.preprocess.io import (
     get_sampling_rate, load_xml_metadata,
 )
 from src.preprocess.state_scoring import _load_binary_lfp
+from src.preprocess.session_lineage import matching_session_sources, read_aster_continuity, source_stamp
 from src.preprocess.wildx_np import channel_map_data, session_recordings
 
 from .anatomical_map import channel_groups_from_chanmap_data, load_anatomical_map_csv
@@ -205,7 +206,7 @@ class LfpRecording:
         self.sample_count = sum(chunk.samples for chunk in self.chunks)
         self.duration = self.sample_count / self.rate
         self.source_paths = tuple(dict.fromkeys(chunk.path for chunk in self.chunks))
-        self.session_stamp = _file_stamp(self.session_path) if self.session_path is not None else None
+        self.session_source_stamp = source_stamp(self.session_path) if self.session_path is not None else None
         self.general = session.get("general", {})
         if not isinstance(self.general, dict):
             raise ValueError("session.general must be a scalar structure.")
@@ -393,6 +394,21 @@ class LfpRecording:
     def protected(self) -> set[int]:
         return self.source_bad | self.xml_skipped | self.xml_omitted | self.map_bad
 
+    def adopt_aster_session(self) -> bool:
+        if self.session_path is None:
+            return False
+        continuation = read_aster_continuity(self.session_path)
+        if continuation is None or continuation[0]["beforeStamp"] != self.session_source_stamp:
+            return False
+        _, session, current_stamp = continuation
+        overrides = {ch: label for ch, label in self.regions.items() if self.session_regions.get(ch) != label}
+        self.general = session["general"]
+        self.extra = session["extracellular"]
+        self.session_regions = _regions(session, self.count)
+        self.regions = self.session_regions | overrides
+        self.session_source_stamp = current_stamp
+        return True
+
     def metadata_current(self) -> bool:
         return (_file_stamp(self.xml_path) == self.xml_stamp
                 and (self.map_path is None or _file_stamp(self.map_path) == self.map_stamp))
@@ -475,13 +491,20 @@ class LfpRecording:
         if (not isinstance(general, dict) or not isinstance(source_name, str) or not source_name.strip()
                 or general.get("name") != source_name or not _same_metadata(extra, self.extra)):
             raise ValueError("The selected copy does not match this LFP session name and channel metadata.")
-        if ("basePath" in self.general
-                and not _same_metadata(general.get("basePath"), self.general["basePath"])):
-            raise ValueError("The selected copy points to a different source session folder.")
         tags = self.read_tags(session)
         info = loadmat(path, simplify_cells=True, variable_names=["preprocessLfpViewer"]).get("preprocessLfpViewer")
-        if auto_source is not None and (not isinstance(info, dict) or info.get("autoSource") != auto_source):
-            raise ValueError("This tag copy is not an automatic save for the current recording.")
+        original_auto_source = info.get("autoSource") if isinstance(info, dict) else None
+        continued = None
+        if auto_source is not None and original_auto_source != auto_source:
+            continued = read_aster_continuity(self.session_path) if self.session_path is not None else None
+            if not isinstance(original_auto_source, str) or not matching_session_sources(
+                json.loads(original_auto_source), json.loads(auto_source), self.session_path, continued
+            ):
+                raise ValueError("This tag copy is not an automatic save for the current recording.")
+        if ("basePath" in self.general
+                and not _same_metadata(general.get("basePath"), self.general["basePath"])
+                and (continued is None or not _same_metadata(general.get("basePath"), continued[0]["beforeBasePath"]))):
+            raise ValueError("The selected copy points to a different source session folder.")
         if info is None:
             if set(tags["Bad"]) - self.protected:
                 raise ValueError("The selected copy does not identify which extra Bad channels were assigned manually.")
@@ -511,7 +534,7 @@ class LfpRecording:
             checksum = info.get("contentSHA256")
             if not isinstance(original_length, (int, np.integer)) or not isinstance(checksum, str):
                 raise ValueError("The automatic tag copy has no valid integrity marker.")
-            expected_marker = _copy_marker(_viewer_copy_info(self, tags, auto_source, original_length, checksum))
+            expected_marker = _copy_marker(_viewer_copy_info(self, tags, original_auto_source, original_length, checksum))
             with path.open("rb") as handle:
                 if (original_length < 128 or original_length + len(expected_marker) != os.fstat(handle.fileno()).st_size
                         or _hash_prefix(handle, original_length) != checksum or handle.read() != expected_marker):

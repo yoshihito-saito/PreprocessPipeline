@@ -19,6 +19,7 @@ from scipy.io import loadmat
 from scipy.io.matlab import MatReadError
 
 from src.preprocess.paths import reject_links
+from src.preprocess.session_lineage import matching_session_sources, read_aster_continuity
 from src.preprocess.transfer import file_digest
 
 from .lfp_detection import (
@@ -26,7 +27,8 @@ from .lfp_detection import (
     _sleep_intervals, local_session_dir, result_identity, source_files, source_stamp, tagged_channels,
     verified_edges, verify_local_output,
 )
-from .lfp_recording import LfpRecording, _aligned_dat_events, _file_stamp, save_session_copy
+from .lfp_recording import LfpRecording, _aligned_dat_events, save_session_copy
+from .session_locks import SessionLocks
 
 
 class LfpAnalysisControls(QWidget):
@@ -34,6 +36,7 @@ class LfpAnalysisControls(QWidget):
         super().__init__(window)
         self.window = window
         self.process: QProcess | None = None
+        self._session_locks: SessionLocks | None = None
         self._display_output: Path | None = None
         self._event_viewer = None
         self._event_settings = None
@@ -232,8 +235,10 @@ class LfpAnalysisControls(QWidget):
         recording = viewer.recording
         if not viewer.source_available(force=True) or viewer.metadata_stale or not recording.metadata_current():
             raise ValueError("Reload the recording after the source or channel metadata change.")
-        if recording.session_path is not None and _file_stamp(recording.session_path) != recording.session_stamp:
-            raise ValueError("The displayed session metadata changed. Reload the preview.")
+        if recording.session_path is not None and source_stamp(recording.session_path) != recording.session_source_stamp:
+            if not recording.adopt_aster_session():
+                raise ValueError("The displayed session metadata changed. Reload the preview.")
+            viewer.refresh_state()
         if recording.map_invalid or recording.xml_mapping_error or lfp.map_invalid or lfp.xml_mapping_error:
             raise ValueError("Load a verified XML / channel configuration before detection.")
         same_folder = recording.basepath == lfp.basepath
@@ -405,6 +410,11 @@ class LfpAnalysisControls(QWidget):
             else:
                 os.link(temporary, path)
 
+    def _release_session_locks(self) -> None:
+        if self._session_locks is not None:
+            self._session_locks.release()
+            self._session_locks = None
+
     def start_detection(self) -> None:
         if self.process is not None:
             return
@@ -516,47 +526,62 @@ class LfpAnalysisControls(QWidget):
                 self.window._append_warning_log(f"LFP detection setup: {exc}\n")
                 return
         try:
+            verify_local_output(destination, recording.path, raw_roots)
+            destination.mkdir(parents=True, exist_ok=True)
+            verify_local_output(destination, recording.path, raw_roots)
+            self._session_locks = SessionLocks(destination, recording.basepath)
+            from src.execution.session import active_session_claim
+
+            for folder in (destination, recording.basepath):
+                claim = active_session_claim(pipeline_root=Path(), session_dir=folder)
+                if claim and claim.get("owner") == "CellExplorer":
+                    raise RuntimeError(f"CellExplorer still owns this session: {folder}")
+            check_sources(request["sources"])
             for target in targets:
                 if result_identity(event_path(destination, recording.basename, target)) != expected[target]:
                     raise ValueError("An event result changed after confirmation. Confirm the run again.")
             self._save_local_tags(recording, copy, preview_tags, copy_before, request)
-        except (ValueError, OSError, KeyError, TypeError, NotImplementedError, MatReadError, zlib.error) as exc:
-            self.show_status("Channel tags could not be saved.", str(exc))
-            self.window._append_warning_log(f"Channel tags could not be saved: {exc}\n")
-            return
-        try:
-            viewer.tag_copy_stamp = (source_stamp(copy), self._timeline_source_stamps(recording.path))
-        except OSError:
-            viewer.tag_copy_stamp = None
-        viewer.local_tags_loaded = True
-        viewer.tag_copy_message = "Channel tags saved to Local work."
-        viewer.mark_tags_saved()
-        self.window._append_log(f"Saved local channel tags: {copy}\n")
+            try:
+                viewer.tag_copy_stamp = (source_stamp(copy), self._timeline_source_stamps(recording.path))
+            except OSError:
+                viewer.tag_copy_stamp = None
+            viewer.local_tags_loaded = True
+            viewer.tag_copy_message = "Channel tags saved to Local work."
+            viewer.mark_tags_saved()
+            self.window._append_log(f"Saved local channel tags: {copy}\n")
 
-        process = QProcess(self)
-        process.setProgram(sys.executable)
-        process.setArguments(["-m", "src.preprocess.gui.lfp_detection"])
-        from .app import REPO_ROOT
+            process = QProcess(self)
+            process.setProgram(sys.executable)
+            process.setArguments(["-m", "src.preprocess.gui.lfp_detection"])
+            from .app import REPO_ROOT
 
-        process.setWorkingDirectory(str(REPO_ROOT))
-        process.started.connect(lambda: self._send_request(process, request))
-        process.readyReadStandardOutput.connect(self._read_output)
-        process.readyReadStandardError.connect(self._log_stderr)
-        process.finished.connect(self._finished)
-        process.errorOccurred.connect(self._process_error)
-        self.process = process
-        self._results[:] = ["Channel tags saved to Local work."]
-        self._saved_results.clear()
-        self._result_failed = False
-        self._buffer = b""
-        self._cancelled = False
-        self._request_sent = False
-        self.progress.setRange(0, 0)
-        self.progress.show()
-        self.show_status("Starting LFP detection…", "\n".join(self._results))
-        self.cancel.setEnabled(True)
-        self.refresh()
-        process.start()
+            process.setWorkingDirectory(str(REPO_ROOT))
+            process.started.connect(lambda: self._send_request(process, request))
+            process.readyReadStandardOutput.connect(self._read_output)
+            process.readyReadStandardError.connect(self._log_stderr)
+            process.finished.connect(self._finished)
+            process.errorOccurred.connect(self._process_error)
+            self.process = process
+            self._results[:] = ["Channel tags saved to Local work."]
+            self._saved_results.clear()
+            self._result_failed = False
+            self._buffer = b""
+            self._cancelled = False
+            self._request_sent = False
+            self.progress.setRange(0, 0)
+            self.progress.show()
+            self.show_status("Starting LFP detection…", "\n".join(self._results))
+            self.cancel.setEnabled(True)
+            self.refresh()
+            process.start()
+        except Exception as exc:
+            self.process = None
+            self._release_session_locks()
+            self.cancel.setEnabled(False)
+            self.progress.hide()
+            self.refresh()
+            self.show_status("Could not start LFP detection.", str(exc))
+            self.window._append_warning_log(f"Could not start LFP detection: {exc}\n")
 
     def _send_request(self, process: QProcess, request: dict) -> None:
         process.write((json.dumps(request, allow_nan=False) + "\n").encode("utf-8"))
@@ -639,6 +664,7 @@ class LfpAnalysisControls(QWidget):
         self._read_output()
         self._log_stderr()
         self.process = None
+        self._release_session_locks()
         process.deleteLater()
         self.cancel.setEnabled(False)
         self.progress.hide()
@@ -749,8 +775,13 @@ class LfpAnalysisControls(QWidget):
                     if provenance is not None:
                         meta = json.loads(provenance)
                         if (not isinstance(meta, dict) or matching is None or meta.get("version") != DETECTOR_VERSION
-                                or meta.get("lfp") != str(matching.path) or meta.get("sources") != source_info):
+                                or meta.get("lfp") != str(matching.path)):
                             raise ValueError(match_error or "Result belongs to different LFP data or metadata.")
+                        if meta.get("sources") != source_info and not matching_session_sources(
+                            meta.get("sources"), source_info, matching.session_path,
+                            read_aster_continuity(matching.session_path),
+                        ):
+                            raise ValueError("Result belongs to different LFP data or metadata.")
                     elif not self._legacy_events_match(path.parent, viewer, matching):
                         raise ValueError(match_error or "Legacy event timestamps cannot be verified for this preview.")
                     viewer.add_detected_events(

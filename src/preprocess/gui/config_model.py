@@ -181,8 +181,24 @@ def _looks_like_processed_session(path: Path) -> bool:
         for pattern in SORTING_OUTPUT_PATTERNS
         for item in path.glob(pattern)
     )
-    return (primary.is_file() and (any(item.exists() for item in supporting) or has_sorting)
-            and not _raw_recording_is_present(path))
+    if primary.is_file():
+        return (any(item.exists() for item in supporting) or has_sorting) and not _raw_recording_is_present(path)
+    # A missing DAT alone never identifies a processed recording. Require the
+    # segmented contract, an output receipt and a separate original recording.
+    if (not supporting[0].is_file() or not any(p.is_file() for p in supporting[1:3])
+            or _raw_recording_is_present(path)):
+        return False
+    from ..segments import read_segments
+
+    try:
+        source = _source_from_existing_session(path)
+        root = path.resolve()
+        if source is None or source.is_relative_to(root) or root.is_relative_to(source):
+            return False
+        info = read_segments(path, require_omitted=True)
+        return all(Path(row["path"]).resolve().is_relative_to(source) for row in info["segments"])
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, IndexError):
+        return False
 
 
 def _raw_recording_is_present(path: Path) -> bool:
@@ -336,6 +352,7 @@ class PreprocessGuiSettings:
     matlab_path: str = ""
     preprocess_worker_count: int = field(default_factory=default_worker_count)
     sorter_worker_count: int = field(default_factory=default_worker_count)
+    save_concatenated_dat: bool = True
     overwrite: bool = False
 
 
@@ -345,6 +362,7 @@ class PostprocessGuiSettings:
     sorting_search_root: str = ""
     dat_path: str = ""
     cell_explorer_sorting_folders: list[str] = field(default_factory=list)
+    astersort_labels: list[str] = field(default_factory=lambda: ["good"])
     apply_preprocess: bool = False
     exclude_cluster_groups: list[str] = field(default_factory=lambda: ["noise"])
     duplicate_censored_period_ms: float = 0.5
@@ -650,6 +668,7 @@ class PipelineGuiSettings:
             subsession_exclusions=[] if self.multi_day_enabled else list(self.subsession_exclusions),
             subsession_order_is_default=not self.multi_day_enabled and self.subsession_order_is_default,
             save_raw=p.save_raw,
+            save_concatenated_dat=p.save_concatenated_dat,
             analog_inputs=p.analog_inputs,
             camera_adc_channel=self.behavior.camera_adc_channel or None,
             camera_sync_auto=self.behavior.camera_sync_selection == "auto",
@@ -1068,7 +1087,7 @@ def _legacy_session_resume(session_dir: Path) -> LocalSessionResume | None:
             key = aliases.get(item.name, item.name)
             if key in params:
                 preprocess[item.name] = params[key]
-            elif item.name not in path_fields:
+            elif item.name not in path_fields and item.name != "save_concatenated_dat":
                 missing.append(key)
         if missing:
             raise ValueError(

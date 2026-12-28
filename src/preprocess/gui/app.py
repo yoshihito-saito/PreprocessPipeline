@@ -2637,6 +2637,24 @@ class MultiDaySessionOrderTable(QTableWidget):
             self._update_session_checks()
 
 
+def _cell_explorer_folder_status(path: Path) -> str:
+    from ..astersort import exports
+
+    try:
+        if exports(path):
+            return "AsterSort"
+        params = phy_params_path(path)
+        if not params.is_file():
+            return "missing params.py"
+        if exports(params.parent):
+            return "Select the AsterSort export directly"
+    except FileNotFoundError as exc:
+        return str(exc)
+    except (ValueError, KeyError, OSError, TypeError) as exc:
+        return f"Invalid AsterSort selection: {exc}"
+    return "ok"
+
+
 class CellExploreFolderTable(QTableWidget):
     def __init__(
         self,
@@ -2700,7 +2718,7 @@ class CellExploreFolderTable(QTableWidget):
     def add_folder(self, path: Path, *, checked: bool = True, source: str = "manual") -> None:
         resolved = str(path.expanduser().resolve())
         if resolved not in {str(Path(row["path"]).expanduser().resolve()) for row in self._rows}:
-            status = "ok" if phy_params_path(Path(resolved)).is_file() else "missing params.py"
+            status = _cell_explorer_folder_status(path)
             self._rows.append(
                 {
                     "path": resolved,
@@ -2832,9 +2850,11 @@ class MainWindow(QMainWindow):
         self._phy_session_claim: tuple[Path, str] | None = None
         self._phy_working_dir: Path | None = None
         self._phy_last_counts: dict[str, int] | None = None
+        self._aster_handoff = None
+        self._aster_labels = ["good"]
         self._cell_explorer_process: QProcess | None = None
         self._cell_explorer_session_claims: list[tuple[Path, str]] = []
-        self._cell_explorer_working_dir: Path | None = None
+        self._cell_explorer_session_locks = None
         self._phy_status_timer = QTimer(self)
         self._phy_status_timer.setInterval(30000)
         self._phy_status_timer.timeout.connect(self._append_phy_curation_status)
@@ -2869,6 +2889,7 @@ class MainWindow(QMainWindow):
         self._multi_day_name_is_auto = True
         self._cell_explorer_sorting_folders: list[str] = []
         self._channel_regions: dict[int, str] = {}
+        self._region_chanmap = None
         self._channel_regions_context: tuple[str, str] | None = None
         self._behavior_dlc_files: list[Any] = []
         self._behavior_frame_canvases: dict[str, BehaviorFrameCanvas] = {}
@@ -3548,6 +3569,9 @@ class MainWindow(QMainWindow):
         cell_explorer_layout.addWidget(self.cell_explorer_folders_summary)
         select_cell_explorer_folders = QPushButton("Select results…")
         select_cell_explorer_folders.clicked.connect(self._select_cell_explorer_folders)
+        cell_explorer_layout.addWidget(self._hint_label(
+            "Select an AsterSort run, probe_<ID> or all folder directly."
+        ))
         cell_explorer_layout.addWidget(select_cell_explorer_folders)
         self.launch_cell_explorer = QPushButton("Run CellExplorer")
         self.launch_cell_explorer.clicked.connect(self._launch_cell_explorer)
@@ -3660,7 +3684,12 @@ class MainWindow(QMainWindow):
         self.digital_inputs = QCheckBox("digital inputs")
         self.analog_inputs = QCheckBox("analog inputs")
         self.save_raw = QCheckBox("save raw dat")
-        self.save_raw.setVisible(False)
+        self.save_concatenated_dat = QCheckBox("Save concatenated electrophysiology DAT")
+        self.save_concatenated_dat.setToolTip(
+            "Off uses original segments for LFP and AsterSort. Disable Run sorter and save raw dat first."
+        )
+        input_form.addRow(self.save_concatenated_dat)
+        input_form.addRow(self.save_raw)
         input_form.addRow(self.digital_inputs)
         input_form.addRow(self.analog_inputs)
 
@@ -3809,6 +3838,7 @@ class MainWindow(QMainWindow):
             self.analog_inputs,
             self.digital_inputs,
             self.save_raw,
+            self.save_concatenated_dat,
             self.do_preprocess,
             self.bandpass_min,
             self.bandpass_max,
@@ -4724,7 +4754,7 @@ class MainWindow(QMainWindow):
             return None
         return data
 
-    def _current_anatomical_channel_groups(self) -> list[AnatomicalChannelGroup]:
+    def _anatomical_map_input(self) -> tuple[list[AnatomicalChannelGroup], dict[str, Any] | None]:
         try:
             settings = self._collect_settings()
             viewer = self._viewer_for_settings(settings)
@@ -4733,17 +4763,17 @@ class MainWindow(QMainWindow):
             self._sync_anatomical_context(settings)
             data = self._current_chanmap_data(settings)
             if data is None:
-                return []
+                return [], None
             recording_format = str(np.asarray(data.get("recording_format", "")).reshape(-1)[0])
             if recording_format == "wildx_np":
-                return channel_groups_from_chanmap_data(data)
+                return channel_groups_from_chanmap_data(data), data
             xml_path = settings.resolved_xml_path()
             if xml_path is None or not xml_path.exists():
                 raise AnatomicalMapError("Load the session XML before loading or editing an anatomical map.")
             groups = load_session_xml_metadata(xml_path).anatomical_groups_0based
             if not groups:
                 raise AnatomicalMapError(f"No anatomical channel groups found in XML: {xml_path}")
-            return channel_groups_from_chanmap_data(data, anatomical_groups_0based=groups)
+            return channel_groups_from_chanmap_data(data, anatomical_groups_0based=groups), data
         except (OSError, ValueError, KeyError, SyntaxError) as exc:
             raise AnatomicalMapError(str(exc)) from exc
 
@@ -4760,6 +4790,7 @@ class MainWindow(QMainWindow):
         )
         if self._channel_regions_context is not None and context != self._channel_regions_context:
             self._channel_regions = {}
+            self._region_chanmap = None
         self._channel_regions_context = context
 
     def _default_anatomical_map_path(self) -> Path:
@@ -4772,10 +4803,58 @@ class MainWindow(QMainWindow):
         return REPO_ROOT / ANATOMICAL_MAP_FILENAME
 
     def _persist_anatomical_map_to_default(self) -> Path | None:
-        groups = self._current_anatomical_channel_groups()
+        groups, _ = self._anatomical_map_input()
         if not groups or not self._channel_regions:
             return None
         return save_anatomical_map_csv(self._default_anatomical_map_path(), groups, self._channel_regions)
+
+    def _aster_sort_anatomy(self, settings: PipelineGuiSettings) -> dict[int, str] | None:
+        """Freeze GUI labels by one-based session channel without rewriting the source map."""
+        from ..channel_layout import assert_channel_map_geometry, channel_map_geometry
+
+        self._sync_anatomical_context(settings)
+        base = settings.local_output_dir
+        current = self._current_chanmap_data(settings)
+        if current is None:
+            raise AnatomicalMapError("Load the processed chanMap before importing AsterSort.")
+        saved = loadmat(base / "chanMap.mat")
+        mapping = None
+        try:
+            assert_channel_map_geometry(saved, current, context="GUI and processed AsterSort session")
+        except ValueError:
+            from ..pipeline import remap_acquisition_chanmap
+            from ..segments import read_segments
+
+            channel_map_geometry(current)  # Validate both index vectors before remapping.
+            info = read_segments(base)
+            columns = [row["columns"] for row in info["segments"]]
+            if any(row != columns[0] for row in columns):
+                raise AnatomicalMapError("Inconsistent source columns. Load the processed chanMap.mat.")
+            converted, mapping = remap_acquisition_chanmap(current, columns, info["channels"], "GUI chanMap")
+            assert_channel_map_geometry(saved, converted, context="Load the processed chanMap.mat. GUI")
+        if self._region_chanmap is not None or self._channel_regions:
+            # A GUI map switch does not change the numbering used at label entry.
+            if self._region_chanmap is None:
+                raise AnatomicalMapError("Reload anatomical labels with the processed chanMap.mat.")
+            if not self._channel_regions or channel_map_geometry(self._region_chanmap) == channel_map_geometry(saved):
+                return dict(self._channel_regions)
+            assert_channel_map_geometry(current, self._region_chanmap,
+                                        context="Reload anatomical labels with the processed chanMap.mat")
+            if mapping is not None:
+                if any(c - 1 not in mapping for c in self._channel_regions):
+                    raise AnatomicalMapError("Reload regions using the processed chanMap.mat.")
+                return {mapping[c - 1] + 1: label for c, label in self._channel_regions.items()}
+            return dict(self._channel_regions)
+        csv_path = base / ANATOMICAL_MAP_FILENAME
+        if not csv_path.exists():
+            return None
+        # Saved CSV rows refer to the processed session's group order.
+        session = loadmat(base / f"{base.name}.session.mat", struct_as_record=False)["session"].item()
+        cells = session.extracellular.item().electrodeGroups.item().channels
+        groups = channel_groups_from_chanmap_data(saved, anatomical_groups_0based=[
+            (group.ravel().astype(int) - 1).tolist() for group in cells.ravel()
+        ])
+        return load_anatomical_map_csv(csv_path, groups)
 
     def _persist_cell_explorer_chan_coords(self) -> Path | None:
         settings = self._collect_settings()
@@ -4793,7 +4872,7 @@ class MainWindow(QMainWindow):
 
     def _load_anatomical_map(self) -> None:
         try:
-            groups = self._current_anatomical_channel_groups()
+            groups, data = self._anatomical_map_input()
         except AnatomicalMapError as exc:
             QMessageBox.critical(self, "Anatomical map", str(exc))
             return
@@ -4816,7 +4895,6 @@ class MainWindow(QMainWindow):
         try:
             text = Path(path).read_text(encoding="utf-8-sig")
             if is_atlaxis_anatomical_csv(text):
-                data = self._current_chanmap_data(self._collect_settings())
                 if data is None:
                     raise AnatomicalMapError("Load the recorded NP chanMap before importing an Atlaxis CSV.")
                 recording_format = str(np.asarray(data.get("recording_format", "")).reshape(-1)[0])
@@ -4850,12 +4928,13 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "Anatomical map", str(exc))
             return
         self._channel_regions = regions
+        self._region_chanmap = data
         self._refresh_signal_regions()
         self._append_log(log_message)
 
     def _edit_anatomical_map(self) -> None:
         try:
-            groups = self._current_anatomical_channel_groups()
+            groups, data = self._anatomical_map_input()
         except AnatomicalMapError as exc:
             QMessageBox.critical(self, "Anatomical map", str(exc))
             return
@@ -4883,6 +4962,7 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "Anatomical map", str(exc))
             return
         self._channel_regions = dialog.channel_regions
+        self._region_chanmap = data
         self._refresh_signal_regions()
         self._append_log(f"Saved anatomical map for CellExplorer: {saved}\n")
 
@@ -5597,10 +5677,8 @@ class MainWindow(QMainWindow):
             if key in seen:
                 return
             seen.add(key)
-            if status_note:
-                status = f"{source}; {status_note}"
-            else:
-                status = f"{source}; {'ok' if phy_params_path(resolved).is_file() else 'missing params.py'}"
+            kind = _cell_explorer_folder_status(resolved)
+            status = f"{source}; {status_note if status_note and kind == 'ok' else kind}"
             rows.append(
                 {
                     "path": key,
@@ -5679,12 +5757,19 @@ class MainWindow(QMainWindow):
         )
         layout.addWidget(self._hint_label(
             f"{selection_hint} Register one folder per sorting. "
-            "CellExplorer uses the exact result you register. Select its _spi folder to use the postprocessed result."
+            "Select an AsterSort run or its probe export directly. For Phy, select the exact original or _spi result."
         ))
         table = CellExploreFolderTable(rows, self._cell_explorer_sorting_folders, dialog)
         layout.addWidget(table, 1)
         buttons = QHBoxLayout()
         add_button = QPushButton("Add folder")
+        buttons.addWidget(QLabel("AsterSort labels"))
+        choices = {}
+        for name in ("Good", "MUA", "Unclassified"):
+            box = QCheckBox(name)
+            box.setChecked(name.lower() in self._aster_labels)
+            choices[name.lower()] = box
+            buttons.addWidget(box)
         register_button = QPushButton("Register checked")
         close_button = QPushButton("Close")
         buttons.addStretch(1)
@@ -5702,6 +5787,7 @@ class MainWindow(QMainWindow):
                 table.add_folder(Path(path), checked=True)
 
         def _register() -> None:
+            self._aster_labels = [name for name, box in choices.items() if box.isChecked()]
             self._set_cell_explorer_sorting_folders(table.selected_paths())
             self._append_log(
                 "Registered CellExplorer results:\n"
@@ -7379,6 +7465,7 @@ class MainWindow(QMainWindow):
             loaded.chanmap_path = current.chanmap_path
             loaded.postprocess.sorting_phy_folder = current.postprocess.sorting_phy_folder
             loaded.postprocess.sorting_search_root = current.postprocess.sorting_search_root
+            loaded.postprocess.astersort_labels = list(current.postprocess.astersort_labels)
             loaded.postprocess.cell_explorer_sorting_folders = list(
                 current.postprocess.cell_explorer_sorting_folders
             )
@@ -7471,6 +7558,7 @@ class MainWindow(QMainWindow):
             analog_inputs=self.analog_inputs.isChecked(),
             digital_inputs=self.digital_inputs.isChecked(),
             save_raw=self.save_raw.isChecked(),
+            save_concatenated_dat=self.save_concatenated_dat.isChecked(),
             do_preprocess=self.do_preprocess.isChecked(),
             bandpass_min_hz=self.bandpass_min.value(),
             bandpass_max_hz=self.bandpass_max.value(),
@@ -7539,6 +7627,7 @@ class MainWindow(QMainWindow):
             sorting_search_root=self.sorting_search_root.text().strip(),
             dat_path=self.post_dat_path.text().strip(),
             cell_explorer_sorting_folders=list(self._cell_explorer_sorting_folders),
+            astersort_labels=list(self._aster_labels),
             apply_preprocess=self.post_apply_preprocess.isChecked(),
             exclude_cluster_groups=[g.strip() for g in self.exclude_groups.text().split(",") if g.strip()],
             duplicate_censored_period_ms=self.duplicate_censored.value(),
@@ -7660,6 +7749,7 @@ class MainWindow(QMainWindow):
             self.analog_inputs.setChecked(p.analog_inputs)
             self.digital_inputs.setChecked(p.digital_inputs)
             self.save_raw.setChecked(p.save_raw)
+            self.save_concatenated_dat.setChecked(p.save_concatenated_dat)
             self.do_preprocess.setChecked(p.do_preprocess)
             self.bandpass_min.setValue(p.bandpass_min_hz)
             self.bandpass_max.setValue(p.bandpass_max_hz)
@@ -7709,8 +7799,8 @@ class MainWindow(QMainWindow):
             self._map_bad_channels.clear()
             self._last_chanmap_preview_key = None
             self._saved_probe_assignments = list(p.probe_assignments)
-            self.run_sorter.setChecked(p.run_sorter and (p.sorter or "disabled") != "disabled")
             self.sorter.setCurrentText(p.sorter or "disabled")
+            self.run_sorter.setChecked(p.run_sorter and (p.sorter or "disabled") != "disabled")
             partition_index = self.sorter_partition_mode.findData(getattr(p, "sorter_partition_mode", "all"))
             self.sorter_partition_mode.setCurrentIndex(partition_index if partition_index >= 0 else 0)
             default_sorter_path, default_sorter_config = self._current_sorter_defaults()
@@ -7746,6 +7836,7 @@ class MainWindow(QMainWindow):
             self.sorting_phy_folder.setText(pp.sorting_phy_folder)
             self.sorting_search_root.setText(pp.sorting_search_root)
             self.post_dat_path.setText(pp.dat_path)
+            self._aster_labels = list(pp.astersort_labels)
             self._set_cell_explorer_sorting_folders(list(pp.cell_explorer_sorting_folders))
             self.post_apply_preprocess.setChecked(pp.apply_preprocess)
             self.exclude_groups.setText(", ".join(pp.exclude_cluster_groups))
@@ -8188,6 +8279,13 @@ class MainWindow(QMainWindow):
             raise ValueError(
                 "No CellExplorer results registered. Use Select results, check one or more results and register them."
             )
+        from ..astersort import exports
+
+        selected = [exports(Path(p).expanduser()) for p in self._cell_explorer_sorting_folders]
+        if any(selected):
+            if not all(selected):
+                raise ValueError("Select either AsterSort or Phy folders in one session.")
+            return list(dict.fromkeys(path for paths in selected for path in paths))
         folders: list[Path] = []
         seen: set[Path] = set()
         groups: set[str] = set()
@@ -8200,6 +8298,8 @@ class MainWindow(QMainWindow):
                     "Use Select results to register the exact original or _spi result."
                 )
             resolved = params.parent.resolve()
+            if exports(resolved):
+                raise ValueError(f"Select the AsterSort export directly: {resolved}")
             if resolved in seen:
                 continue
             group = CellExploreFolderTable._default_group_key(resolved)
@@ -8212,6 +8312,35 @@ class MainWindow(QMainWindow):
             seen.add(resolved)
             groups.add(group)
         return folders
+
+    @staticmethod
+    def _aster_sort_source_paths(settings: PipelineGuiSettings, source_basepath: Path) -> list[Path]:
+        from src.preprocess.io import _resolve_openephys_stream_info
+
+        if settings.multi_day_enabled:
+            sessions = list(map(Path, settings.multi_day_session_paths))
+            selected = [Path(path).resolve() for path in settings.multi_day_selected_subepoch_paths]
+            active = active_multi_day_sessions(sessions, selected)
+            rows = discover_multi_day_subepochs(active, require_subepochs=True)
+            by_epoch = {Path(row.source_subepoch_path).resolve(): row for row in rows}
+            if (len(by_epoch) != len(rows) or len(selected) != len(set(selected))
+                    or set(selected) - by_epoch.keys()):
+                raise ValueError("Cannot verify the selected Multi-day source epochs for AsterSort.")
+            if selected:
+                rows = sorted((by_epoch[path] for path in selected), key=lambda row: row.session_index)
+            discovered = [Path(row.discovered_path) for row in rows]
+        else:
+            discovered = discover_subsessions(
+                source_basepath, sort_files=True, alt_sort=None, ignore_folders=[],
+                subsession_order=settings.subsession_order, subsession_exclusions=settings.subsession_exclusions,
+                subsession_order_is_default=settings.subsession_order_is_default,
+            )
+        if not discovered:
+            raise ValueError("No original recordings match the current selection for AsterSort.")
+        return [
+            (_resolve_openephys_stream_info(path).continuous_dat if path.is_dir() else path).resolve()
+            for path in discovered
+        ]
 
     def _confirm_cell_explorer_session(
         self, sorting_dirs: list[Path], basepath: Path, source_basepath: Path,
@@ -8297,12 +8426,20 @@ class MainWindow(QMainWindow):
         self._queue_log(text)
 
     def _release_cell_explorer_session_claim(self) -> None:
-        claims = self._cell_explorer_session_claims
-        self._cell_explorer_session_claims = []
-        from src.execution.session import release_manual_session_claim
+        try:
+            if self._aster_handoff is not None:
+                self._aster_handoff.cleanup()
+                self._aster_handoff = None
+            claims = self._cell_explorer_session_claims
+            self._cell_explorer_session_claims = []
+            from src.execution.session import release_manual_session_claim
 
-        for session_dir, token in claims:
-            release_manual_session_claim(session_dir=session_dir, token=token)
+            for session_dir, token in claims:
+                release_manual_session_claim(session_dir=session_dir, token=token)
+        finally:
+            if self._cell_explorer_session_locks is not None:
+                self._cell_explorer_session_locks.release()
+                self._cell_explorer_session_locks = None
 
     def _release_phy_session_claim(self) -> None:
         claim = self._phy_session_claim
@@ -8317,7 +8454,6 @@ class MainWindow(QMainWindow):
         self._flush_log_buffer()
         self._append_log(f"\n=== CellExplorer MATLAB process closed (exit code {exit_code}) ===\n")
         self._cell_explorer_process = None
-        self._cell_explorer_working_dir = None
         self._release_cell_explorer_session_claim()
         if self._process is None or self._process.state() == QProcess.ProcessState.NotRunning:
             self.launch_cell_explorer.setEnabled(True)
@@ -8325,8 +8461,12 @@ class MainWindow(QMainWindow):
                 self.run_phy.setEnabled(True)
 
     def _cell_explorer_error_occurred(self, error: QProcess.ProcessError) -> None:
+        if self._cell_explorer_process is None:
+            return
+        if error != QProcess.ProcessError.FailedToStart and self._cell_explorer_is_running():
+            self._append_warning_log(f"CellExplorer MATLAB process error: {error.name}\n")
+            return
         self._cell_explorer_process = None
-        self._cell_explorer_working_dir = None
         self._release_cell_explorer_session_claim()
         if self._process is None or self._process.state() == QProcess.ProcessState.NotRunning:
             self.launch_cell_explorer.setEnabled(True)
@@ -8340,7 +8480,6 @@ class MainWindow(QMainWindow):
         process = self._cell_explorer_process
         if process is None or process.state() == QProcess.ProcessState.NotRunning:
             self._cell_explorer_process = None
-            self._cell_explorer_working_dir = None
             self._release_cell_explorer_session_claim()
             return
         pid = int(process.processId())
@@ -8358,8 +8497,10 @@ class MainWindow(QMainWindow):
         if not process.waitForFinished(3000):
             process.kill()
             process.waitForFinished(2000)
+        if process.state() != QProcess.ProcessState.NotRunning:
+            self._append_warning_log("CellExplorer has not stopped. Its session remains locked.\n")
+            return
         self._cell_explorer_process = None
-        self._cell_explorer_working_dir = None
         self._release_cell_explorer_session_claim()
 
     def _launch_cell_explorer(self) -> None:
@@ -8390,27 +8531,42 @@ class MainWindow(QMainWindow):
             if not wrapper_path.exists():
                 raise FileNotFoundError(f"CellExplorer MATLAB wrapper not found: {wrapper_path}")
             sorting_dirs = self._resolve_cell_explorer_sorting_dirs()
-            if not self._confirm_cell_explorer_session(sorting_dirs, basepath, source_basepath):
+            native = (sorting_dirs[0] / "native_sorting.toml").is_file()
+            if not native and not self._confirm_cell_explorer_session(sorting_dirs, basepath, source_basepath):
                 return
+            expected_sources = self._aster_sort_source_paths(settings, source_basepath) if native else None
             matlab_program = self._resolve_matlab_program(settings)
             from src.execution.session import acquire_manual_session_claim
 
+            from .session_locks import SessionLocks
+
             claim_dirs = {Path(basepath).resolve()}
-            for sorting_dir in sorting_dirs:
+            for sorting_dir in ([] if native else sorting_dirs):
                 run_root = (
                     sorting_dir.parent if sorting_dir.name == "sorter_output" else sorting_dir
                 )
                 claim_dirs.add(run_root.parent.resolve())
+            self._cell_explorer_session_locks = SessionLocks(*claim_dirs)
             for claim_dir in sorted(claim_dirs, key=str):
                 claim_token = acquire_manual_session_claim(
                     session_dir=claim_dir, owner="CellExplorer"
                 )
                 self._cell_explorer_session_claims.append((claim_dir, claim_token))
-            if self._channel_regions:
+            extra = ""
+            if native:
+                from ..astersort import prepare_import
+
+                self._aster_handoff = tempfile.TemporaryDirectory(prefix="astersort_")
+                handoff = Path(self._aster_handoff.name) / "handoff.mat"
+                self._append_log(f"Reading AsterSort labels {self._aster_labels} and segment waveforms...\n")
+                prepare_import(basepath, sorting_dirs, handoff, self._aster_labels,
+                               channel_regions=self._aster_sort_anatomy(settings), source_paths=expected_sources)
+                extra = f", 'asterSortInput', {self._matlab_string(handoff)}"
+            if self._channel_regions and not native:
                 saved = self._persist_anatomical_map_to_default()
                 if saved is not None:
                     self._append_log(f"Saved anatomical map for CellExplorer: {saved}\n")
-            chan_coords_path = self._persist_cell_explorer_chan_coords()
+            chan_coords_path = None if native else self._persist_cell_explorer_chan_coords()
             if chan_coords_path is not None:
                 self._append_log(f"Saved chanCoords for CellExplorer: {chan_coords_path}\n")
 
@@ -8425,7 +8581,7 @@ class MainWindow(QMainWindow):
                 "try, "
                 f"addpath({addpath_arg}); "
                 f"run_cell_explorer_processing({', '.join(args)}, "
-                "'preferMergePointsDat', true, 'prePhy', false); "
+                f"'preferMergePointsDat', true, 'prePhy', false{extra}); "
                 "exit(0); "
                 "catch ME, disp(getReport(ME, 'extended', 'hyperlinks', 'off')); exit(1); end"
             )
@@ -8456,7 +8612,6 @@ class MainWindow(QMainWindow):
             process.finished.connect(self._cell_explorer_finished)
             process.errorOccurred.connect(self._cell_explorer_error_occurred)
             self._cell_explorer_process = process
-            self._cell_explorer_working_dir = basepath
             self.launch_cell_explorer.setEnabled(False)
             self.run_phy.setEnabled(False)
             process.start()
@@ -8476,7 +8631,8 @@ class MainWindow(QMainWindow):
                     raise
                 self.run_detail_tabs.setCurrentWidget(self.execution_log_page)
         except Exception as exc:
-            self._release_cell_explorer_session_claim()
+            if not self._cell_explorer_is_running():
+                self._release_cell_explorer_session_claim()
             QMessageBox.critical(self, "CellExplorer failed", str(exc))
 
     def _format_seconds(self, total_seconds: float) -> str:
@@ -9210,6 +9366,9 @@ class MainWindow(QMainWindow):
             return
         if cell_explorer_running:
             self._terminate_cell_explorer_process()
+            if self._cell_explorer_is_running():
+                event.ignore()
+                return
             self._append_log("\n=== Terminated CellExplorer MATLAB process while closing GUI ===\n")
         self._remove_lfp_viewer()
         super().closeEvent(event)

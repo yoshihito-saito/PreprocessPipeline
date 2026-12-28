@@ -15,6 +15,7 @@ import numpy as np
 from scipy.io import loadmat, savemat
 
 from src.preprocess.paths import reject_links, require_separate_paths
+from src.preprocess.session_lineage import read_aster_continuity, source_stamp
 from src.preprocess.transfer import file_digest
 
 from .config_model import _raw_recording_is_present
@@ -41,14 +42,6 @@ class DetectionCancelled(Exception):
 def _check_cancelled(cancelled: Event) -> None:
     if cancelled.is_set():
         raise DetectionCancelled
-
-
-def source_stamp(path: Path) -> list[int] | None:
-    try:
-        stat = path.stat()
-    except FileNotFoundError:
-        return None
-    return [stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns]
 
 
 def source_files(lfp: Path, xml: Path | None = None, chanmap: Path | None = None) -> dict[str, list[int] | None]:
@@ -104,9 +97,17 @@ def verify_local_output(folder: Path, lfp: Path, raw_roots: list[Path]) -> None:
                         and isinstance(general, dict) and general.get("name") == lfp.stem):
                     original = _session_struct(source_session)
                     original_general = original.get("general", {})
-                    if (_same_metadata(session.get("extracellular"), original.get("extracellular"))
-                            and _same_metadata(general.get("basePath"), original_general.get("basePath"))):
-                        continue
+                    if _same_metadata(session.get("extracellular"), original.get("extracellular")):
+                        if _same_metadata(general.get("basePath"), original_general.get("basePath")):
+                            continue
+                        continuity = read_aster_continuity(source_session)
+                        if continuity is not None and isinstance(copy.get("autoSource"), str):
+                            receipt = continuity[0]
+                            sources = json.loads(copy["autoSource"])
+                            if (isinstance(sources, dict)
+                                    and sources.get(str(source_session.resolve())) == receipt["beforeStamp"]
+                                    and _same_metadata(general.get("basePath"), receipt["beforeBasePath"])):
+                                continue
                 raise ValueError(f"Different session metadata found in the output folder: {metadata}")
             if not isinstance(general, dict) or general.get("name", lfp.stem) != lfp.stem:
                 raise ValueError(f"Different session metadata found in the output folder: {metadata}")

@@ -304,3 +304,32 @@ Goal: Make multi-day access, channel numbering, and detector setup easier to dis
 - Selected Day 39 with Browse, moved postsleep to the front and unchecked presleep. The DAT preview contained the expected 187,009,991 and 67,511,418 frames in that order. In Multi-day, selected Days 37 through 39, moved Day 39 first, omitted Day 37 and one epoch of Day 38, and moved postsleep first within Day 39. The settings received five selected epochs in the requested order. These are temporary UI examples. No recording was changed.
 - Captured the final dialogs with one Day order cell to the left of each Basepath and cancelled both. Reviewed the scoped diff and 24 related modules with Architecture Map. Independent source review rechecked prior ordering, Resume, and reuse issues. The implementation records the accepted natural input list, checks prior selection when reusing work, and uses the staged source for resumed multi-day processing.
 - The processing and reuse paths were reviewed in source. No new multi-day staging, sorting, overwrite, full test suite, or other acquisition format run was performed for this change.
+
+### Integrate AsterSort and segmented preprocessing
+
+Goal: Bring the reviewed AsterSort import and segmented preprocessing branch into the LFP Viewer branch.
+
+1. Merge the integration commit and resolve conflicts against both implementations.
+2. Preserve acquisition selection, direct and persistent Runs, output safety, and recording and sorting controls.
+3. Check the staged merge statically and leave it pending for independent verification.
+
+- Resolved conflicts in GUI settings and launch paths, the preprocessing configuration and pipeline, and execution compatibility. Both direct and persistent execution retain segment-mode guards and the verified acquisition order.
+- Preserved exact Phy result selection, native AsterSort handoff, and channel-region map provenance. Before native import, the GUI checks the prepared session's original source paths against the current selection and order.
+- Retained the incoming regression tests. Static inspection only. GUI, MATLAB, and data execution are pending coordinator verification.
+
+### Preserve LFP results across native AsterSort publication
+
+1. Record the original session identity and LFP-relevant contents in the native publication handoff.
+2. Accept the predecessor session for LFP events and automatic tags only when the recorded contents still match.
+3. Prevent simultaneous LFP detection and CellExplorer publication for the same session.
+
+- Native publication carries the immediate predecessor MAT identity, and MATLAB verifies the original file before publishing. The viewer rechecks the published metadata before it accepts the predecessor for events or automatic tags.
+- Existing event and tag files are left intact. Detection still checks physical input stamps, and tag copy integrity checks remain in force.
+- Conflicting starts are blocked when the input or output session folder is shared. Source and diff inspection only.
+
+### AsterSort merge verification
+
+- Resolved conflicts between the LFP Viewer and AsterSort branches. Verified the staged diff against both parents. The GUI compares the selected source files in order using filesystem identity and preserves the exact registered Phy result.
+- The initial merged tree passed the existing test_single_segment_gui_import with temporary synthetic data. It exercised GUI settings, LFP creation without a concatenated DAT, and the Python handoff of 205 spikes. The synthetic input had no RHD header, so acquisition checks warned twice and relied on file sizes.
+- Independent review identified invalidation of LFP results after session publication and concurrent writes. The corrections verify the immediate predecessor against LFP-related metadata and use per-session locks shared by GUI instances under the same OS account on one computer. The existing CellExplorer claims are retained. Independent follow-up found no remaining blocking issue in the reviewed paths.
+- The corrected paths received source and diff review, including a dependency scan of 30 related modules. No runtime rerun after those changes, MATLAB publication round trip, concurrent GUI launch, or real recording import was performed for this merge. Cross-computer mutual exclusion is not guaranteed by the GUI locks.

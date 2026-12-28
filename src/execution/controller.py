@@ -372,6 +372,10 @@ def create_run(
     )
 
     resolve_existing_session_settings(settings)
+    if mode in ("all", "preprocess"):
+        from src.preprocess.segments import validate_settings
+
+        validate_settings(settings)
     resolved_xml = settings.resolved_xml_path()
     resolved_chanmap = settings.postprocess_chanmap_path() if mode == "postprocess" else settings.resolved_chanmap_path()
     if resolved_xml is not None:
@@ -618,6 +622,7 @@ def _cleanup_preprocess_partials_for_store(
     report = cleanup_preprocess_binary_partials(
         session_output_dir(settings),
         settings.basename,
+        include_ephys=settings.preprocess.save_concatenated_dat,
     )
     report = {**report, "cleaned_at": utc_now()}
     if report["removed"]:

@@ -65,7 +65,9 @@ def run_pipeline(settings: PipelineGuiSettings, mode: RunMode) -> dict[str, Any]
     pre_result = None
     if mode in ("all", "preprocess"):
         from src.preprocess import run_preprocess_session
+        from src.preprocess.segments import validate_settings
 
+        validate_settings(settings)
         preparation = prepare_preprocess_settings(settings)
         payload.update(preparation)
         config = settings.to_preprocess_config()
@@ -85,7 +87,7 @@ def run_pipeline(settings: PipelineGuiSettings, mode: RunMode) -> dict[str, Any]
             "dat_path": str(pre_result.dat_path) if pre_result.dat_path else "",
         }
 
-    if mode in ("all", "postprocess", "noise_label"):
+    if mode in ("postprocess", "noise_label") or (mode == "all" and settings.preprocess.save_concatenated_dat):
         from src.postprocess import run_postprocess_session
 
         if mode == "all" and pre_result is not None:

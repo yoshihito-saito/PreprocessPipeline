@@ -210,6 +210,12 @@ def run_preflight(settings: PipelineGuiSettings, mode: RunMode) -> list[CheckRes
     checks: list[CheckResult] = []
     basepath = settings.basepath_path
     output_dir = settings.local_output_dir
+    if mode in ("all", "preprocess"):
+        from ..segments import validate_settings
+        try:
+            validate_settings(settings)
+        except (ValueError, OSError, KeyError, TypeError) as exc:
+            checks.append(CheckResult("Segmented recording", "error", str(exc)))
     try:
         chanmap_path = (
             settings.postprocess_chanmap_path()
@@ -414,7 +420,10 @@ def run_preflight(settings: PipelineGuiSettings, mode: RunMode) -> list[CheckRes
             settings,
             apply_preprocess=settings.postprocess.apply_preprocess if mode == "postprocess" else None,
         )
-        if local_cmr is not None:
+        if local_cmr is not None and (
+            mode == "postprocess" or settings.preprocess.save_concatenated_dat
+            or settings.preprocess.remove_ttl_artifacts or settings.preprocess.remove_highamp_artifacts
+        ):
             checks.append(local_cmr)
         sorter = (
             settings.preprocess.sorter
@@ -540,7 +549,7 @@ def run_preflight(settings: PipelineGuiSettings, mode: RunMode) -> list[CheckRes
                     )
         else:
             checks.append(CheckResult("basename.dat", "error", "basepath is required to resolve local_root/<basename>/<basename>.dat"))
-    elif mode == "all":
+    elif mode == "all" and settings.preprocess.save_concatenated_dat:
         checks.append(CheckResult("Postprocess target", "ok", "will use sorter output from this run"))
 
     if settings.preprocess.overwrite or settings.postprocess.overwrite:
