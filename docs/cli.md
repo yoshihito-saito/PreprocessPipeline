@@ -353,3 +353,161 @@ the pipeline JSON can still control the exported synchronization inputs.
 
 Behavior export produces `<basename>.animal.behavior.mat`. Postprocessing produces
 Phy-compatible sorting/metrics; CellExplorer processing is a separate action.
+
+
+## TeraSort modes, KS4 settings and waveform length
+
+PP includes the pinned TeraSort source in `sorter/TeraSort` (upstream
+`feature/3d-geometry-pp` at `6751402`, which is `codex/preprocess-bounded-nt`
+plus 3-D geometry; see `sorter/TeraSort/PP_INTEGRATION.md`). Selecting `terasort` in the GUI
+fills **Sorter path** with `sorter/TeraSort`; the CLI uses that path when
+`--terasort-path` is omitted. **Sorter config** remains a separate YAML path,
+defaulting to `sorter/TeraSort_config.yaml`. Existing explicit external paths
+still select their specified TeraSort source.
+
+The bundled source needs its own Python environment. On Linux, from the PP
+checkout, install it in the bundled directory; for `ks4_backend: cublas`, also
+build the native bridge with a C++17 compiler:
+
+```bash
+bash sorter/TeraSort/scripts/install-linux.sh
+sorter/TeraSort/.venv/bin/python sorter/TeraSort/scripts/build_cublas_bridge_linux.py
+```
+
+The installer requires an NVIDIA GPU/driver and downloads pinned Python
+dependencies. It is not run automatically by PP. If using a separate existing
+TeraSort Python environment instead of the bundled `.venv`, set
+`PREPROCESS_TERASORT_PYTHON` to its absolute Python path before launching PP.
+PP prepends the selected source's `src` to the child process import path,
+verifies the imported package origin, and pins a package-content digest and
+Python path in the job identity. Changing source files or Python path requires
+a new output instead of a bounded resume. Selecting a Python executable as
+Sorter path directly remains supported, but then PP uses the TeraSort package
+importable by that interpreter.
+
+The GUI's **Open config** creates a session-local copy only if it does not
+already exist; changing branches does not overwrite an older session copy.
+For a new full-KS4/cuBLAS run, choose the opt-in
+`sorter/TeraSort_kilosort4_cublas.yaml` with a fresh session/output path.
+Selecting the mode happens in the sorter YAML.
+
+```yaml
+mode: bounded
+nt: 41
+ks4_backend: deep_tiled
+ks4_settings: {}  # Explicit overrides; empty preserves native KS4 defaults.
+```
+
+- `mode: bounded` calls `session-sort`: fixed-budget KS4 seed learning followed
+  by the selected CUDA streaming profile, restartable shards and flat Phy export.
+  This remains the PP default for large/long recordings.
+- `mode: kilosort4` calls TeraSort's KS4-compatible `sort` route. Its feature and
+  clustering memory can grow with recording length. It does not resume bounded
+  checkpoints; persistent retries create fresh output directories.
+- Original KS1 (`ks1-sort`) is a separate experimental route requiring the pinned
+  original-KS1 CUDA/calibration sources, normally with MATLAB calibration. It
+  rejects this integration's preprocessed/source-column input contract.
+
+`ks4_backend` selects `auto`, `standard`, `deep_tiled` or `cublas` for full KS4
+sorting or for bounded initial KS4 learning. It does not change the bounded dense
+CUDA profile. The dedicated cuBLAS backend requires `nt=41` or `nt=61` and
+`n_templates=6`, plus a platform-native bridge. Linux build/runtime remains unverified.
+
+Use native KS4 parameter names inside `ks4_settings`, for example:
+
+```yaml
+ks4_settings:
+  Th_single_ch: 6
+  Th_universal: 9
+  Th_learned: 8
+  n_templates: 6
+  nearest_chans: 10
+  whitening_range: 32
+  batch_size: 60000
+  nblocks: 0
+```
+
+In bounded mode these affect initial KS4 learning only. Seed learning requires
+`nblocks=0`; full `kilosort4` mode accepts its native drift setting and defaults
+to `nblocks=1` when omitted. These values are not copied automatically from
+`Kilosort4_config.yaml`. The default TeraSort YAML leaves scientific overrides
+empty to preserve existing seed behavior. Bounded thresholds such as `floor_snr`
+and `score_floor` retain their own meaning rather than being translated from KS4
+thresholds. Unknown native keys/types/ranges are checked in the TeraSort runtime.
+
+Common `nt=41` is 2.05 ms at 20 kHz. It is odd; bounded requires at least 21
+for its existing raw-anchor holdout. TeraSort's standalone default remains 61. Sample rate, gain, full binary width,
+source-column geometry and selected input interval come from PP input metadata.
+Do not duplicate `nt`, `fs`, `n_chan_bin`, `scale`, `shift`, source/probe paths,
+`tmin` or `tmax` in `ks4_settings`. PP owns high-pass filtering and reference:
+`highpass_cutoff` and `do_CAR` are not sorter-config overrides here. Preprocessed
+input bypasses high-pass filtering and CAR in both modes while retaining KS4
+whitening/learning. No resampling or reinterpretation of the binary occurs.
+
+The existing flat bounded controls remain supported: `half_width`, `shift_radius`,
+`overlap_window_samples`, `halo_ms`, `core_seconds`, `shard_seconds`,
+`read_buffer_mb`, `prefetch_depth` and `vram_limit_gb`. Additional explicit controls
+are `floor_snr`, `score_floor`, `residual_passes`, `max_candidates`,
+`freeze_templates`, `novelty` (`off`/`shadow`/`enroll`) and `preset`
+(`default`/`fast`). These controls are rejected in `kilosort4` mode. Fast changes
+residual passes, novelty admission and cache policy, so it is a scientific preset,
+not another sorting mode. Omitted settings retain the selected profile, including
+60-second shards, a 64 MiB read buffer and prefetch depth 4. The VRAM setting
+budgets the CuPy pool, not all GPU allocations.
+
+Both modes retain original binary-column IDs and publish flat Phy output per PP
+partition. WILD-NP retains independent physical-probe partitions.
+
+### 3-D and double-sided probes
+
+TeraSort accepts chanMaps with `zcoords` and `sidecoords` (for example
+double-sided shanks):
+
+- The manifest adds `z_um` for the active channels when any active `zcoords`
+  value is nonzero, and `face` labels from `sidecoords` for such maps (or when
+  active channels carry more than one face label). Shanks remain the unique
+  (`probe_ids`, `kcoords`) groups. A planar map, including all-zero `zcoords`,
+  gives the same manifest as before, so earlier bounded runs still resume.
+- `mode: bounded` uses XYZ distances throughout. A template keeps every contact
+  within 75 um on both faces; when it has fewer than `same_face_min_channels`
+  (default 10) contacts on its peak face, it also takes same-face contacts from
+  its shank up to `same_face_radius_um` (default 150) away. Both keys are
+  bounded-only YAML settings, ignored for planar maps, and pinned in the
+  manifest. Initial KS4 seed learning runs Kilosort 4.1.7 with TeraSort's XYZ
+  patch.
+- `mode: kilosort4` passes physical `xc`/`yc` with `zc` and `face`, so TeraSort
+  runs the same XYZ-patched Kilosort4. The `cublas` backend has not been
+  validated with 3-D geometry.
+- The Phy folder's `channel_positions.npy`/`spike_positions.npy` hold the
+  unfolded view (x + z, y); `channel_positions_3d.npy`, `spike_positions_3d.npy`,
+  `channel_faces.npy`, `template_neighborhoods.tsv` and
+  `cluster_same_face_channels.tsv` hold the physical geometry and per-template
+  neighborhoods. Postprocess also writes `channel_positions_3d.npy` for 3-D maps.
+- Preflight reports the neighborhood width (at most 32, the CUDA matcher's lane
+  count) and how many double-sided contacts reach the same-face target, and
+  warns when `nt` is far from 2 ms at the session's sampling rate.
+- `sorter/TeraSort/scripts/phy_plugins/physical_neighbors.py` is an optional Phy
+  plugin that ranks nearby channels by physical XYZ distance. Copy it to
+  `~/.phy/plugins/` and enable it in `~/.phy/phy_config.py`.
+
+Details and validation: `sorter/TeraSort/docs/three_d_geometry.md`.
+
+ Postprocessing discovers every completed `Terasort_*` partition from
+the saved manifest. If a TeraSort Phy export contains overlapping XY positions
+across probe/shank groups, PP separates only their display X coordinates and
+saves the original positions in `channel_positions_local.npy`; these display
+offsets are not physical probe spacing. Input/config identities and
+source/probe/settings JSON are stored in `.terasort/`; the output keeps its
+source/resolved YAML snapshot and `terasort_run.json` pointer. Full KS4 writes
+`terasort_settings.json` with native
+effective settings and the actual selected backend. Bounded seed reports retain
+the same effective KS4 record; native `run.json` records dense settings. Nonfinite
+native limits are represented as strings only in the viewable effective-settings
+metadata; runtime settings are unchanged.
+
+Bounded retries retain checkpoints and seed banks. Explicit KS4 seed overrides
+and backend changes are pinned in the seed plan/report and reject incompatible
+resume. Changing `nt` or scientific settings requires a fresh output/seed bank.
+The default empty KS4 overrides and `deep_tiled` seed backend retain existing
+legacy seed-plan and PP job identities. No sorting, GUI, CUDA, resume or quality
+validation is implied by the source implementation.
