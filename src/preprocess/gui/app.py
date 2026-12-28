@@ -18,7 +18,10 @@ from typing import Any, Callable
 import numpy as np
 from scipy.io import loadmat
 
-from PySide6.QtCore import QEventLoop, QPointF, QProcess, QProcessEnvironment, QRectF, Qt, QTimer, QUrl
+from PySide6.QtCore import (
+    QEventLoop, QFileSystemWatcher, QPointF, QProcess, QProcessEnvironment,
+    QRectF, QSignalBlocker, Qt, QTimer, QUrl,
+)
 from PySide6.QtGui import QColor, QDesktopServices, QPainter, QPen, QTextCharFormat, QTextCursor
 from PySide6.QtWidgets import (
     QApplication,
@@ -58,6 +61,7 @@ from PySide6.QtWidgets import (
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.figure import Figure
 from matplotlib.patches import Rectangle
+from matplotlib.transforms import Bbox
 
 from src.preprocess.behavior import (
     dlc_point_names,
@@ -73,6 +77,7 @@ from src.preprocess.io import (
     A5X12_16_BUZ_LIN_PROBE_TYPE,
     _normalize_chanmap_layout,
     build_channel_map_data,
+    chanmap_exclusions,
     derive_probe_assignments_from_xml,
     discover_subsessions,
     load_session_xml_metadata,
@@ -954,6 +959,8 @@ class ChanMapCanvas(QWidget):
         self._full_limits: dict[Any, tuple[tuple[float, float], tuple[float, float]]] = {}
         self._points_by_axes: dict[Any, dict[str, np.ndarray]] = {}
         self._np_markers: list[tuple[Any, float, float]] = []
+        self._face_labels: list[tuple[Any, Any]] = []
+        self._face_info: dict[tuple[int, int], str] = {}
         self._drag_start: tuple[float, float] | None = None
         self._pan_start: tuple[float, float, tuple[float, float], tuple[float, float]] | None = None
         self._selection_patch: Rectangle | None = None
@@ -961,7 +968,7 @@ class ChanMapCanvas(QWidget):
         self.canvas.mpl_connect("button_press_event", self._on_button_press)
         self.canvas.mpl_connect("motion_notify_event", self._on_motion)
         self.canvas.mpl_connect("button_release_event", self._on_button_release)
-        self.canvas.mpl_connect("draw_event", self._update_np_marker_sizes)
+        self.canvas.mpl_connect("draw_event", self._update_display_sizes)
         layout.addWidget(self.canvas, 1)
         self.show_empty()
 
@@ -969,6 +976,8 @@ class ChanMapCanvas(QWidget):
         self._points_by_axes.clear()
         self._full_limits.clear()
         self._np_markers.clear()
+        self._face_labels.clear()
+        self._face_info.clear()
         self.figure.clear()
         ax = self.figure.add_subplot(111)
         self.figure.subplots_adjust(left=0.065, right=0.985, bottom=0.10, top=0.94)
@@ -987,6 +996,63 @@ class ChanMapCanvas(QWidget):
             self.show_empty(f"chanMap not found: {path}")
             return
         self.render_chanmap(loadmat(path), source=path)
+
+    def _draw_face_pairs(self, ax, data, x, y, probes, channels, connected, finite):
+        """Split only coincident XY sites with two distinct Z values on one probe."""
+        paired = np.zeros_like(finite)
+        z = np.asarray(data.get("zcoords", []), dtype=float).reshape(-1)
+        if not z.size:
+            return paired
+        if z.size != x.size:
+            raise ValueError("chanMap Z coordinates and channel IDs must have equal lengths.")
+        groups = {}
+        for i in np.flatnonzero(finite & np.isfinite(z)):
+            groups.setdefault((probes[i], x[i], y[i]), []).append(i)
+        pairs = [sorted(indices, key=z.__getitem__) for indices in groups.values()
+                 if len(indices) == 2 and z[indices[0]] != z[indices[1]]]
+        if not pairs:
+            return paired
+
+        # Atlaxis specifies physical faces in contact_ids. Without that metadata,
+        # label by actual Z order rather than guessing an anatomical orientation.
+        ids = np.asarray(data.get("contact_ids", [])).reshape(-1)
+        named = ids.size == x.size and all(
+            "_front_" in str(ids[a]).lower() and "_back_" in str(ids[b]).lower()
+            for a, b in pairs
+        )
+        names = ("Front", "Back") if named else ("Lower Z", "Higher Z")
+        colors = ("#63dfed", "#ffb35c")
+        excluded_color = "#ff696f"
+        for side, indices in enumerate(np.asarray(pairs).T):
+            levels = np.unique(z[indices])
+            suffix = f"  (Z = {levels[0]:g} µm)" if levels.size == 1 else ""
+            ax.scatter([], [], c=colors[side], s=30, linewidths=0, label=names[side] + suffix)
+        show_labels = np.count_nonzero(finite) <= 256
+        for a, b in pairs:
+            paired[[a, b]] = True
+            face_colors = [color if connected[i] else excluded_color for i, color in zip((a, b), colors)]
+            ax.plot(x[a], y[a], marker="o", markersize=9, fillstyle="left",
+                    markerfacecolor=face_colors[0], markerfacecoloralt=face_colors[1],
+                    markeredgecolor="#252525", markeredgewidth=0.4, linestyle="none", zorder=2)
+            lines = [f"Probe {probes[a]} | x={x[a]:g} µm | y={y[a]:g} µm | 0-based channels"]
+            labels = []
+            for side, i in enumerate((a, b)):
+                state = "active" if connected[i] else "excluded"
+                lines.append(f"{names[side]} | channel {channels[i]} | z={z[i]:g} µm | {state}")
+                if show_labels:
+                    labels.append(ax.annotate(
+                        str(channels[i]), (x[i], y[i]), xytext=(-7 if side == 0 else 7, 0),
+                        textcoords="offset points", fontsize=8, va="center",
+                        ha="right" if side == 0 else "left", color=face_colors[side],
+                        clip_on=True, zorder=4,
+                    ))
+            if labels:
+                self._face_labels.append(tuple(labels))
+            for i in (a, b):
+                self._face_info[probes[i], channels[i]] = "\n".join(lines)
+        if np.any(paired & ~connected):
+            ax.scatter([], [], c=excluded_color, s=30, linewidths=0, label="Excluded")
+        return paired
 
     def render_chanmap(self, data: dict[str, Any], *, source: Path | str) -> None:
         x = np.asarray(data["xcoords"], dtype=float).reshape(-1)
@@ -1008,6 +1074,8 @@ class ChanMapCanvas(QWidget):
         finite = np.isfinite(x) & np.isfinite(y)
 
         self._np_markers.clear()
+        self._face_labels.clear()
+        self._face_info.clear()
         self.figure.clear()
         ax = self.figure.add_subplot(111)
         self.figure.subplots_adjust(left=0.065, right=0.985, bottom=0.10, top=0.94)
@@ -1060,8 +1128,13 @@ class ChanMapCanvas(QWidget):
                 point_sites.append(geometry["site_ids"][unrecorded])
                 point_connected.append(np.zeros(count, dtype=bool))
 
+        paired = np.zeros_like(finite) if is_np1 else self._draw_face_pairs(
+            ax, data, x, y, probe_ids, device_ch, connected, finite
+        )
         for port in unique_probes:
-            active = finite & connected & (probe_ids == port)
+            active = finite & ~paired & connected & (probe_ids == port)
+            if not is_np1 and not np.any(active):
+                continue
             dots = ax.scatter(
                 x[active], y[active], c=color_by_probe[port], s=1 if is_np1 else 35,
                 edgecolor="none" if is_np1 else "#252525",
@@ -1070,14 +1143,15 @@ class ChanMapCanvas(QWidget):
             )
             if is_np1:
                 self._np_markers.append((dots, 7., 1.5))
-        excluded = finite & ~connected
+        excluded = finite & ~paired & ~connected
         if np.any(excluded) and not is_np1:
             ax.scatter(
                 x[excluded], y[excluded], c="#ff6b6b", marker="x", s=48,
-                linewidth=1.4, clip_on=True, zorder=3, label="Excluded",
+                linewidth=1.4, clip_on=True, zorder=3,
+                label="_nolegend_" if np.any(paired & ~connected) else "Excluded",
             )
         if not is_np1 and np.count_nonzero(finite) <= 256:
-            for point in np.flatnonzero(finite):
+            for point in np.flatnonzero(finite & ~paired):
                 ax.annotate(
                     str(int(device_ch[point])), (x[point], y[point]),
                     xytext=(0, 4), textcoords="offset points", fontsize=7,
@@ -1085,7 +1159,8 @@ class ChanMapCanvas(QWidget):
                     clip_on=True, zorder=4,
                 )
         ax.legend(loc="upper right", facecolor="#252525", edgecolor="#555555",
-                  labelcolor="#e5e7eb", fontsize=9, markerscale=1.5, borderaxespad=0.8)
+                  labelcolor="#e5e7eb", fontsize=9, markerscale=1.5, borderaxespad=0.8,
+                  ncol=3 if np.any(paired) else 1)
         ax.set_xlabel("x (um)", color="#d4d4d4")
         ax.set_ylabel("y (um)", color="#d4d4d4")
         ax.tick_params(colors="#a3a3a3", labelsize=9)
@@ -1113,10 +1188,35 @@ class ChanMapCanvas(QWidget):
         self.canvas.setToolTip("")
         self.canvas.draw_idle()
 
-    def _update_np_marker_sizes(self, _event: Any) -> None:
+    def _fit_face_labels(self, renderer: Any) -> bool:
+        """Keep both IDs together. Reveal crowded pairs on zoom or hover."""
+        if not self._face_labels:
+            return False
+        ax = self._ax
+        centers = ax.transData.transform([left.xy for left, _ in self._face_labels])
+        font = self._face_labels[0][0].get_fontproperties()
+        digit, height, _ = renderer.get_text_width_height_descent("0", font, False)
+        occupied = [ax.get_legend().get_window_extent(renderer)]
+        changed = False
+        pad = renderer.points_to_pixels(7) + 2
+        for (px, py), labels in zip(centers, self._face_labels):
+            left = px - pad - digit * len(labels[0].get_text())
+            right = px + pad + digit * len(labels[1].get_text())
+            bounds = Bbox.from_extents(left, py - height / 2 - 2, right, py + height / 2 + 2)
+            visible = (ax.bbox.contains(left, py) and ax.bbox.contains(right, py)
+                       and not bounds.count_overlaps(occupied))
+            if visible:
+                occupied.append(bounds)
+            for label in labels:
+                if label.get_visible() != visible:
+                    label.set_visible(visible)
+                    changed = True
+        return changed
+
+    def _update_display_sizes(self, event: Any) -> None:
         # Atlaxis-style marker diameters in coordinate units, with a small
         # pixel minimum for the full-shaft view. These are display sizes only.
-        changed = False
+        changed = self._fit_face_labels(event.renderer)
         for dots, diameter_um, minimum_pixels in self._np_markers:
             transform = dots.axes.transData
             origin, unit = transform.transform([[0., 0.], [1., 0.]])
@@ -1214,6 +1314,10 @@ class ChanMapCanvas(QWidget):
                     site = int(points["sites"][point])
                     site_text = f" | site {site}" if site >= 0 else ""
                     channel = int(points["channels"][point])
+                    pair = self._face_info.get((points["probes"][point], channel))
+                    if pair:
+                        self.canvas.setToolTip(pair)
+                        return
                     channel_text = f"channel {channel} (0-based)" if channel >= 0 else "no recorded channel"
                     state = ("active" if points["connected"][point]
                              else "excluded" if channel >= 0 else "inactive / unrecorded")
@@ -2665,6 +2769,7 @@ class MainWindow(QMainWindow):
         self._probe_assignments_automatic = True
         self._xml_skipped_channels: set[int] = set()
         self._manual_reject_channels: set[int] = set()
+        self._map_bad_channels: set[int] = set()
         self._xml_controls_key: tuple[Any, ...] | None = None
         self._subsession_order: list[str] = []
         self._multi_day_session_paths: list[str] = []
@@ -2685,6 +2790,8 @@ class MainWindow(QMainWindow):
         self._refresh_timer.setSingleShot(True)
         self._refresh_timer.setInterval(150)
         self._refresh_timer.timeout.connect(self._refresh_preview)
+        self._channel_files = QFileSystemWatcher(self)
+        self._channel_files.fileChanged.connect(self._channel_file_changed)
         self._run_monitor_timer = QTimer(self)
         self._run_monitor_timer.setInterval(2000)
         self._run_monitor_timer.timeout.connect(self._refresh_persistent_run_monitor)
@@ -3327,9 +3434,15 @@ class MainWindow(QMainWindow):
         xml_row.addWidget(self.xml_path, 1)
         self.reject_channels = QLineEdit()
         self.reject_channels.setPlaceholderText("0, 3, 17")
+        self.reject_channels.setToolTip(
+            "Zero-based channel IDs. XML exclusions and disconnected map channels also apply. "
+            "Manual changes do not rewrite the XML or the selected map."
+        )
         self.reject_channels.textChanged.connect(self._mark_reject_channels_dirty)
+        self.reject_channels.editingFinished.connect(self._finish_bad_channel_edit)
         self.chanmap_path = QLineEdit()
-        self.chanmap_path.setPlaceholderText("optional explicit chanMap.mat path")
+        self.chanmap_path.setReadOnly(True)
+        self.chanmap_path.setPlaceholderText("Automatic from XML / session")
         self.chanmap_path.setToolTip(
             "A loaded map supplies the physical coordinates unchanged. "
             "Editing probe templates clears the selected map; editing bad channels retains it."
@@ -3338,6 +3451,7 @@ class MainWindow(QMainWindow):
         load_chanmap.clicked.connect(self._browse_chanmap)
         chanmap_buttons = QHBoxLayout()
         chanmap_buttons.addWidget(load_chanmap)
+        chanmap_buttons.addWidget(self.chanmap_path, 1)
         session_form.addRow(QLabel("XML"), xml_row)
         session_form.addRow("bad channels", self.reject_channels)
         session_form.addRow(QLabel("probe assignments"))
@@ -4128,6 +4242,8 @@ class MainWindow(QMainWindow):
         self._mark_chanmap_controls_dirty()
         # Editing geometry explicitly requests a newly generated map.
         self.chanmap_path.clear()
+        self._map_bad_channels.clear()
+        self._update_bad_channel_field()
 
     def _mark_reject_channels_dirty(self, *_args: Any) -> None:
         if self._refresh_suspended:
@@ -4137,9 +4253,8 @@ class MainWindow(QMainWindow):
             entered = set(parse_int_list(self.reject_channels.text()))
         except ValueError:
             return
-        self._manual_reject_channels = (
-            (entered - self._xml_skipped_channels) | (entered & self._manual_reject_channels)
-        )
+        automatic = self._xml_skipped_channels | self._map_bad_channels
+        self._manual_reject_channels = (entered - automatic) | (entered & self._manual_reject_channels)
 
     def _sync_np_controls(self, settings: PipelineGuiSettings, basepath: Path) -> None:
         key = (basepath.resolve(), tuple(settings.subsession_order))
@@ -4156,9 +4271,9 @@ class MainWindow(QMainWindow):
             try:
                 self._render_probe_assignments(json.loads(data["probe_assignments_json"]))
                 self._probe_assignments_automatic = not bool(settings.preprocess.probe_assignments)
+                self._map_bad_channels.clear()
                 self._xml_skipped_channels = set(self._bad_channels_from_chanmap_data(data))
-                self.reject_channels.setText(", ".join(str(ch) for ch in sorted(
-                    self._manual_reject_channels | self._xml_skipped_channels)))
+                self._update_bad_channel_field()
                 for control in (self.analog_inputs, self.digital_inputs, self.state_score,
                                 self.remove_ttl_artifacts, self.remove_highamp_artifacts):
                     control.setChecked(False)
@@ -4203,14 +4318,18 @@ class MainWindow(QMainWindow):
             return
         self._np_controls_key = None
         self.xml_path.setPlaceholderText("Auto: basepath/basename.xml, or Load XML")
-        self.recording_info.setText("Load XML or an existing chanMap for this recording.")
         self.add_probe_assignment.setEnabled(True)
         for row in self._probe_rows:
             row["groups"].setReadOnly(False)
             row["x_offset"].setEnabled(True)
             row["remove"].setEnabled(True)
         xml = settings.resolved_xml_path()
-        if xml is None or not xml.exists():
+        if xml is None or not xml.is_file():
+            if self._xml_controls_key is not None or self._xml_skipped_channels:
+                self._xml_controls_key = None
+                self._last_chanmap_preview_key = None
+                self._xml_skipped_channels.clear()
+                self._update_bad_channel_field()
             return
         stat = xml.stat()
         key = (xml.resolve(), stat.st_mtime_ns, stat.st_size)
@@ -4220,20 +4339,48 @@ class MainWindow(QMainWindow):
             assignments, _skipped = derive_probe_assignments_from_xml(xml)
             skipped = settings.xml_excluded_channels()
         except Exception as exc:
+            self._xml_controls_key = None
+            self._xml_skipped_channels.clear()
+            self._update_bad_channel_field()
             self._append_warning_log(f"Could not load XML channel groups: {xml}\n{exc}\n")
             return
-        manual_bad = self._manual_reject_channels
         self._refresh_suspended = True
         try:
             if self._probe_assignments_automatic:
                 self._render_probe_assignments(assignments)
             self._xml_skipped_channels = set(skipped)
-            self.reject_channels.setText(", ".join(str(ch) for ch in sorted(manual_bad | set(skipped))))
+            self._update_bad_channel_field()
             self._xml_controls_key = key
             self._chanmap_controls_dirty = True
             self._last_chanmap_preview_key = None
         finally:
             self._refresh_suspended = False
+
+    def _finish_bad_channel_edit(self) -> None:
+        try:
+            parse_int_list(self.reject_channels.text())
+        except ValueError:
+            return  # Keep invalid input visible until corrected.
+        self._update_bad_channel_field()
+
+    def _update_bad_channel_field(self) -> None:
+        """Only manual entries persist across replacement XML and map files."""
+        combined = self._manual_reject_channels | self._xml_skipped_channels | self._map_bad_channels
+        with QSignalBlocker(self.reject_channels):
+            self.reject_channels.setText(", ".join(map(str, sorted(combined))))
+
+    def _watch_channel_files(self, *paths: Path | None) -> None:
+        selected = {str(path.absolute()) for path in paths if path is not None and path.is_file()}
+        watched = set(self._channel_files.files())
+        if watched - selected:
+            self._channel_files.removePaths(sorted(watched - selected))
+        if selected - watched:
+            self._channel_files.addPaths(sorted(selected - watched))
+
+    def _channel_file_changed(self, _path: str) -> None:
+        self._xml_controls_key = None
+        self._last_chanmap_preview_key = None
+        self._schedule_refresh()
 
     @staticmethod
     def _bad_channels_from_chanmap_data(data: dict[str, Any]) -> list[int]:
@@ -4331,31 +4478,31 @@ class MainWindow(QMainWindow):
         return unique
 
     def _apply_chanmap_file_to_controls(self, path: Path) -> bool:
-        if not path.exists():
-            return False
-        try:
-            data = loadmat(path)
-            assignments = self._assignments_from_chanmap_data(data)
-            map_bad = self._bad_channels_from_chanmap_data(data)
-        except (OSError, ValueError, KeyError) as exc:
-            QMessageBox.critical(self, "chanMap", str(exc))
-            return False
+        # Keep the selected path visible even when it conflicts with the current XML.
+        # Loading a matching counterpart must repair the preview in either order.
         self._refresh_suspended = True
         try:
             self.chanmap_path.setText(str(path))
-            # XML exclusions are already applied separately. Loading their
-            # generated map must not turn them into new manual settings.
-            self._manual_reject_channels.update(set(map_bad) - self._xml_skipped_channels)
-            bad = set(parse_int_list(self.reject_channels.text())) | set(map_bad)
-            self.reject_channels.setText(", ".join(str(v) for v in sorted(bad)))
-            if assignments:
-                self._render_probe_assignments(assignments)
-                self._probe_assignments_automatic = False
+            self._map_bad_channels.clear()
+            self._update_bad_channel_field()
+            self._last_chanmap_preview_key = None
+            if path.is_file():
+                assignments = self._assignments_from_chanmap_data(
+                    loadmat(path, variable_names=["probe_assignments_json"])
+                )
+                if assignments:
+                    self._render_probe_assignments(assignments)
+                    self._probe_assignments_automatic = False
             self._chanmap_controls_dirty = False
+        except (OSError, ValueError, TypeError, KeyError, IndexError, NotImplementedError) as exc:
+            self._watch_channel_files(self._collect_settings().resolved_xml_path(), path)
+            self._show_recording_error(str(exc))
+            return False
         finally:
             self._refresh_suspended = False
-        self._last_chanmap_preview_key = None
-        self.chanmap_canvas.render_chanmap(data, source=path)
+        self._refresh_preview()
+        if self._last_recording_error:
+            return False
         self._append_log(f"Loaded chanMap: {path}\n")
         return True
 
@@ -4382,19 +4529,28 @@ class MainWindow(QMainWindow):
             return False
         self._chanmap_preview_error = None
         basepath = settings.preprocess_source_path or settings.basepath_path
-        if basepath is None:
-            return False
         xml_path = settings.resolved_xml_path()
         try:
             explicit = self._preview_chanmap_path(settings)
-            if not (self.tabs.currentIndex() == 0 and self.ephys_tabs.currentIndex() == 1) and has_wildx_np_marker(basepath):
+            if (basepath is not None and not (self.tabs.currentIndex() == 0 and self.ephys_tabs.currentIndex() == 1)
+                    and has_wildx_np_marker(basepath)):
+                self._watch_channel_files()
                 data = self._current_chanmap_data(settings)
                 if data is None:
                     return False
                 self.chanmap_canvas.render_chanmap(data, source="WILDX NP applied settings")
                 self._last_chanmap_preview_key = None
                 return True
-            if (xml_path is None or not xml_path.exists()) and explicit is None:
+            self._watch_channel_files(xml_path, explicit)
+            if explicit is None:
+                if self._map_bad_channels:
+                    self._map_bad_channels.clear()
+                    self._update_bad_channel_field()
+                self.recording_info.setText("Using XML geometry." if xml_path else "Load XML or a chanMap.")
+            if xml_path is not None and not xml_path.is_file():
+                raise FileNotFoundError(f"Selected XML not found: {xml_path}")
+            if xml_path is None and explicit is None:
+                self._last_chanmap_preview_key = None
                 self._warn_missing_xml_for_settings(settings, context="chanmap-preview")
                 return False
             assignments_json = json.dumps(settings.preprocess.probe_assignments, sort_keys=True)
@@ -4410,16 +4566,20 @@ class MainWindow(QMainWindow):
                 assignments_json,
                 str(xml_path),
                 xml_stat.st_mtime_ns if xml_stat is not None else None,
+                xml_stat.st_size if xml_stat is not None else None,
             )
             if key == self._last_chanmap_preview_key:
                 return True
-            data = self._current_chanmap_data(settings)
+            data = self._current_chanmap_data(settings, update_controls=True)
             if data is None:
                 return False
             self.chanmap_canvas.render_chanmap(data, source=explicit or "current GUI settings")
             self._last_chanmap_preview_key = key
             return True
         except Exception as exc:
+            self._last_chanmap_preview_key = None
+            self._map_bad_channels.clear()
+            self._update_bad_channel_field()
             self._chanmap_preview_error = str(exc)
             return False
 
@@ -4431,7 +4591,9 @@ class MainWindow(QMainWindow):
         resolved = settings.resolved_chanmap_path()
         return resolved if resolved is not None and resolved.is_file() else None
 
-    def _current_chanmap_data(self, settings: PipelineGuiSettings | None = None) -> dict[str, Any] | None:
+    def _current_chanmap_data(
+        self, settings: PipelineGuiSettings | None = None, *, update_controls: bool = False,
+    ) -> dict[str, Any] | None:
         settings = settings or self._collect_settings()
         explicit = self._preview_chanmap_path(settings)
         basepath = settings.preprocess_source_path or settings.basepath_path
@@ -4447,9 +4609,22 @@ class MainWindow(QMainWindow):
                 probe_assignments=settings.preprocess.probe_assignments) if recordings else None
         elif explicit is not None:
             data = loadmat(explicit)
-        elif basepath is not None and xml_path is not None and xml_path.exists():
+            ids, map_bad, xml_bad = chanmap_exclusions(data, xml_path, basepath=basepath)
+            rejected = set(settings.preprocess.reject_channels) | map_bad | xml_bad
+            data["connected"] = (~np.isin(ids, list(rejected))).reshape(-1, 1)
+            if update_controls:
+                self._map_bad_channels = map_bad
+                self._xml_skipped_channels = xml_bad
+                if not self.reject_channels.hasFocus():
+                    self._update_bad_channel_field()
+                detail = f"XML {len(xml_bad)}" if xml_path else "XML not loaded"
+                self.recording_info.setText(
+                    f"{ids.size} channels  |  {detail}  ·  map {len(map_bad)}  ·  "
+                    f"manual {len(settings.preprocess.reject_channels)}  |  {len(rejected)} excluded"
+                )
+        elif xml_path is not None and xml_path.is_file():
             data = build_channel_map_data(
-                basepath=basepath,
+                basepath=basepath or xml_path.parent,
                 basename=settings.basename,
                 reject_channels=settings.preprocess.reject_channels,
                 probe_assignments=settings.preprocess.probe_assignments,
@@ -4457,17 +4632,7 @@ class MainWindow(QMainWindow):
                 emit_warnings=False,
             )
         else:
-            chanmap = settings.resolved_chanmap_path()
-            data = loadmat(chanmap) if chanmap is not None and chanmap.exists() else None
-        if data is not None:
-            rejected = set(settings.preprocess.reject_channels)
-            ids = np.asarray(data["chanMap0ind"] if "chanMap0ind" in data else np.asarray(data["chanMap"]) - 1).reshape(-1)
-            if not use_np:
-                rejected.update(settings.xml_excluded_channels(ids.tolist()))
-            connected = np.asarray(data.get("connected", np.ones(len(ids))), dtype=float).reshape(-1) > 0
-            if len(ids) != len(connected):
-                raise AnatomicalMapError("chanMap connected mask and channel IDs have different lengths.")
-            data["connected"] = (connected & ~np.isin(ids, list(rejected))).reshape(-1, 1)
+            return None
         return data
 
     def _current_anatomical_channel_groups(self) -> list[AnatomicalChannelGroup]:
@@ -4692,7 +4857,8 @@ class MainWindow(QMainWindow):
                 self._probe_assignments_automatic = True
                 self._xml_controls_key = None
                 self._xml_skipped_channels.clear()
-                self.reject_channels.setText(", ".join(str(ch) for ch in sorted(self._manual_reject_channels)))
+                self._map_bad_channels.clear()
+                self._update_bad_channel_field()
                 self.chanmap_path.clear()
                 self.xml_path.clear()
                 basepath_text = self.basepath.text().strip()
@@ -4730,8 +4896,9 @@ class MainWindow(QMainWindow):
             self._xml_controls_key = None
             self.xml_path.setText(str(xml_path))
             self._sync_xml_controls()
-            self._append_log(f"Loaded XML: {xml_path}\n")
             self._refresh_preview()
+            if not self._last_recording_error:
+                self._append_log(f"Loaded XML: {xml_path}\n")
 
     def _set_multi_day_session_paths(
         self,
@@ -5840,7 +6007,6 @@ class MainWindow(QMainWindow):
         )
         if path:
             self._apply_chanmap_file_to_controls(Path(path))
-            self._schedule_refresh()
 
     def _browse_postprocess_dat(self) -> None:
         path = self._select_open_file(
@@ -6842,6 +7008,8 @@ class MainWindow(QMainWindow):
             self._manual_reject_channels = set(p.reject_channels)
             self._xml_skipped_channels = set()
             self._xml_controls_key = None
+            self._map_bad_channels.clear()
+            self._last_chanmap_preview_key = None
             self._probe_assignments_automatic = not bool(p.probe_assignments)
             self._render_probe_assignments(p.probe_assignments)
             self._chanmap_controls_dirty = False
@@ -6909,14 +7077,10 @@ class MainWindow(QMainWindow):
             self._apply_stage_resource_settings(StageName.PREPROCESS, execution.preprocess)
             self._apply_stage_resource_settings(StageName.SORTING, execution.sorting)
             self._apply_stage_resource_settings(StageName.POSTPROCESS, execution.postprocess)
-            if self.tabs.currentIndex() != 1:
-                chanmap = settings.resolved_chanmap_path()
-                if not self._load_settings_chanmap_preview(settings) and chanmap is not None and chanmap.exists():
-                    self._load_chanmap_preview(chanmap)
         finally:
             self._normalize_worker_fields()
             self._refresh_suspended = False
-        self._sync_xml_controls()
+        self._refresh_preview()
 
     def _apply_stage_resource_settings(
         self, stage: StageName, resource: StageResourceGuiSettings
@@ -6993,6 +7157,7 @@ class MainWindow(QMainWindow):
                 if self._chanmap_preview_error:
                     self._show_recording_error(self._chanmap_preview_error)
                 else:
+                    self._last_recording_error = None
                     self.chanmap_canvas.show_empty()
             else:
                 self._last_recording_error = None
@@ -7001,7 +7166,9 @@ class MainWindow(QMainWindow):
             self._show_recording_error(str(exc))
 
     def _show_recording_error(self, message: str) -> None:
-        self.chanmap_canvas.show_empty("Could not load recording metadata")
+        self._last_chanmap_preview_key = None
+        self._chanmap_preview_error = message
+        self.chanmap_canvas.show_empty(f"Cannot preview this selection\n{message}")
         self.recording_info.setText(f"Recording metadata: {message}")
         if message != self._last_recording_error:
             self._append_warning_log(f"Recording metadata: {message}\n")

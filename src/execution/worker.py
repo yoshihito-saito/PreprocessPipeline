@@ -245,10 +245,11 @@ def _run_preprocess(store: RunStore, spec: AttemptSpec) -> dict[str, Any]:
         raise FileNotFoundError(f"Selected chanMap does not exist: {selected_map}")
     if selected_map is not None and selected_map.is_file():
         from scipy.io import loadmat
-        from src.preprocess.channel_layout import channel_map_geometry
+        from src.preprocess.io import chanmap_exclusions
 
-        # Validate before overwrite can archive any existing scientific output.
-        channel_map_geometry(loadmat(selected_map))
+        # Reject a mismatched pair before overwrite can archive an existing output.
+        chanmap_exclusions(loadmat(selected_map), settings.resolved_xml_path(),
+                           basepath=settings.preprocess_source_path or settings.basepath_path)
 
     # This must happen before runtime preparation or pipeline execution can
     # reuse/create a single canonical scientific output.

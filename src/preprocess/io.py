@@ -1292,6 +1292,70 @@ def _nan_equal(left: np.ndarray, right: np.ndarray) -> bool:
     return bool(np.array_equal(left, right))
 
 
+def _xml_channel_count(root: ET.Element) -> int | None:
+    acquisition = root.find(".//acquisitionSystem")
+    if acquisition is None:
+        return None
+    value = acquisition.findtext("nChannels") or acquisition.findtext("numChannels")
+    if value is None:
+        return None
+    count = int(value)
+    if count <= 0:
+        raise ValueError("XML nChannels must be positive")
+    return count
+
+
+def chanmap_exclusions(
+    chan: dict, xml_path: Path | None, *, basepath: Path | None = None,
+) -> tuple[np.ndarray, set[int], set[int]]:
+    """Check a supplied map and XML, keeping original row order and exclusion sources."""
+    if "chanMap0ind" not in chan and "chanMap" not in chan:
+        raise ValueError("Select a chanMap MAT file containing chanMap or chanMap0ind.")
+    channel_map_geometry(chan)
+    raw = chan["chanMap0ind"] if "chanMap0ind" in chan else np.asarray(chan["chanMap"]) - 1
+    ids = np.asarray(raw).reshape(-1).astype(int)
+    connected = np.asarray(chan.get("connected", np.ones(ids.size)), dtype=float).reshape(-1)
+    if connected.size != ids.size or not np.all(np.isfinite(connected)):
+        raise ValueError("chanMap connected mask must have one finite value per channel")
+    map_bad = set(ids[connected <= 0].tolist())
+    if xml_path is None:
+        return ids, map_bad, set()
+
+    root = ET.parse(xml_path).getroot()
+    anatomy, spike_groups, skipped = _parse_xml_channel_groups(root)
+    count = _xml_channel_count(root)
+    channels = [ch for group in anatomy for ch in group]
+    spikes = {ch for group in spike_groups for ch in group}
+    actual, expected = set(ids.tolist()), set(channels)
+    if len(expected) != len(channels):
+        raise ValueError("XML / chanMap mismatch: duplicate anatomical channel IDs in XML.")
+    if count is None and not expected:
+        raise ValueError("XML has neither nChannels nor anatomical channel IDs.")
+    if count is not None:
+        invalid = sorted(ch for ch in expected | spikes if ch < 0 or ch >= count)
+        if invalid:
+            raise ValueError(f"XML channel IDs outside 0..{count - 1}: {invalid[:10]}")
+        if len(actual) != count or max(actual) >= count:
+            # A source-column map for Open Ephys can include interleaved ADC inputs.
+            # Leave only confirmed source layouts to the stream remapping stage.
+            if basepath and basepath.is_dir():
+                roots = ([basepath] if (basepath / "structure.oebin").is_file()
+                         else _discover_openephys_recordings(basepath, []))
+                if roots:
+                    stream = _resolve_openephys_stream_info(roots[0])
+                    if (len(stream.ephys_channel_indices) == count
+                            and actual in (set(stream.ephys_channel_indices), set(range(stream.total_channels)))):
+                        return ids, map_bad, set(skipped) | (actual - spikes if spikes else set())
+            raise ValueError(f"XML / chanMap mismatch: XML expects {count} channels (0..{count - 1}), "
+                             f"map has {ids.size} IDs ({min(actual)}..{max(actual)}).")
+    if (expected and actual != expected) or spikes - actual:
+        missing = sorted((expected | spikes) - actual)
+        extra = sorted(actual - expected) if expected else []
+        raise ValueError(f"XML / chanMap mismatch (0-based): missing from map {missing[:10]}, "
+                         f"missing from XML groups {extra[:10]}.")
+    return ids, map_bad, set(skipped) | (actual - spikes if spikes else set())
+
+
 def prepare_chanmap(
     *,
     basepath: Path,
@@ -1308,22 +1372,16 @@ def prepare_chanmap(
         # Load the complete payload: custom coordinates, wiring, face/shank
         # identities and extra probe metadata are authoritative, not templates.
         chan = {key: value for key, value in loadmat(source_chanmap_path).items() if not key.startswith("__")}
-        channel_map_geometry(chan)
-        raw_ids = chan["chanMap0ind"] if "chanMap0ind" in chan else np.asarray(chan["chanMap"]) - 1
-        ids = np.asarray(raw_ids).reshape(-1).astype(int)
-        if "chanMap" not in chan:
-            chan["chanMap"] = (np.asarray(raw_ids) + 1)
-        connected = np.asarray(chan.get("connected", np.ones(ids.size)), dtype=float)
-        if connected.size != ids.size or not np.all(np.isfinite(connected)):
-            raise ValueError("chanMap connected mask must have one finite value per channel")
-        excluded = set(reject_channels or [])
         selected_xml = Path(xml_path) if xml_path is not None else Path(basepath) / f"{basename}.xml"
-        if selected_xml.is_file():
-            _, spike_channels, has_spike_groups, skipped, _ = _load_xml_groups_for_chanmap(selected_xml)
-            excluded.update(skipped)
-            if has_spike_groups:
-                excluded.update(set(ids.tolist()) - set(spike_channels))
-        chan["connected"] = ((connected.reshape(-1) > 0) & ~np.isin(ids, list(excluded))).reshape(connected.shape)
+        ids, map_bad, xml_bad = chanmap_exclusions(
+            chan, selected_xml if xml_path is not None or selected_xml.exists() else None,
+            basepath=Path(basepath),
+        )
+        if "chanMap" not in chan:
+            chan["chanMap"] = np.asarray(chan["chanMap0ind"]) + 1
+        shape = np.shape(chan["connected"]) if "connected" in chan else (ids.size,)
+        excluded = set(reject_channels or []) | xml_bad | map_bad
+        chan["connected"] = (~np.isin(ids, list(excluded))).reshape(shape)
         chanmap_path = Path(local_output_dir) / "chanMap.mat"
         if chanmap_path.exists() and not overwrite:
             existing = loadmat(chanmap_path)
@@ -1865,18 +1923,7 @@ def load_xml_metadata(xml_path: Path) -> XmlMeta:
         except ValueError:
             sr_lfp = None
 
-    n_channels = None
-    n_tag = root.find(".//acquisitionSystem/nChannels")
-    if n_tag is not None and n_tag.text:
-        n_channels = int(n_tag.text)
-    if n_channels is None:
-        acq = root.find(".//acquisitionSystem")
-        if acq is not None:
-            cands = [acq.find("numChannels"), acq.find("nChannels")]
-            for cand in cands:
-                if cand is not None and cand.text:
-                    n_channels = int(cand.text)
-                    break
+    n_channels = _xml_channel_count(root)
     if n_channels is None:
         raise ValueError(f"Could not parse channel count from {xml_path}")
 
