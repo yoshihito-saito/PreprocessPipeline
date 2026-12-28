@@ -90,6 +90,7 @@ def _analysis_settings_snapshot(
     postprocess.pop("worker_count", None)
     payload["postprocess"] = postprocess
     payload.pop("execution", None)
+    payload.pop("lfp_detection_targets", None)
     if chanmap_snapshot_path is not None:
         payload["chanmap_path"] = str(chanmap_snapshot_path.resolve())
     return payload

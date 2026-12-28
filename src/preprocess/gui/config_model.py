@@ -474,6 +474,7 @@ class PipelineGuiSettings:
     behavior: BehaviorGuiSettings = field(default_factory=BehaviorGuiSettings)
     postprocess: PostprocessGuiSettings = field(default_factory=PostprocessGuiSettings)
     execution: ExecutionGuiSettings = field(default_factory=ExecutionGuiSettings)
+    lfp_detection_targets: list[str] = field(default_factory=list)
 
     @property
     def basepath_path(self) -> Path | None:

@@ -1343,8 +1343,19 @@ def chanmap_exclusions(
                          else _discover_openephys_recordings(basepath, []))
                 if roots:
                     stream = _resolve_openephys_stream_info(roots[0])
-                    if (len(stream.ephys_channel_indices) == count
-                            and actual in (set(stream.ephys_channel_indices), set(range(stream.total_channels)))):
+                    columns = tuple(stream.ephys_channel_indices)
+                    if len(columns) == len(actual) == count and actual == set(columns):
+                        final_ids = set(range(count))
+                        if expected and expected != final_ids:
+                            raise ValueError("Source-coordinate chanMap requires XML anatomical groups covering "
+                                             "all final ephys channels.")
+                        if any(tuple(_resolve_openephys_stream_info(path).ephys_channel_indices) != columns
+                               for path in roots[1:]):
+                            raise ValueError("Open Ephys source channel selections differ across epochs. "
+                                             "Load a chanMap in final ephys coordinates.")
+                        xml_bad = set(skipped) | (final_ids - spikes if spikes else set())
+                        return ids, map_bad, {columns[channel] for channel in xml_bad}
+                    if len(columns) == count and actual == set(range(stream.total_channels)):
                         return ids, map_bad, set(skipped) | (actual - spikes if spikes else set())
             raise ValueError(f"XML / chanMap mismatch: XML expects {count} channels (0..{count - 1}), "
                              f"map has {ids.size} IDs ({min(actual)}..{max(actual)}).")

@@ -18,7 +18,6 @@ from src.execution.models import (
 from src.preprocess.gui.app import (
     CONFIG_DIR,
     MainWindow,
-    PROBE_TYPES,
     SubsessionOrderTable,
     _default_config_has_backend_choice,
     _has_slurm_server_commands,
@@ -30,7 +29,7 @@ from src.preprocess.gui.config_model import (
     resolve_existing_session_settings,
 )
 from src.preprocess.gui.run_pipeline import _json_safe
-from src.preprocess.io import derive_probe_assignments_from_xml
+from src.preprocess.io import _normalize_chanmap_layout, build_channel_map_data, derive_probe_assignments_from_xml
 
 
 def test_only_an_explicit_saved_backend_suppresses_environment_default(
@@ -68,28 +67,15 @@ def test_buzsaki_5x12_xml_description_selects_builtin_geometry(tmp_path: Path) -
 
     assert assignments == [{"type": "Buzsaki 5x12", "groups": [0], "x_offset": 0}]
     assert skipped_channels == []
-    assert "Buzsaki 5x12" in PROBE_TYPES
 
 
-def test_buzsaki_5x12_saved_alias_renders_as_canonical_gui_choice(
-    monkeypatch,
-) -> None:
-    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
-    from PySide6.QtWidgets import QApplication
+def test_buzsaki_5x12_saved_alias_roundtrips_and_resolves_in_backend() -> None:
+    assignment = {"type": "buzsaki_5x12", "groups": [0, 1, 2, 3, 4], "x_offset": 0}
+    settings = PipelineGuiSettings.from_json(json.dumps({"preprocess": {"probe_assignments": [assignment]}}))
+    restored = PipelineGuiSettings.from_json(settings.to_json())
 
-    application = QApplication.instance() or QApplication([])
-    window = MainWindow()
-    try:
-        window._render_probe_assignments(
-            [{"type": "buzsaki_5x12", "groups": [0, 1, 2, 3, 4], "x_offset": 0}]
-        )
-
-        assert window._probe_rows_to_assignments() == [
-            {"type": "Buzsaki 5x12", "groups": [0, 1, 2, 3, 4], "x_offset": 0}
-        ]
-    finally:
-        window.close()
-        application.processEvents()
+    assert restored.preprocess.probe_assignments == [assignment]
+    assert _normalize_chanmap_layout(assignment["type"]) == "Buzsaki 5x12"
 
 
 def test_flex_g5_ver2_gui_roundtrip_and_xml_order_preview(tmp_path, monkeypatch):
@@ -116,25 +102,26 @@ def test_flex_g5_ver2_gui_roundtrip_and_xml_order_preview(tmp_path, monkeypatch)
     )
     assignments, _ = derive_probe_assignments_from_xml(xml)
     assert assignments == [{"type": "flex-G5 ver2", "groups": [0, 1], "x_offset": 0}]
-    assert "flex-G5" in PROBE_TYPES and "flex-G5 ver2" in PROBE_TYPES
+    chanmap = basepath / "chanMap.mat"
+    savemat(chanmap, build_channel_map_data(
+        basepath=basepath, basename=basepath.name, reject_channels=[], probe_assignments=assignments, xml_path=xml,
+    ))
 
     application = QApplication.instance() or QApplication([])
     window = MainWindow()
     try:
-        window.basepath.setText(str(basepath))
+        window._apply_settings(PipelineGuiSettings.from_json(json.dumps({
+            "basepath": str(basepath), "preprocess": {"probe_assignments": assignments},
+        })))
         window.local_root.setText(str(tmp_path / "local"))
         monkeypatch.setattr(window, "_select_open_file", lambda *_args: str(xml))
         window._load_xml()
-        assert window._probe_rows_to_assignments() == assignments
-        assert "channels=64" in window.chanmap_canvas.summary.text()
+        assert window._preprocess_chanmap_path(window._collect_settings()) == chanmap
+        assert window.chanmap_canvas.figure.axes[0].get_title() == "Probe layout"
 
         for alias in ("flex-G5 ver2", "flex_g5_v2", "flex-g5-ver-2"):
-            window._render_probe_assignments(
-                [{"type": alias, "groups": [0, 1], "x_offset": 0}]
-            )
-            assert window._probe_rows_to_assignments() == assignments
+            assert _normalize_chanmap_layout(alias) == "flex-G5 ver2"
 
-        window._probe_assignments_automatic = False
         settings = window._collect_settings()
         restored = PipelineGuiSettings.from_json(settings.to_json())
         assert restored.preprocess.probe_assignments == assignments
@@ -294,15 +281,18 @@ def test_execution_controls_are_nested_under_ephys(tmp_path: Path, monkeypatch) 
     try:
         assert [window.tabs.tabText(index) for index in range(window.tabs.count())] == [
             "Ephys",
+            "LFP Analysis",
             "Behavior",
         ]
         assert [
             window.ephys_tabs.tabText(index) for index in range(window.ephys_tabs.count())
-        ] == ["Preprocess", "Postprocess", "Run"]
-        run_panel = window.ephys_tabs.widget(window._ephys_run_tab_index).widget()
-        assert run_panel.isAncestorOf(window.run_all)
-        assert run_panel.isAncestorOf(window.run_pre)
-        assert run_panel.isAncestorOf(window.run_post)
+        ] == ["Preprocess", "Postprocess"]
+        assert window.run_scope_button.menu() is window.run_scope_menu
+        assert window.run_scope_menu.actions() == [window.run_all, window.run_pre, window.run_post]
+        assert window.ephys_page.isAncestorOf(window.execution_backend)
+        assert window.preprocess_page.isAncestorOf(window._resource_widgets["preprocess"]["cpus"])
+        assert window.preprocess_page.isAncestorOf(window._resource_widgets["sorting"]["cpus"])
+        assert window.postprocess_page.isAncestorOf(window._resource_widgets["postprocess"]["cpus"])
         assert window.run_pre.text() == "Preprocess only"
         assert window.run_post.text() == "Postprocess only"
         assert not hasattr(window, "execution_workspace")
@@ -343,14 +333,15 @@ def test_execution_controls_are_nested_under_ephys(tmp_path: Path, monkeypatch) 
         assert settings.execution.sorting.gpu_count == 1
 
         window.resize(1200, 800)
-        window.ephys_tabs.setCurrentIndex(window._ephys_run_tab_index)
+        window.ephys_tabs.setCurrentWidget(window.postprocess_page)
+        window.postprocess_resources_toggle.setChecked(True)
         window.show()
         application.processEvents()
-        viewport = window.execution_scroll_area.viewport()
-        assert window.execution_scroll_area.horizontalScrollBar().maximum() == 0
-        assert window.execution_scroll_area.widget().width() <= viewport.width()
+        viewport = window.postprocess_page.viewport()
+        assert window.postprocess_page.horizontalScrollBar().maximum() == 0
+        assert window.postprocess_page.widget().width() <= viewport.width()
         postprocess_cpu = window._resource_widgets["postprocess"]["cpus"]
-        window.execution_scroll_area.ensureWidgetVisible(postprocess_cpu)
+        window.postprocess_page.ensureWidgetVisible(postprocess_cpu)
         application.processEvents()
         postprocess_position = postprocess_cpu.mapTo(viewport, QPoint(0, 0))
         assert 0 <= postprocess_position.y() < viewport.height()
@@ -1136,30 +1127,32 @@ def test_gui_browse_local_session_resume_is_common_and_reconnects(
         window.show()
         application.processEvents()
 
-        assert window.browse_local_session_resume.text() == "Browse local session to resume"
+        assert window.browse_local_session_resume.text() == "Resume local session…"
         assert window.basepath.text() == str(raw)
         assert window.local_root.text() == str(session.parent.resolve())
         assert window.xml_path.text() == settings.xml_path
         assert window.chanmap_path.text() == str(chanmap_path)
         assert window.reject_channels.text() == "1"
-        assert str(chanmap_path) in window.chanmap_canvas.summary.text()
+        assert window.chanmap_canvas.figure.axes[0].get_title() == "Probe layout"
         assert set_active_calls == [(run_dir.resolve(), session.resolve())]
         assert reconcile_calls == [True]
-        assert window.browse_local_session_resume.width() >= (
-            window.browse_local_session_resume.sizeHint().width()
-        )
+        assert window.browse_local_session_resume in window.session_actions_menu.actions()
+        assert window.session_actions.isVisible()
         assert "font-size: 11px" in window.styleSheet()
         splitter_sizes = window.main_splitter.sizes()
-        assert splitter_sizes[1] > 2 * splitter_sizes[0]
-        probe_row = window._probe_rows[0]
-        groups_field = probe_row["groups"]
-        assert groups_field.isEnabled()
-        assert not groups_field.isReadOnly()
-        assert groups_field.minimumWidth() >= 100
-        assert groups_field.width() >= 100
+        assert len(splitter_sizes) == 3
+        assert splitter_sizes[1] > max(splitter_sizes[0], splitter_sizes[2])
+        from PySide6.QtCore import QPoint
+
+        preview_position = window.probe_stack.mapTo(window, QPoint(0, 0))
+        log_position = window.log.mapTo(window, QPoint(0, 0))
+        signal_position = window.signal_stack.mapTo(window, QPoint(0, 0))
+        assert preview_position.x() > signal_position.x()
+        assert log_position.x() >= preview_position.x()
+        assert log_position.y() > preview_position.y()
         assert window.log.minimumHeight() == 80
         assert not hasattr(window, "run_preview")
-        assert window.execution_scroll_area.horizontalScrollBar().maximum() == 0
+        assert window.preprocess_page.horizontalScrollBar().maximum() == 0
     finally:
         window.close()
         application.processEvents()
@@ -1701,13 +1694,13 @@ def test_legacy_noise_label_pid_claim_failure_cleans_up_startup(tmp_path: Path, 
         application.processEvents()
 
 
-def test_load_xml_updates_probe_assignments_and_chanmap_preview(
+def test_load_xml_updates_bad_channels_without_generating_geometry(
     tmp_path: Path, monkeypatch
 ) -> None:
     monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
     from PySide6.QtWidgets import QApplication
 
-    # Exercise automatic XML geometry independently of a user's saved defaults.
+    # XML supplies channel groups and exclusions. A map must be loaded separately.
     monkeypatch.setattr(
         "src.preprocess.gui.app._load_default_settings", lambda: PipelineGuiSettings()
     )
@@ -1742,11 +1735,9 @@ def test_load_xml_updates_probe_assignments_and_chanmap_preview(
 
         assert window.xml_path.text() == str(xml)
         assert window.reject_channels.text() == "1, 17, 23"
-        assert window._probe_rows_to_assignments() == [
-            {"type": "poly2", "groups": [0, 1], "x_offset": 0}
-        ]
-        assert "current GUI settings" in window.chanmap_canvas.summary.text()
-        assert window._chanmap_controls_dirty is True
+        assert window._collect_settings().preprocess.reject_channels == [17, 23]
+        assert window._current_chanmap_data() is None
+        assert window.chanmap_path.text() == ""
     finally:
         window.close()
         application.processEvents()

@@ -146,7 +146,14 @@ def _local_cmr_check(settings: PipelineGuiSettings, *, apply_preprocess: bool | 
             raise ValueError("chanMap coordinates, connected mask and channel IDs must have equal lengths")
         rejected = set(p.reject_channels)
         if str(np.asarray(data.get("recording_format", "")).reshape(-1)[0]) != "wildx_np":
-            rejected.update(settings.xml_excluded_channels(device_ch.tolist()))
+            if use_existing:
+                _, _, xml_bad = chanmap_exclusions(
+                    data, settings.resolved_xml_path(),
+                    basepath=settings.preprocess_source_path or settings.basepath_path,
+                )
+                rejected.update(xml_bad)
+            else:
+                rejected.update(settings.xml_excluded_channels(device_ch.tolist()))
         connected = connected & ~np.isin(device_ch, list(rejected))
     except (KeyError, OSError, ValueError, SyntaxError) as exc:
         return CheckResult("Local CMR radius", "error", f"could not inspect chanMap geometry: {exc}")
@@ -457,7 +464,7 @@ def run_preflight(settings: PipelineGuiSettings, mode: RunMode) -> list[CheckRes
                     CheckResult(
                         "chanMap",
                         "error",
-                        f"not found: {chanmap_path or 'not set'}. Load or generate chanMap before postprocess.",
+                        f"not found: {chanmap_path or 'not set'}. Load chanMap.mat before postprocessing.",
                     )
                 )
             else:

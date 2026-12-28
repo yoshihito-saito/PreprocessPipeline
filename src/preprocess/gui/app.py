@@ -6,6 +6,7 @@ import json
 import os
 import re
 import signal
+from datetime import datetime, timezone
 from pathlib import Path
 import shutil
 import subprocess
@@ -13,7 +14,7 @@ import sys
 import tempfile
 import time
 import uuid
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
 
 import numpy as np
 from scipy.io import loadmat
@@ -22,7 +23,7 @@ from PySide6.QtCore import (
     QEventLoop, QFileSystemWatcher, QPointF, QProcess, QProcessEnvironment,
     QRectF, QSignalBlocker, Qt, QTimer, QUrl,
 )
-from PySide6.QtGui import QColor, QDesktopServices, QPainter, QPen, QTextCharFormat, QTextCursor
+from PySide6.QtGui import QColor, QDesktopServices, QPainter, QPalette, QPen, QTextCharFormat, QTextCursor
 from PySide6.QtWidgets import (
     QApplication,
     QAbstractItemView,
@@ -43,8 +44,10 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QListWidget,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QPlainTextEdit,
+    QProgressBar,
     QPushButton,
     QScrollArea,
     QSizePolicy,
@@ -54,8 +57,10 @@ from PySide6.QtWidgets import (
     QTabWidget,
     QTableWidget,
     QTableWidgetItem,
+    QToolButton,
     QVBoxLayout,
     QWidget,
+    QWidgetAction,
 )
 
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
@@ -72,13 +77,8 @@ from src.preprocess.behavior import (
     load_dlc_tracking,
     process_dlc_behavior,
 )
-from src.preprocess import prepare_chanmap, select_paths_with_gui
 from src.preprocess.io import (
-    A5X12_16_BUZ_LIN_PROBE_TYPE,
-    _normalize_chanmap_layout,
-    build_channel_map_data,
     chanmap_exclusions,
-    derive_probe_assignments_from_xml,
     discover_subsessions,
     load_session_xml_metadata,
     save_cell_explorer_chan_coords,
@@ -96,6 +96,7 @@ from src.preprocess.wildx_np import (
 )
 from src.preprocess.neuropixels_geometry import NP1_GEOMETRY_NAME, np1_site_geometry
 from src.preprocess.paths import find_project_root, reject_links, require_separate_paths, resolve_project_path
+from src.phy_metadata import phy_params_path, resolve_phy_dat_path
 from src.worker_defaults import default_worker_count, normalize_worker_count
 from src.execution.backends import SlurmCapabilities, detect_slurm_capabilities
 from src.execution.controller import create_run, resolve_backend
@@ -130,6 +131,9 @@ from .anatomical_map import (
 )
 from .preflight import CheckResult, run_preflight
 from .run_pipeline import ERROR_PREFIX, RESULT_PREFIX
+
+if TYPE_CHECKING:
+    from .lfp_viewer import LfpViewer
 
 
 REPO_ROOT = find_project_root(Path(__file__))
@@ -250,21 +254,6 @@ def _has_slurm_server_commands(
         capabilities.sacct if require_sacct else True,
     )
     return all(required)
-
-PROBE_TYPES = (
-    A5X12_16_BUZ_LIN_PROBE_TYPE,
-    "Buzsaki 5x12",
-    "flex-G5",
-    "flex-G5 ver2",
-    "staggered",
-    "poly2",
-    "poly3",
-    "poly5",
-    "linear",
-    "neurogrid",
-    "double_sided",
-    NP1_GEOMETRY_NAME,
-)
 
 SORTER_DEFAULTS: dict[str, tuple[str, str]] = {
     "Kilosort": ("sorter/KiloSort1", "sorter/Kilosort1_config.yaml"),
@@ -947,13 +936,13 @@ class HorizontalOnlyScrollArea(QScrollArea):
 class ChanMapCanvas(QWidget):
     def __init__(self) -> None:
         super().__init__()
-        self.setMinimumSize(300, 240)
+        self.setMinimumSize(214, 165)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        self.figure = Figure(figsize=(10.0, 4.8), facecolor="#2f2f2f")
+        self.figure = Figure(figsize=(10.0, 4.8), facecolor="#101216")
         self.canvas = FigureCanvas(self.figure)
-        self.canvas.setMinimumSize(280, 180)
+        self.canvas.setMinimumSize(210, 160)
         self.canvas.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self._ax: Any | None = None
         self._full_limits: dict[Any, tuple[tuple[float, float], tuple[float, float]]] = {}
@@ -972,7 +961,7 @@ class ChanMapCanvas(QWidget):
         layout.addWidget(self.canvas, 1)
         self.show_empty()
 
-    def show_empty(self, message: str = "Generate or load chanMap.mat") -> None:
+    def show_empty(self, message: str = "Load chanMap.mat") -> None:
         self._points_by_axes.clear()
         self._full_limits.clear()
         self._np_markers.clear()
@@ -985,7 +974,7 @@ class ChanMapCanvas(QWidget):
         self._drag_start = None
         self._pan_start = None
         self._selection_patch = None
-        ax.set_facecolor("#252525")
+        ax.set_facecolor("#101216")
         ax.text(0.5, 0.5, message, ha="center", va="center", color="#d4d4d4", wrap=True)
         ax.set_axis_off()
         self.canvas.draw_idle()
@@ -1093,7 +1082,7 @@ class ChanMapCanvas(QWidget):
             "#e6ee9c", "#f8bbd0", "#d7ccc8", "#b2dfdb", "#d1c4e9",
         ]
         color_by_probe = {probe: palette[index % len(palette)] for index, probe in enumerate(unique_probes)}
-        ax.set_facecolor("#252525")
+        ax.set_facecolor("#101216")
         point_xy = [np.column_stack((x[finite], y[finite]))]
         point_channels = [device_ch[finite]]
         point_probes = [probe_ids[finite]]
@@ -1793,7 +1782,7 @@ class CalibrationFrameCanvas(QWidget):
         self._line: Any | None = None
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        self.figure = Figure(figsize=(5.0, 3.2), facecolor="#2f2f2f")
+        self.figure = Figure(figsize=(5.0, 3.2), facecolor="#101216")
         self.canvas = FigureCanvas(self.figure)
         self._ax = self.figure.add_subplot(111)
         self._ax.set_axis_off()
@@ -1854,7 +1843,7 @@ class BehaviorFrameCanvas(QWidget):
         self._start_marker: Any | None = None
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        self.figure = Figure(figsize=(7.0, 5.0), facecolor="#2f2f2f")
+        self.figure = Figure(figsize=(7.0, 5.0), facecolor="#101216")
         self.canvas = FigureCanvas(self.figure)
         self._ax = self.figure.add_subplot(111)
         self.canvas.mpl_connect("button_press_event", self._on_button_press)
@@ -1864,7 +1853,7 @@ class BehaviorFrameCanvas(QWidget):
     def show_message(self, message: str) -> None:
         self.figure.clear()
         self._ax = self.figure.add_subplot(111)
-        self._ax.set_facecolor("#252525")
+        self._ax.set_facecolor("#101216")
         self._ax.text(0.5, 0.5, message, ha="center", va="center", color="#d4d4d4", wrap=True)
         self._ax.set_axis_off()
         self._pending_start = None
@@ -1991,7 +1980,7 @@ class BehaviorTrackCanvas(QWidget):
         self._current_polygon: list[tuple[float, float]] = []
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        self.figure = Figure(figsize=(7.0, 5.0), facecolor="#2f2f2f")
+        self.figure = Figure(figsize=(7.0, 5.0), facecolor="#101216")
         self.canvas = FigureCanvas(self.figure)
         self.ax = self.figure.add_subplot(111)
         self.summary = QLabel("")
@@ -2004,7 +1993,7 @@ class BehaviorTrackCanvas(QWidget):
     def show_empty(self) -> None:
         self.figure.clear()
         self.ax = self.figure.add_subplot(111)
-        self.ax.set_facecolor("#252525")
+        self.ax.set_facecolor("#101216")
         self.ax.text(
             0.5,
             0.5,
@@ -2020,7 +2009,7 @@ class BehaviorTrackCanvas(QWidget):
     def show_message(self, message: str) -> None:
         self.figure.clear()
         self.ax = self.figure.add_subplot(111)
-        self.ax.set_facecolor("#252525")
+        self.ax.set_facecolor("#101216")
         self.ax.text(
             0.5,
             0.5,
@@ -2072,7 +2061,7 @@ class BehaviorTrackCanvas(QWidget):
         self.figure.clear()
         self.ax = self.figure.add_subplot(111)
         self.figure.subplots_adjust(left=0.10, right=0.98, bottom=0.12, top=0.94)
-        self.ax.set_facecolor("#252525")
+        self.ax.set_facecolor("#101216")
         finite = np.isfinite(self.x) & np.isfinite(self.y)
         rejected = finite & ~self.good_mask
         accepted = finite & self.good_mask
@@ -2180,7 +2169,7 @@ class TrackerJumpDialog(QDialog):
         hint = QLabel("Drag a rectangle around outlier points to reject them. Rejected points are saved as NaN.")
         hint.setWordWrap(True)
         layout.addWidget(hint)
-        self.figure = Figure(figsize=(7.0, 5.0), facecolor="#2f2f2f")
+        self.figure = Figure(figsize=(7.0, 5.0), facecolor="#101216")
         self.canvas = FigureCanvas(self.figure)
         self.ax = self.figure.add_subplot(111)
         self.canvas.mpl_connect("button_press_event", self._on_button_press)
@@ -2206,7 +2195,7 @@ class TrackerJumpDialog(QDialog):
 
     def _render(self) -> None:
         self.ax.clear()
-        self.ax.set_facecolor("#252525")
+        self.ax.set_facecolor("#101216")
         finite = np.isfinite(self.x) & np.isfinite(self.y)
         rejected = finite & ~self.good_mask
         accepted = finite & self.good_mask
@@ -2627,7 +2616,7 @@ class CellExploreFolderTable(QTableWidget):
     def add_folder(self, path: Path, *, checked: bool = True, source: str = "manual") -> None:
         resolved = str(path.expanduser().resolve())
         if resolved not in {str(Path(row["path"]).expanduser().resolve()) for row in self._rows}:
-            status = "ok" if (path / "params.py").exists() else "missing params.py"
+            status = "ok" if phy_params_path(Path(resolved)).is_file() else "missing params.py"
             self._rows.append(
                 {
                     "path": resolved,
@@ -2643,6 +2632,8 @@ class CellExploreFolderTable(QTableWidget):
     @staticmethod
     def _default_group_key(path: Path) -> str:
         resolved = path.expanduser().resolve()
+        if resolved.name == "sorter_output":
+            resolved = resolved.parent
         name = resolved.name
         if name.endswith("_spi"):
             return str(resolved.with_name(name[: -len("_spi")]))
@@ -2731,12 +2722,20 @@ class MainWindow(QMainWindow):
         self._move_storage_override: Path | None = None
         self._move_source_snapshot: tuple[Path, str] | None = None
         self._move_original_settings: PipelineGuiSettings | None = None
+        self._lfp_viewer: LfpViewer | None = None
+        self._recording_preview_key: tuple | None = None
+        self._declined_preview_key: tuple | None = None
+        self._accepted_basepath = ""
+        self._saved_probe_assignments: list[dict] = []
         self._resume_paths: tuple[str, str, Path, Path | None] | None = None
         self._active_run_dir: Path | None = None
         self._active_run_session_dir: Path | None = None
         self._slurm_capabilities: SlurmCapabilities | None = None
         self._persistent_log_offsets: dict[Path, int] = {}
         self._persistent_log_announced: set[Path] = set()
+        self._preprocess_stdout: Path | None = None
+        self._preprocess_step_tail = b""
+        self._preprocess_steps: dict[int, tuple[int, str]] = {}
         self._last_persistent_status_signature = ""
         self._persistent_monitor_ticks = 0
         self._phy_process: QProcess | None = None
@@ -2756,7 +2755,6 @@ class MainWindow(QMainWindow):
         self._log_flush_timer.setInterval(80)
         self._log_flush_timer.timeout.connect(self._flush_log_buffer)
         self._force_stop_requested = False
-        self._probe_rows: list[dict[str, QWidget]] = []
         self.noise_threshold_fields: dict[str, QLineEdit] = {}
         self._refresh_suspended = False
         self._last_chanmap_preview_key: tuple[Any, ...] | None = None
@@ -2765,10 +2763,11 @@ class MainWindow(QMainWindow):
         self._np_recording_summary = ""
         self._chanmap_preview_error: str | None = None
         self._last_recording_error: str | None = None
-        self._chanmap_controls_dirty = False
-        self._probe_assignments_automatic = True
         self._xml_skipped_channels: set[int] = set()
         self._manual_reject_channels: set[int] = set()
+        self._manual_bad_basepath = ""
+        self._manual_bad_ids: tuple[int, ...] | None = None
+        self._manual_bad_signal_columns: tuple[int, ...] | None = None
         self._map_bad_channels: set[int] = set()
         self._xml_controls_key: tuple[Any, ...] | None = None
         self._subsession_order: list[str] = []
@@ -2804,273 +2803,309 @@ class MainWindow(QMainWindow):
         QTimer.singleShot(0, self._refresh_slurm_capabilities)
 
     def _apply_dark_theme(self) -> None:
-        check_icon = (Path(__file__).resolve().parent / "assets" / "check-orange.svg").as_posix()
+        font = self.font()
+        font.setFamilies(["Segoe UI", "Helvetica Neue", "Noto Sans", "Sans Serif"])
+        font.setPointSize(9)
+        self.setFont(font)
+        palette = self.palette()
+        for role, color in {
+            QPalette.ColorRole.Window: "#1e1e1e",
+            QPalette.ColorRole.WindowText: "#eeeeee",
+            QPalette.ColorRole.Base: "#101216",
+            QPalette.ColorRole.AlternateBase: "#262626",
+            QPalette.ColorRole.Text: "#eeeeee",
+            QPalette.ColorRole.Button: "#333333",
+            QPalette.ColorRole.ButtonText: "#eeeeee",
+            QPalette.ColorRole.Highlight: "#3875bd",
+            QPalette.ColorRole.HighlightedText: "#ffffff",
+            QPalette.ColorRole.PlaceholderText: "#9b9b9b",
+        }.items():
+            palette.setColor(role, QColor(color))
+        self.setPalette(palette)
+        assets = Path(__file__).resolve().parent / "assets"
         stylesheet = """
-            QMainWindow {
-                background: #252525;
+            QMainWindow, QWidget#rootWidget, QWidget#settingsPage, QWidget#signalWorkspace {
+                background: #1e1e1e;
             }
-            QWidget {
-                color: #e5e5e5;
+            QFrame#inspectorPanel, QFrame#miniPanel, QGroupBox {
+                background: #242424;
+                border: 0;
+                border-radius: 8px;
+            }
+            QFrame#signalSurface, QScrollArea#probeScroll {
+                background: #101216;
+                border: 0;
+                border-radius: 8px;
+            }
+            QScrollArea#executionProgressScroll,
+            QWidget#executionProgressViewport,
+            QWidget#executionProgressPanel {
+                background: #1e1e1e;
+                color: #eeeeee;
+            }
+            QLabel {
+                color: #eeeeee;
+                background: transparent;
+            }
+            QLabel#sectionTitle, QLabel#miniHead {
+                font-weight: 650;
+                font-size: 13px;
+            }
+            QLabel#miniHead {
+                padding: 8px 10px;
+            }
+            QLabel#emptyTitle {
+                font-weight: 650;
+                font-size: 19px;
+            }
+            QLabel#hintLabel {
+                color: #adadad;
                 font-size: 11px;
             }
-            QWidget#rootWidget {
-                background: #252525;
-            }
-            QWidget#settingsPage {
-                background: #252525;
-            }
             QGroupBox {
-                background: #2f2f2f;
-                border: 0;
-                border-radius: 5px;
-                margin-top: 16px;
-                padding: 10px;
-                font-weight: 650;
-                color: #f5f5f5;
+                margin-top: 13px;
+                padding: 7px;
+                color: #eeeeee;
+                font-weight: 600;
             }
             QGroupBox::title {
                 subcontrol-origin: margin;
-                left: 10px;
-                padding: 0 4px;
-                color: #f5f5f5;
+                left: 9px;
+                padding: 0 3px;
+                color: #eeeeee;
             }
-            QLabel {
-                color: #d4d4d4;
-                background: transparent;
-            }
-            QLabel#hintLabel {
-                color: #a8a8a8;
-                font-size: 10px;
-                font-weight: 400;
-            }
-            QLineEdit, QPlainTextEdit, QComboBox, QSpinBox, QDoubleSpinBox {
-                background: #383838;
-                color: #f0f0f0;
-                border: 1px solid #555555;
-                border-radius: 5px;
+            QLineEdit, QPlainTextEdit, QComboBox, QSpinBox, QDoubleSpinBox, QListWidget {
+                background: #262626;
+                color: #eeeeee;
+                border: 1px solid #333333;
+                border-radius: 6px;
                 padding: 4px 6px;
-                selection-background-color: #606060;
+                selection-background-color: #345879;
+            }
+            QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus,
+            QPushButton:focus, QToolButton:focus {
+                border-color: #5f9de0;
             }
             QPlainTextEdit {
-                font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
-                font-size: 11px;
+                font-family: "Consolas", "Menlo", "DejaVu Sans Mono", monospace;
+            }
+            QPlainTextEdit#pipelineLog {
+                background: #101216;
+                border: 0;
+                padding: 7px 8px;
             }
             QComboBox::drop-down {
                 border: 0;
                 width: 20px;
             }
-            QComboBox QAbstractItemView {
-                background: #303030;
-                color: #e5e5e5;
-                border: 1px solid #555555;
-                selection-background-color: #555555;
-                selection-color: #ffffff;
-                outline: 0;
+            QComboBox::down-arrow {
+                image: url(__CHEVRON__);
+                width: 10px;
+                height: 10px;
             }
-            QComboBox QAbstractItemView::item {
-                min-height: 22px;
-                padding: 4px 8px;
+            QComboBox QAbstractItemView, QMenu {
+                background: #292929;
+                color: #eeeeee;
+                border: 1px solid #404040;
+                selection-background-color: #345879;
+                padding: 4px;
             }
-            QPushButton {
-                background: #3a3a3a;
-                color: #f0f0f0;
-                border: 1px solid #555555;
-                border-radius: 5px;
-                padding: 6px 9px;
+            QMenu::item {
+                padding: 5px 12px;
+                border-radius: 4px;
             }
-            QPushButton:hover {
-                background: #464646;
-                border-color: #707070;
+            QMenu::item:selected {
+                background: #345879;
             }
-            QPushButton:disabled {
-                color: #737373;
-                border-color: #2a2a2a;
-                background: #101010;
+            QPushButton, QToolButton {
+                background: #333333;
+                color: #eeeeee;
+                border: 1px solid transparent;
+                border-radius: 6px;
+                padding: 4px 7px;
+                min-height: 17px;
             }
-            QPushButton#primaryButton {
-                background: #3f3f3f;
-                border-color: #707070;
+            QPushButton:hover, QToolButton:hover {
+                background: #424242;
+            }
+            QPushButton:pressed, QToolButton:pressed {
+                background: #4a4a4a;
+            }
+            QPushButton:checked, QToolButton:checked {
+                background: #345879;
                 color: #ffffff;
             }
+            QPushButton#primaryButton {
+                background: #3977bd;
+                color: #ffffff;
+            }
+            QPushButton#primaryButton:hover {
+                background: #4388d0;
+            }
             QPushButton#dangerButton {
-                color: #ffb088;
-                border-color: #8a3a16;
+                color: #ff9a9d;
+            }
+            QPushButton:disabled, QPushButton#primaryButton:disabled, QPushButton#dangerButton:disabled,
+            QToolButton:disabled {
+                color: #959595;
+                background: #2b2b2b;
+            }
+            QToolButton[hasPopup="true"] {
+                padding-right: 19px;
+            }
+            QToolButton::menu-indicator {
+                image: url(__CHEVRON__);
+                subcontrol-origin: padding;
+                subcontrol-position: center right;
+                right: 4px;
+                width: 10px;
+                height: 10px;
             }
             QCheckBox {
-                color: #d4d4d4;
-                spacing: 8px;
-                background: transparent;
-                min-height: 22px;
+                spacing: 6px;
+                min-height: 19px;
+                color: #eeeeee;
+            }
+            QCheckBox:disabled {
+                color: #a6a6a6;
             }
             QCheckBox::indicator {
-                width: 16px;
-                height: 16px;
+                width: 13px;
+                height: 13px;
+                border: 1px solid #7f7f7f;
                 border-radius: 3px;
-                border: 1px solid #7a7a7a;
-                background: #2f2f2f;
+                background: #262626;
             }
-            QCheckBox::indicator:hover {
-                border-color: #9a9a9a;
-                background: #363636;
+            QCheckBox::indicator:hover, QCheckBox::indicator:focus {
+                border-color: #7eb3f1;
             }
             QCheckBox::indicator:checked {
-                border: 0;
-                background: #ef4b2d;
-                image: url(__CHECK_ICON__);
+                border-color: #3977bd;
+                background: #3977bd;
+                image: url(__CHECK__);
             }
-            QCheckBox::indicator:checked:hover {
-                border: 0;
-                background: #f05a3d;
-            }
-            QCheckBox::indicator:checked:disabled,
-            QCheckBox::indicator:unchecked:disabled {
-                border-color: #666666;
+            QCheckBox::indicator:disabled {
+                border-color: #5d5d5d;
                 background: #303030;
             }
             QTabWidget::pane {
                 border: 0;
-                background: #252525;
+                background: #1e1e1e;
             }
             QTabBar::tab {
-                background: #1f1f1f;
-                color: #a3a3a3;
-                border: 1px solid #444444;
-                padding: 7px 10px;
-            }
-            QTabBar::tab:selected {
-                background: #111111;
-                color: #f5f5f5;
-                border-top: 2px solid #ef4b2d;
-            }
-            QScrollArea, QScrollArea > QWidget, QScrollArea > QWidget > QWidget, QSplitter {
-                background: #252525;
-                border: 0;
-            }
-            QTableView, QTableWidget, QTreeView {
-                background: #2f2f2f;
-                color: #e5e5e5;
-                alternate-background-color: #292929;
-                selection-background-color: #555555;
-                selection-color: #ffffff;
-                gridline-color: #505050;
-                border: 1px solid #505050;
-            }
-            QHeaderView::section {
-                background: #3a3a3a;
-                color: #f0f0f0;
-                border: 0;
-                border-right: 1px solid #555555;
-                border-bottom: 1px solid #555555;
-                padding: 4px 6px;
-            }
-            QTableCornerButton::section {
-                background: #3a3a3a;
-                border: 1px solid #555555;
-            }
-            QFrame#miniPanel {
-                background: #2f2f2f;
+                background: #242424;
+                color: #b4b4b4;
                 border: 0;
                 border-radius: 6px;
+                padding: 5px 8px;
+                margin: 2px 2px 4px 0;
             }
-            QLabel#miniHead {
-                background: #1f1f1f;
-                color: #f5f5f5;
-                font-weight: 700;
-                padding: 7px 10px;
-                border-bottom: 1px solid #444444;
+            QTabBar::tab:hover {
+                background: #373737;
             }
-            QFileDialog {
-                background: #2f2f2f;
-                color: #e5e5e5;
+            QTabBar::tab:selected {
+                background: #333d4a;
+                color: #f4f4f4;
             }
-            QFileDialog QWidget {
-                background: #2f2f2f;
-                color: #e5e5e5;
-            }
-            QFileDialog QLabel {
-                color: #e5e5e5;
+            QScrollArea, QSplitter {
+                border: 0;
                 background: transparent;
             }
-            QFileDialog QTreeView,
-            QFileDialog QListView,
-            QFileDialog QTableView,
-            QFileDialog QAbstractItemView {
-                background: #303030;
-                color: #e5e5e5;
-                alternate-background-color: #2a2a2a;
-                selection-background-color: #555555;
-                selection-color: #ffffff;
-                border: 1px solid #555555;
+            QSplitter::handle {
+                background: #292929;
+                width: 6px;
+                height: 6px;
             }
-            QFileDialog QHeaderView::section {
-                background: #3a3a3a;
-                color: #e5e5e5;
-                border: 1px solid #555555;
-                padding: 3px 6px;
+            QSplitter::handle:hover {
+                background: #494949;
             }
-            QFileDialog QToolButton {
-                background: #3a3a3a;
-                color: #e5e5e5;
-                border: 1px solid #555555;
+            QScrollBar {
+                background: #1e1e1e;
+                border: 0;
+            }
+            QScrollBar:vertical {
+                width: 8px;
+                margin: 2px 0;
+            }
+            QScrollBar:horizontal {
+                height: 8px;
+                margin: 0 2px;
+            }
+            QScrollBar::handle {
+                background: #555555;
                 border-radius: 4px;
-                padding: 3px;
+                min-height: 24px;
+                min-width: 24px;
             }
-            QFileDialog QLineEdit,
-            QFileDialog QComboBox {
-                background: #3a3a3a;
-                color: #f0f0f0;
-                border: 1px solid #5a5a5a;
+            QScrollBar::handle:hover {
+                background: #717171;
             }
-            QMessageBox {
-                background: #2f2f2f;
-                color: #e8e8e8;
+            QScrollBar::add-line, QScrollBar::sub-line {
+                width: 0;
+                height: 0;
             }
-            QMessageBox QLabel {
-                color: #e8e8e8;
+            QScrollBar::add-page, QScrollBar::sub-page {
                 background: transparent;
-                font-size: 11px;
             }
-            QMessageBox QPushButton {
-                background: #3a3a3a;
-                color: #f5f5f5;
-                border: 1px solid #5f5f5f;
-                border-radius: 5px;
+            QTableView, QTreeView {
+                background: #242424;
+                color: #eeeeee;
+                alternate-background-color: #222222;
+                selection-background-color: #345879;
+                gridline-color: #373737;
+                border: 0;
+            }
+            QHeaderView::section, QTableCornerButton::section {
+                background: #333333;
+                color: #eeeeee;
+                border: 0;
+                border-bottom: 1px solid #424242;
+                padding: 4px 6px;
+            }
+            QDialog {
+                background: #242424;
+            }
+            QDialogButtonBox QPushButton {
                 min-width: 72px;
-                padding: 6px 10px;
             }
-            QMessageBox QPushButton:hover {
-                background: #464646;
-                border-color: #777777;
-            }
-            """
-        self.setStyleSheet(stylesheet.replace("__CHECK_ICON__", check_icon))
+        """
+        self.setStyleSheet(
+            stylesheet.replace("__CHECK__", (assets / "check-light.svg").as_posix())
+            .replace("__CHEVRON__", (assets / "chevron-down.svg").as_posix())
+        )
 
     def _build_ui(self) -> None:
         root = QWidget()
         root.setObjectName("rootWidget")
         layout = QVBoxLayout(root)
-        layout.setContentsMargins(8, 8, 8, 8)
-        layout.setSpacing(8)
-
-        layout.addWidget(self._build_top_bar())
+        layout.setContentsMargins(10, 10, 10, 10)
+        layout.setSpacing(0)
 
         self.main_splitter = QSplitter(Qt.Orientation.Horizontal)
-        self.main_splitter.addWidget(self._build_settings_tabs())
-        self.main_splitter.setCollapsible(0, False)
-        self.center_scroll_area = HorizontalOnlyScrollArea()
-        self.center_scroll_area.setFrameShape(QFrame.Shape.NoFrame)
-        self.center_scroll_area.setWidget(self._build_center_panel())
-        self.center_scroll_area.setVerticalScrollBarPolicy(
-            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
-        )
-        self.main_splitter.addWidget(self.center_scroll_area)
+        self.main_splitter.setChildrenCollapsible(False)
+        settings = QFrame()
+        settings.setObjectName("inspectorPanel")
+        settings.setMinimumWidth(280)
+        sidebar = QVBoxLayout(settings)
+        sidebar.setContentsMargins(9, 7, 9, 7)
+        sidebar.setSpacing(6)
+        settings_title = QLabel("Settings")
+        settings_title.setObjectName("sectionTitle")
+        sidebar.addWidget(settings_title)
+        sidebar.addWidget(self._build_top_bar())
+        sidebar.addWidget(self._build_settings_tabs(), 1)
+        self.main_splitter.addWidget(settings)
+        self.main_splitter.addWidget(self._build_center_panel())
+        self.main_splitter.addWidget(self._build_right_panel())
+        sidebar.addWidget(self._build_run_bar())
+        QApplication.instance().focusChanged.connect(self._sync_viewer_shortcuts)
         self.main_splitter.setStretchFactor(0, 0)
         self.main_splitter.setStretchFactor(1, 1)
-        self.main_splitter.setSizes([620, 880])
+        self.main_splitter.setStretchFactor(2, 0)
+        self.main_splitter.setSizes([335, 737, 288])
         layout.addWidget(self.main_splitter, 1)
-
-        layout.addWidget(self._build_run_bar())
-
+        self.tabs.currentChanged.connect(self._sync_workspace_panels)
+        self._sync_workspace_panels()
         self.setCentralWidget(root)
 
     def _fit_to_available_screen(self) -> None:
@@ -3088,85 +3123,59 @@ class MainWindow(QMainWindow):
 
     def _build_top_bar(self) -> QWidget:
         panel = QWidget()
-        layout = QGridLayout(panel)
+        layout = QFormLayout(panel)
         layout.setContentsMargins(0, 0, 0, 0)
+        layout.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
+        layout.setSpacing(4)
 
         self.basepath = QLineEdit()
         self.basepath.setPlaceholderText("Select session/basepath")
-        browse_basepath = QPushButton("Browse basepath")
-        browse_basepath.setMaximumWidth(190)
+        browse_basepath = QPushButton("Browse…")
         browse_basepath.clicked.connect(self._browse_basepath)
-        check_basepath_order = QPushButton("Check order")
-        check_basepath_order.setMinimumWidth(100)
-        check_basepath_order.setMaximumWidth(145)
-        check_basepath_order.clicked.connect(self._view_basepath_order)
-        browse_multiday = QPushButton("Browse for multi-days")
-        browse_multiday.setMaximumWidth(230)
-        browse_multiday.clicked.connect(self._browse_multi_days)
         self.multi_day_sessions = QLineEdit()
         self.multi_day_sessions.setReadOnly(True)
         self.multi_day_sessions.setPlaceholderText("No multi-day sessions selected")
-        view_multiday = QPushButton("Check order")
-        view_multiday.setMinimumWidth(110)
-        view_multiday.setMaximumWidth(145)
-        view_multiday.clicked.connect(self._view_multi_day_sessions)
         self.multi_day_name = QLineEdit()
         self.multi_day_name.setPlaceholderText("multi-day name")
 
         self.local_root = QLineEdit()
         self.local_root.setPlaceholderText("Local working directory")
-        browse_local = QPushButton("Browse local")
-        browse_local.setMaximumWidth(155)
+        browse_local = QPushButton("Browse…")
         browse_local.clicked.connect(self._browse_local_root)
 
-        load_config = QPushButton("Load config")
-        load_config.setMaximumWidth(145)
-        load_config.clicked.connect(self._load_config)
-        save_config = QPushButton("Save config")
-        save_config.setMaximumWidth(145)
-        save_config.clicked.connect(self._save_config)
-
-        self.browse_local_session_resume = QPushButton("Browse local session to resume")
-        self.browse_local_session_resume.clicked.connect(
-            self._browse_local_session_to_resume
-        )
-        resume_hint = QLabel(
-            "Select an existing local single- or multi-day output folder."
-        )
-        resume_hint.setObjectName("hintLabel")
-        resume_hint.setWordWrap(True)
-
-        local_row = QWidget()
-        local_layout = QHBoxLayout(local_row)
-        local_layout.setContentsMargins(0, 0, 0, 0)
-        local_layout.setSpacing(6)
-        local_layout.addWidget(browse_local)
-        local_layout.addWidget(self.browse_local_session_resume)
-        local_layout.addWidget(QLabel("Local working dir"))
-        local_layout.addWidget(self.local_root, 1)
-
-        config_row = QWidget()
-        config_layout = QHBoxLayout(config_row)
-        config_layout.setContentsMargins(0, 0, 0, 0)
-        config_layout.setSpacing(6)
-        config_layout.addWidget(resume_hint, 1)
-        config_layout.addWidget(load_config)
-        config_layout.addWidget(save_config)
-
-        layout.addWidget(browse_basepath, 0, 0)
-        layout.addWidget(check_basepath_order, 0, 1)
-        layout.addWidget(self.basepath, 0, 2, 1, 5)
-        layout.addWidget(browse_multiday, 1, 0)
-        layout.addWidget(view_multiday, 1, 1)
-        layout.addWidget(self.multi_day_sessions, 1, 2, 1, 2)
-        layout.addWidget(QLabel("Multi-day name"), 1, 4)
-        layout.addWidget(self.multi_day_name, 1, 5, 1, 2)
-        layout.addWidget(local_row, 2, 0, 1, 7)
-        layout.addWidget(config_row, 3, 0, 1, 7)
-        layout.setColumnStretch(2, 1)
-        layout.setColumnStretch(3, 3)
-        layout.setColumnStretch(5, 1)
-        layout.setColumnStretch(6, 1)
+        layout.addRow("Basepath", self._field_with_button(self.basepath, browse_basepath))
+        layout.addRow("Local work", self._field_with_button(self.local_root, browse_local))
+        self.multi_day_details = QWidget()
+        multi_day = QFormLayout(self.multi_day_details)
+        multi_day.setContentsMargins(0, 0, 0, 0)
+        multi_day.setSpacing(4)
+        multi_day.addRow("Multi-day", self.multi_day_sessions)
+        multi_day.addRow("Output name", self.multi_day_name)
+        self.multi_day_details.hide()
+        layout.addRow(self.multi_day_details)
+        self.session_actions_menu = QMenu(panel)
+        self.browse_local_session_resume = self.session_actions_menu.addAction("Resume local session…")
+        self.browse_local_session_resume.triggered.connect(self._browse_local_session_to_resume)
+        self.session_actions_menu.addSeparator()
+        self.session_actions_menu.addAction("Check basepath order").triggered.connect(self._view_basepath_order)
+        self.session_actions_menu.addAction("Select multi-day sessions…").triggered.connect(self._browse_multi_days)
+        self.multi_day_order_action = self.session_actions_menu.addAction("Check multi-day order")
+        self.multi_day_order_action.triggered.connect(self._view_multi_day_sessions)
+        self.multi_day_order_action.setEnabled(False)
+        self.session_actions_menu.addSeparator()
+        self.anatomy_load_action = self.session_actions_menu.addAction("Load anatomy…")
+        self.anatomy_load_action.triggered.connect(self._load_anatomical_map)
+        self.anatomy_edit_action = self.session_actions_menu.addAction("Edit anatomy…")
+        self.anatomy_edit_action.triggered.connect(self._edit_anatomical_map)
+        self.session_actions_menu.addSeparator()
+        self.session_actions_menu.addAction("Load config…").triggered.connect(self._load_config)
+        self.session_actions_menu.addAction("Save config…").triggered.connect(self._save_config)
+        self.session_actions = QToolButton()
+        self.session_actions.setText("Session Actions")
+        self.session_actions.setProperty("hasPopup", True)
+        self.session_actions.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.session_actions.setMenu(self.session_actions_menu)
+        layout.addRow(self.session_actions)
 
         self.basepath.textChanged.connect(self._schedule_refresh)
         self.basepath.editingFinished.connect(self._reload_basepath_metadata)
@@ -3175,40 +3184,27 @@ class MainWindow(QMainWindow):
         self.multi_day_name.textChanged.connect(self._schedule_refresh)
         self.basepath.textChanged.connect(self._reset_behavior_discovery_state)
         self.local_root.textChanged.connect(self._reset_behavior_discovery_state)
-        self.basepath.textEdited.connect(self._clear_move_storage_override)
-        self.basepath.textEdited.connect(lambda _text: self._set_subsession_order([]))
         self.multi_day_name.textEdited.connect(self._clear_move_storage_override)
         return panel
 
     def _build_settings_tabs(self) -> QWidget:
         self.tabs = QTabWidget()
-        self.tabs.addTab(self._build_ephys_tab(), "Ephys")
-        self.tabs.addTab(self._scroll_area(self._build_behavior_tab()), "Behavior")
-        self.tabs.setMinimumWidth(520)
+        self.ephys_page = self._build_ephys_tab()
+        self.lfp_analysis_page = self._scroll_area(self._build_lfp_analysis_page())
+        self.behavior_page = self._scroll_area(self._build_behavior_tab())
+        self.tabs.addTab(self.ephys_page, "Ephys")
+        self.tabs.addTab(self.lfp_analysis_page, "LFP Analysis")
+        self.tabs.addTab(self.behavior_page, "Behavior")
         self.tabs.currentChanged.connect(lambda _index: self._schedule_refresh())
         return self.tabs
 
-    def _build_execution_tab(self) -> QWidget:
-        panel = QWidget()
-        panel.setObjectName("settingsPage")
-        panel.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        layout = QVBoxLayout(panel)
-        layout.setSpacing(8)
+    def _behavior_active(self) -> bool:
+        return self.tabs.currentWidget() is self.behavior_page
 
-        run_box = QGroupBox("Run scope")
-        run_layout = QGridLayout(run_box)
-        self.run_all = QPushButton("Run all")
-        self.run_pre = QPushButton("Preprocess only")
-        self.run_post = QPushButton("Postprocess only")
-        self.run_all.clicked.connect(lambda: self._start_run("all"))
-        self.run_pre.clicked.connect(lambda: self._start_run("preprocess"))
-        self.run_post.clicked.connect(lambda: self._start_run("postprocess"))
-        run_layout.addWidget(self.run_all, 0, 0)
-        run_layout.addWidget(self.run_pre, 0, 1)
-        run_layout.addWidget(self.run_post, 0, 2)
-        for column in range(3):
-            run_layout.setColumnStretch(column, 1)
+    def _postprocess_active(self) -> bool:
+        return self.tabs.currentWidget() is self.ephys_page and self.ephys_tabs.currentWidget() is self.postprocess_page
 
+    def _build_execution_backend(self) -> QWidget:
         backend_box = QGroupBox("Execution backend")
         backend_form = self._form_layout(backend_box)
         self.execution_backend = NoWheelComboBox()
@@ -3225,65 +3221,134 @@ class MainWindow(QMainWindow):
         backend_form.addRow("Run on", self.execution_backend)
         backend_form.addRow("Availability", self.execution_resolved)
 
-        resources_title = QLabel("Stage resources")
-        resources_title_font = resources_title.font()
-        resources_title_font.setBold(True)
-        resources_title.setFont(resources_title_font)
-        resources_hint = self._hint_label(
-            "CPU cores and Memory are Slurm reservations. Sorting requests one "
-            "GPU; Slurm chooses its device ID when the job starts."
-        )
-        self._resource_widgets: dict[str, dict[str, QWidget]] = {}
-        resource_groups = [
-            self._build_stage_resource_group(StageName.PREPROCESS, gpu_count=0),
-            self._build_stage_resource_group(StageName.SORTING, gpu_count=1),
-            self._build_stage_resource_group(StageName.POSTPROCESS, gpu_count=0),
-        ]
+        return backend_box
 
-        monitor_box = QGroupBox("Run progress")
-        monitor_layout = QVBoxLayout(monitor_box)
+    def _build_execution_progress(self) -> QWidget:
+        panel = QWidget()
+        panel.setObjectName("executionProgressPanel")
+        monitor_layout = QVBoxLayout(panel)
+        monitor_layout.setContentsMargins(7, 4, 7, 4)
+        monitor_layout.setSpacing(3)
         self.execution_run_status = QLabel("No active Run")
         self.execution_run_status.setWordWrap(True)
+        self.execution_run_status.setTextFormat(Qt.TextFormat.PlainText)
+        self.execution_run_status.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        monitor_layout.addWidget(self.execution_run_status)
+
         stage_grid = QGridLayout()
-        stage_grid.setContentsMargins(0, 0, 0, 0)
-        stage_grid.setHorizontalSpacing(12)
-        stage_grid.addWidget(QLabel("Stage"), 0, 0)
-        stage_grid.addWidget(QLabel("Status"), 0, 1)
-        stage_grid.addWidget(QLabel("Job"), 0, 2)
+        stage_grid.setHorizontalSpacing(5)
+        stage_grid.setVerticalSpacing(3)
+        for column, title in enumerate(("Stage", "State", "Progress", "Time")):
+            stage_grid.addWidget(self._hint_label(title), 0, column)
         self.execution_stage_status_labels: dict[str, QLabel] = {}
         self.execution_stage_job_labels: dict[str, QLabel] = {}
-        for row, stage in enumerate(StageName, start=1):
-            stage_name = QLabel(stage.value.capitalize())
-            stage_name_font = stage_name.font()
-            stage_name_font.setBold(True)
-            stage_name.setFont(stage_name_font)
-            status = QLabel("Not started")
-            job = QLabel("—")
-            job.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-            self.execution_stage_status_labels[stage.value] = status
-            self.execution_stage_job_labels[stage.value] = job
-            stage_grid.addWidget(stage_name, row, 0)
-            stage_grid.addWidget(status, row, 1)
-            stage_grid.addWidget(job, row, 2)
-        stage_grid.setColumnStretch(1, 1)
-        stage_grid.setColumnStretch(2, 1)
-        progress_hint = self._hint_label(
-            "Detailed progress and warnings are shown in the main Log. "
-            "Slurm status is refreshed automatically."
-        )
-        monitor_layout.addWidget(self.execution_run_status)
-        monitor_layout.addLayout(stage_grid)
-        monitor_layout.addWidget(progress_hint)
+        self.execution_stage_progress_bars: dict[str, QProgressBar] = {}
+        self.execution_stage_time_labels: dict[str, QLabel] = {}
+        self.execution_details_menu = QMenu(panel)
+        self.execution_details_menu.aboutToShow.connect(self._populate_execution_details)
+        jobs_action = QWidgetAction(self.execution_details_menu)
+        job_panel = QWidget()
+        job_grid = QGridLayout(job_panel)
+        job_grid.setContentsMargins(8, 4, 8, 4)
 
-        layout.addWidget(run_box)
-        layout.addWidget(backend_box)
-        layout.addWidget(resources_title)
-        layout.addWidget(resources_hint)
-        for resource_group in resource_groups:
-            layout.addWidget(resource_group)
-        layout.addWidget(monitor_box)
-        layout.addStretch(1)
+        for row, stage in enumerate(StageName, start=1):
+            key = stage.value
+            title = QLabel(key.capitalize())
+            status = QLabel("—")
+            status.setWordWrap(True)
+            status.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+            elapsed = QLabel("—")
+            elapsed.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            elapsed.setMinimumWidth(elapsed.fontMetrics().horizontalAdvance("00:00:00") + 3)
+            progress = QProgressBar()
+            progress.setAccessibleName(f"{key.capitalize()} progress")
+            progress.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            progress.setFixedHeight(17)
+            progress.setMinimumWidth(45)
+            progress.setSizePolicy(QSizePolicy.Policy.MinimumExpanding, QSizePolicy.Policy.Fixed)
+            progress.setStyleSheet(
+                "QProgressBar { border: 0; border-radius: 3px; color: #eef0f2; background: #30343a; }"
+                "QProgressBar::chunk { background: #305f98; border-radius: 3px; }"
+            )
+            progress.setFormat("—")
+            progress.setValue(0)
+            self.execution_stage_status_labels[key] = status
+            self.execution_stage_progress_bars[key] = progress
+            self.execution_stage_time_labels[key] = elapsed
+            for column, widget in enumerate((title, status, progress, elapsed)):
+                stage_grid.addWidget(widget, row, column)
+            job = QLabel("—")
+            job.setTextFormat(Qt.TextFormat.PlainText)
+            job.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            job_grid.addWidget(QLabel(f"{key.capitalize()} job"), row - 1, 0)
+            job_grid.addWidget(job, row - 1, 1)
+            self.execution_stage_job_labels[key] = job
+        jobs_action.setDefaultWidget(job_panel)
+        self.execution_details_menu.addAction(jobs_action)
+        stage_grid.setColumnStretch(1, 3)
+        stage_grid.setColumnStretch(2, 2)
+        monitor_layout.addLayout(stage_grid)
+
+        self.execution_step_label = QLabel("No preprocessing steps observed")
+        self.execution_step_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.execution_step_label.setWordWrap(True)
+        self.execution_step_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        monitor_layout.addWidget(self.execution_step_label)
+
+        footer = QHBoxLayout()
+        self.execution_total_time = QLabel("Elapsed —")
+        self.execution_total_time.setToolTip("Wall-clock time from the first selected attempt start.")
+        footer.addWidget(self.execution_total_time)
+        footer.addStretch(1)
+        self.execution_details_button = QToolButton()
+        self.execution_details_button.setText("Details")
+        self.execution_details_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.execution_details_button.setMenu(self.execution_details_menu)
+        footer.addWidget(self.execution_details_button)
+        monitor_layout.addLayout(footer)
+        monitor_layout.addStretch(1)
         return panel
+
+    def _populate_execution_details(self) -> None:
+        # Keep the existing job labels and refresh the history only when it is opened.
+        for action in self.execution_details_menu.actions()[1:]:
+            self.execution_details_menu.removeAction(action)
+            action.deleteLater()
+        self.execution_details_menu.addSeparator()
+        heading = self.execution_details_menu.addAction("Preprocessing steps observed")
+        heading.setEnabled(False)
+        for index, (total, label) in self._preprocess_steps.items():
+            action = self.execution_details_menu.addAction(f"{index}/{total}  {label.replace('&', '&&')}")
+            action.setEnabled(False)
+
+    @staticmethod
+    def _add_disclosure(layout: QVBoxLayout, title: str, content: QWidget) -> QToolButton:
+        button = QToolButton()
+        button.setText(title)
+        button.setCheckable(True)
+        button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        button.setArrowType(Qt.ArrowType.RightArrow)
+        button.toggled.connect(content.setVisible)
+        button.toggled.connect(
+            lambda expanded: button.setArrowType(Qt.ArrowType.DownArrow if expanded else Qt.ArrowType.RightArrow)
+        )
+        content.hide()
+        layout.addWidget(button)
+        layout.addWidget(content)
+        return button
+
+    def _add_stage_resources(self, page: QWidget, stages: tuple[StageName, ...]) -> QToolButton:
+        content = QWidget()
+        layout = QVBoxLayout(content)
+        layout.setContentsMargins(0, 0, 0, 0)
+        for stage in stages:
+            layout.addWidget(self._build_stage_resource_group(stage, gpu_count=int(stage == StageName.SORTING)))
+        # Insert above the page's trailing expanding spacer.
+        page_layout = page.layout()
+        stretch = page_layout.takeAt(page_layout.count() - 1)
+        button = self._add_disclosure(page_layout, "Slurm resources", content)
+        page_layout.addItem(stretch)
+        return button
 
     def _build_stage_resource_group(self, stage: StageName, *, gpu_count: int) -> QGroupBox:
         box = QGroupBox(stage.value.capitalize())
@@ -3323,13 +3388,11 @@ class MainWindow(QMainWindow):
         self._resource_widgets[stage.value] = widgets
         grid.addWidget(cpu_label, 0, 0)
         grid.addWidget(cpus, 0, 1)
-        grid.addWidget(memory_label, 0, 2)
-        grid.addWidget(memory_gib, 0, 3)
-        grid.addWidget(QLabel("GPUs"), 0, 4)
-        grid.addWidget(gpu, 0, 5)
+        grid.addWidget(memory_label, 1, 0)
+        grid.addWidget(memory_gib, 1, 1)
+        grid.addWidget(QLabel("GPUs"), 2, 0)
+        grid.addWidget(gpu, 2, 1)
         grid.setColumnStretch(1, 1)
-        grid.setColumnStretch(3, 1)
-        grid.setColumnStretch(5, 1)
         for widget in widgets.values():
             self._connect_refresh(widget)
         return box
@@ -3342,47 +3405,102 @@ class MainWindow(QMainWindow):
         layout.setSpacing(8)
 
         self.manual_sorting_folder = QLineEdit()
-        self.manual_sorting_folder.setPlaceholderText("selected sorting folder")
+        self.manual_sorting_folder.setPlaceholderText("Automatic from postprocess target")
 
         self.ephys_tabs = QTabWidget()
-        self.ephys_tabs.addTab(self._scroll_area(self._build_preprocess_tab()), "Preprocess")
-        self.ephys_tabs.addTab(self._scroll_area(self._build_postprocess_tab()), "Postprocess")
-        self.execution_scroll_area = self._scroll_area(self._build_execution_tab())
-        self.execution_scroll_area.setHorizontalScrollBarPolicy(
-            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        self._resource_widgets: dict[str, dict[str, QWidget]] = {}
+        preprocess = self._build_preprocess_tab()
+        postprocess = self._build_postprocess_tab()
+        self.preprocess_resources_toggle = self._add_stage_resources(
+            preprocess, (StageName.PREPROCESS, StageName.SORTING)
         )
-        self._ephys_run_tab_index = self.ephys_tabs.addTab(
-            self.execution_scroll_area, "Run"
-        )
+        self.postprocess_resources_toggle = self._add_stage_resources(postprocess, (StageName.POSTPROCESS,))
+        self.preprocess_page = self._scroll_area(preprocess)
+        self.postprocess_page = self._scroll_area(postprocess)
+        self.ephys_tabs.addTab(self.preprocess_page, "Preprocess")
+        self.ephys_tabs.addTab(self.postprocess_page, "Postprocess")
         self.ephys_tabs.currentChanged.connect(lambda _index: self._schedule_refresh())
 
-        manual_box = QGroupBox("Manual Curation")
-        manual_layout = QGridLayout(manual_box)
-        self.run_phy = QPushButton("Launch Phy")
+        manual_box = QWidget()
+        manual_layout = QVBoxLayout(manual_box)
+        manual_layout.setContentsMargins(0, 0, 0, 0)
+
+        phy_box = QGroupBox("Phy")
+        phy_layout = QVBoxLayout(phy_box)
+        phy_layout.addWidget(self._hint_label("Open one sorting result for manual editing."))
+        phy_layout.addWidget(self.manual_sorting_folder)
+        phy_actions = QHBoxLayout()
+        self.run_phy = QPushButton("Open Phy")
         self.run_phy.clicked.connect(self._run_phy)
-        browse_manual_sorting = QPushButton("Browse folder")
+        browse_manual_sorting = QPushButton("Choose result…")
         browse_manual_sorting.clicked.connect(self._browse_manual_sorting_folder)
-        self.launch_cell_explorer = QPushButton("Run CellExplore")
-        self.launch_cell_explorer.clicked.connect(self._launch_cell_explorer)
+        phy_actions.addWidget(browse_manual_sorting, 1)
+        phy_actions.addWidget(self.run_phy, 1)
+        phy_layout.addLayout(phy_actions)
+        manual_layout.addWidget(phy_box)
+
+        cell_explorer_box = QGroupBox("CellExplorer")
+        cell_explorer_layout = QVBoxLayout(cell_explorer_box)
+        cell_explorer_layout.addWidget(self._hint_label("Compute and view metrics for one or more sorting results."))
         self.cell_explorer_folders_summary = QLineEdit()
         self.cell_explorer_folders_summary.setReadOnly(True)
-        self.cell_explorer_folders_summary.setPlaceholderText("No CellExplore folders selected")
-        select_cell_explorer_folders = QPushButton("Select folders")
+        self.cell_explorer_folders_summary.setPlaceholderText("No results registered")
+        cell_explorer_layout.addWidget(self.cell_explorer_folders_summary)
+        select_cell_explorer_folders = QPushButton("Select results…")
         select_cell_explorer_folders.clicked.connect(self._select_cell_explorer_folders)
-        cell_explorer_hint = QLabel("CellExplore uses only checked and registered folders.")
-        cell_explorer_hint.setWordWrap(True)
-        manual_layout.addWidget(self.run_phy, 0, 0)
-        manual_layout.addWidget(self.manual_sorting_folder, 0, 1)
-        manual_layout.addWidget(browse_manual_sorting, 0, 2)
-        manual_layout.addWidget(self.launch_cell_explorer, 1, 0)
-        manual_layout.addWidget(self.cell_explorer_folders_summary, 1, 1)
-        manual_layout.addWidget(select_cell_explorer_folders, 1, 2)
-        manual_layout.addWidget(cell_explorer_hint, 2, 0, 1, 3)
-        manual_layout.setColumnStretch(1, 1)
+        cell_explorer_layout.addWidget(select_cell_explorer_folders)
+        self.launch_cell_explorer = QPushButton("Run CellExplorer")
+        self.launch_cell_explorer.clicked.connect(self._launch_cell_explorer)
+        cell_explorer_layout.addWidget(self.launch_cell_explorer)
+        manual_layout.addWidget(cell_explorer_box)
 
         layout.addWidget(self.ephys_tabs, 1)
-        layout.addWidget(manual_box)
+        self.execution_backend_toggle = self._add_disclosure(
+            layout, "Execution backend", self._build_execution_backend()
+        )
+        self._add_disclosure(layout, "Manual Curation", manual_box)
         return panel
+
+    def _build_lfp_analysis_page(self) -> QWidget:
+        page = QWidget()
+        page.setObjectName("settingsPage")
+        box = QVBoxLayout(page)
+        box.setContentsMargins(5, 7, 5, 7)
+        options = QGroupBox("Detection setup")
+        detection_layout = QVBoxLayout(options)
+        detection_layout.addWidget(self._hint_label("Setup only · detection not yet available"))
+        self.lfp_detection_targets = {}
+        labels = (
+            ("Ripple", "Sharp-wave ripples (SWR)"),
+            ("SlowWave", "Slow waves"),
+            ("DentateSpike", "Dentate spikes"),
+        )
+        for role, label in labels:
+            checkbox = QCheckBox(label)
+            checkbox.toggled.connect(self._refresh_lfp_analysis_options)
+            self.lfp_detection_targets[role] = checkbox
+            detection_layout.addWidget(checkbox)
+        self.lfp_detection_help = self._hint_label("")
+        detection_layout.addWidget(self.lfp_detection_help)
+        box.addWidget(options)
+        self.lfp_tag_stack = QStackedWidget()
+        self._no_lfp_tags = self._hint_label("Select a Basepath and choose channels on the signal or probe.")
+        self.lfp_tag_stack.addWidget(self._no_lfp_tags)
+        box.addWidget(self.lfp_tag_stack)
+        box.addStretch(1)
+        return page
+
+    def _refresh_lfp_analysis_options(self, *_args: Any) -> None:
+        targets = [role for role, field in self.lfp_detection_targets.items() if field.isChecked()]
+        viewer = self._lfp_viewer
+        detail = []
+        for role in targets:
+            channels = viewer.tags[role] if viewer is not None else []
+            name = self.lfp_detection_targets[role].text()
+            text = ", ".join(str(ch) for ch in channels)
+            detail.append(f"{name}: {text} (0-based)" if text else f"{name}: assign a channel in Channel Tags")
+        self.lfp_detection_help.setText("\n".join(detail))
+        self.lfp_detection_help.setVisible(bool(detail))
 
     def _scroll_area(self, widget: QWidget) -> QScrollArea:
         area = QScrollArea()
@@ -3397,8 +3515,8 @@ class MainWindow(QMainWindow):
         layout.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
         layout.setFormAlignment(Qt.AlignmentFlag.AlignTop)
         layout.setLabelAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
-        layout.setHorizontalSpacing(16)
-        layout.setVerticalSpacing(9)
+        layout.setHorizontalSpacing(9)
+        layout.setVerticalSpacing(6)
         return layout
 
     def _hint_label(self, text: str) -> QLabel:
@@ -3423,15 +3541,12 @@ class MainWindow(QMainWindow):
         self.recording_info = self._hint_label("Choose Basepath to load recording metadata. WILD-NP does not need a manual XML.")
         session_form.addRow(self.recording_info)
         self.xml_path = QLineEdit()
+        self.xml_path.setReadOnly(True)
         self.xml_path.setPlaceholderText("Auto: basepath/basename.xml, or Load XML")
         self.xml_path.textChanged.connect(lambda _text: setattr(self, "_last_xml_warning_key", None))
         self.xml_path.textChanged.connect(self._schedule_refresh)
-        self.xml_path.textChanged.connect(self._sync_xml_controls)
         load_xml = QPushButton("Load XML")
         load_xml.clicked.connect(self._load_xml)
-        xml_row = QHBoxLayout()
-        xml_row.addWidget(load_xml)
-        xml_row.addWidget(self.xml_path, 1)
         self.reject_channels = QLineEdit()
         self.reject_channels.setPlaceholderText("0, 3, 17")
         self.reject_channels.setToolTip(
@@ -3442,24 +3557,15 @@ class MainWindow(QMainWindow):
         self.reject_channels.editingFinished.connect(self._finish_bad_channel_edit)
         self.chanmap_path = QLineEdit()
         self.chanmap_path.setReadOnly(True)
-        self.chanmap_path.setPlaceholderText("Automatic from XML / session")
+        self.chanmap_path.setPlaceholderText("Basepath/chanMap.mat")
         self.chanmap_path.setToolTip(
-            "A loaded map supplies the physical coordinates unchanged. "
-            "Editing probe templates clears the selected map; editing bad channels retains it."
+            "The map supplies the recorded probe coordinates. XML supplies channel exclusions."
         )
-        load_chanmap = QPushButton("Load chanMap")
+        load_chanmap = QPushButton("Load chanMap.mat")
         load_chanmap.clicked.connect(self._browse_chanmap)
-        chanmap_buttons = QHBoxLayout()
-        chanmap_buttons.addWidget(load_chanmap)
-        chanmap_buttons.addWidget(self.chanmap_path, 1)
-        session_form.addRow(QLabel("XML"), xml_row)
+        session_form.addRow(self._field_with_button(self.xml_path, load_xml))
         session_form.addRow("bad channels", self.reject_channels)
-        session_form.addRow(QLabel("probe assignments"))
-        session_form.addRow(self._build_probe_assignment_editor())
-        map_hint = QLabel("Loaded map coordinates are preserved. Edit probe templates to request new geometry.")
-        map_hint.setWordWrap(True)
-        session_form.addRow(map_hint)
-        session_form.addRow(chanmap_buttons)
+        session_form.addRow(self._field_with_button(self.chanmap_path, load_chanmap))
 
         inputs = QGroupBox("Inputs")
         input_form = self._form_layout(inputs)
@@ -3554,7 +3660,7 @@ class MainWindow(QMainWindow):
         self.highamp_after = self._double_spin(0.0, 1000.0, 2.0)
         self.highamp_mode = NoWheelComboBox()
         self.highamp_mode.addItems(["linear", "cubic", "0"])
-        self.highamp_merge_intervals = QCheckBox("Merge overlapping high-amplitude artifact windows")
+        self.highamp_merge_intervals = QCheckBox("Merge overlapping artifact windows")
         high_form.addRow(self.remove_highamp_artifacts)
         high_form.addRow("High amp group mode", self.highamp_group)
         high_form.addRow("High amp sigma", self.highamp_sigma)
@@ -3907,38 +4013,78 @@ class MainWindow(QMainWindow):
 
     def _build_center_panel(self) -> QWidget:
         panel = QWidget()
-        panel.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Ignored)
-        layout = QHBoxLayout(panel)
+        layout = QVBoxLayout(panel)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(8)
+        self.monitor_stack = QStackedWidget()
+        self.monitor_stack.setMinimumHeight(270)
+        layout.addWidget(self.monitor_stack, 1)
 
-        monitor = QWidget()
-        monitor_layout = QVBoxLayout(monitor)
-        monitor_layout.setContentsMargins(0, 0, 0, 0)
-        monitor_layout.setSpacing(8)
+        self._signal_page = QWidget()
+        signal_layout = QVBoxLayout(self._signal_page)
+        signal_layout.setContentsMargins(0, 0, 0, 0)
+        signal_layout.setSpacing(8)
+        toolbar = QHBoxLayout()
+        title = QLabel("Signal Viewer")
+        title.setObjectName("sectionTitle")
+        toolbar.addWidget(title)
+        self.lfp_recording_label = QLabel()
+        self.lfp_recording_label.setObjectName("hintLabel")
+        self.lfp_recording_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        toolbar.addWidget(self.lfp_recording_label, 1)
+        self.reload_recording_button = QPushButton("Reload")
+        self.reload_recording_button.setToolTip("Reload the signal and metadata from Basepath")
+        self.reload_recording_button.clicked.connect(self._reload_recording_preview)
+        toolbar.addWidget(self.reload_recording_button)
+        signal_layout.addLayout(toolbar)
+        self.signal_stack = QStackedWidget()
+        signal_layout.addWidget(self.signal_stack, 1)
 
+        self._empty_signal = QFrame()
+        self._empty_signal.setObjectName("signalSurface")
+        empty_layout = QVBoxLayout(self._empty_signal)
+        empty_layout.setContentsMargins(26, 26, 26, 26)
+        empty_layout.setSpacing(9)
+        empty_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        empty_title = QLabel("No Recording Selected")
+        empty_title.setObjectName("emptyTitle")
+        empty_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        empty_layout.addWidget(empty_title)
+        self.signal_empty_text = QLabel("Select Basepath in Settings to preview a DAT recording.")
+        empty_text = self.signal_empty_text
+        empty_text.setWordWrap(True)
+        empty_text.setMaximumWidth(330)
+        empty_text.setObjectName("hintLabel")
+        empty_text.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        empty_layout.addWidget(empty_text, alignment=Qt.AlignmentFlag.AlignHCenter)
+        choose_basepath = QPushButton("Choose Basepath…")
+        self.choose_basepath_button = choose_basepath
+        choose_basepath.setObjectName("primaryButton")
+        choose_basepath.clicked.connect(self._browse_basepath)
+        empty_layout.addWidget(choose_basepath, alignment=Qt.AlignmentFlag.AlignHCenter)
+        self.signal_stack.addWidget(self._empty_signal)
+        self.monitor_stack.addWidget(self._signal_page)
+
+        self.center_scroll_area = HorizontalOnlyScrollArea()
+        self.center_scroll_area.setFrameShape(QFrame.Shape.NoFrame)
+        self.center_scroll_area.setWidget(self._build_behavior_monitor())
+        self.center_scroll_area.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.monitor_stack.addWidget(self.center_scroll_area)
+        return panel
+
+    def _build_chanmap_panel(self) -> QWidget:
         chanmap_panel = QFrame()
         chanmap_panel.setObjectName("miniPanel")
         chanmap_layout = QVBoxLayout(chanmap_panel)
         chanmap_layout.setContentsMargins(0, 0, 0, 0)
         chanmap_layout.setSpacing(0)
-        chanmap_head = QLabel("chanMap Preview")
+        chanmap_head = QLabel("Probe Preview")
         chanmap_head.setObjectName("miniHead")
         self.chanmap_canvas = ChanMapCanvas()
-        anatomical_controls = QWidget()
-        anatomical_layout = QHBoxLayout(anatomical_controls)
-        anatomical_layout.setContentsMargins(6, 6, 6, 6)
-        anatomical_layout.setSpacing(6)
-        load_anatomical = QPushButton("Load anatomical map")
-        load_anatomical.clicked.connect(self._load_anatomical_map)
-        edit_anatomical = QPushButton("Edit anatomical map")
-        edit_anatomical.clicked.connect(self._edit_anatomical_map)
-        anatomical_layout.addWidget(load_anatomical)
-        anatomical_layout.addWidget(edit_anatomical)
         chanmap_layout.addWidget(chanmap_head)
         chanmap_layout.addWidget(self.chanmap_canvas, 1)
-        chanmap_layout.addWidget(anatomical_controls)
+        return chanmap_panel
 
+    def _build_behavior_monitor(self) -> QWidget:
         behavior_panel = QFrame()
         behavior_panel.setObjectName("miniPanel")
         behavior_layout = QVBoxLayout(behavior_panel)
@@ -4004,39 +4150,63 @@ class MainWindow(QMainWindow):
         self.behavior_preview_status.setVisible(False)
         behavior_layout.addWidget(behavior_head)
         behavior_layout.addWidget(self.behavior_mode_tabs, 1)
+        return behavior_panel
 
-        self.monitor_stack = QStackedWidget()
-        self.monitor_stack.setMinimumHeight(200)
-        self.monitor_stack.setSizePolicy(
-            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Ignored
-        )
-        self.monitor_stack.addWidget(chanmap_panel)
-        self.monitor_stack.addWidget(behavior_panel)
+    def _build_right_panel(self) -> QWidget:
+        inspector = QSplitter(Qt.Orientation.Vertical)
+        inspector.setChildrenCollapsible(False)
+        self.probe_stack = QStackedWidget()
+        self._pipeline_probe = self._build_chanmap_panel()
+        self.probe_stack.addWidget(self._pipeline_probe)
+        self._probe_column = QWidget()
+        probe_layout = QVBoxLayout(self._probe_column)
+        probe_layout.setContentsMargins(0, 0, 0, 0)
+        probe_layout.setSpacing(0)
+        probe_layout.addWidget(self.probe_stack, 1)
+        inspector.addWidget(self._probe_column)
+        self.run_detail_tabs = QTabWidget()
+        self.execution_progress_page = QScrollArea()
+        self.execution_progress_page.setObjectName("executionProgressScroll")
+        self.execution_progress_page.viewport().setObjectName("executionProgressViewport")
+        self.execution_progress_page.setFrameShape(QFrame.Shape.NoFrame)
+        self.execution_progress_page.setWidgetResizable(True)
+        self.execution_progress_page.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.execution_progress_page.setWidget(self._build_execution_progress())
+        self.run_detail_tabs.addTab(self.execution_progress_page, "Progress")
 
-        log_panel = QFrame()
-        log_panel.setObjectName("miniPanel")
-        log_layout = QVBoxLayout(log_panel)
+        self.execution_log_page = QWidget()
+        log_layout = QVBoxLayout(self.execution_log_page)
         log_layout.setContentsMargins(0, 0, 0, 0)
         log_layout.setSpacing(0)
-        log_head = QLabel("Log")
-        log_head.setObjectName("miniHead")
+        header = QHBoxLayout()
+        header.setContentsMargins(7, 2, 7, 2)
+        header.addStretch(1)
+        self.clear_log = QPushButton("Clear log")
+        header.addWidget(self.clear_log)
         self.log = QPlainTextEdit()
+        self.log.setObjectName("pipelineLog")
         self.log.setReadOnly(True)
         self.log.setMinimumHeight(80)
         self.log.document().setMaximumBlockCount(5000)
-        log_layout.addWidget(log_head)
+        self.clear_log.clicked.connect(self.log.clear)
+        log_layout.addLayout(header)
         log_layout.addWidget(self.log, 1)
+        self.run_detail_tabs.addTab(self.execution_log_page, "Log")
 
-        monitor_layout.addWidget(self.monitor_stack, 9)
-        monitor_layout.addWidget(log_panel, 1)
-
-        layout.addWidget(monitor, 1)
-        return panel
+        self.force_stop = QPushButton("Force stop")
+        self.force_stop.setObjectName("dangerButton")
+        self.force_stop.clicked.connect(self._force_stop_process)
+        self.run_detail_tabs.setCornerWidget(self.force_stop)
+        inspector.addWidget(self.run_detail_tabs)
+        inspector.setStretchFactor(0, 1)
+        inspector.setStretchFactor(1, 0)
+        inspector.setSizes([510, 215])
+        return inspector
 
     def _build_run_bar(self) -> QWidget:
-        panel = QWidget()
-        layout = QGridLayout(panel)
-        layout.setContentsMargins(0, 0, 0, 0)
+        options = QWidget()
+        layout = QVBoxLayout(options)
+        layout.setContentsMargins(10, 8, 10, 8)
         self.move_dat_to_basepath = QCheckBox("Copy basename.dat")
         self.move_overwrite = QCheckBox("Overwrite copied files")
         self.move_clean_local = QCheckBox("Delete local after verified copy")
@@ -4046,26 +4216,42 @@ class MainWindow(QMainWindow):
         self.move_storage_dir.setPlaceholderText("Default: Basepath")
         self.browse_move_storage = QPushButton("Browse save dir")
         self.move_outputs = QPushButton("Copy outputs to storage")
-        self.force_stop = QPushButton("Force stop")
-        self.force_stop.setObjectName("dangerButton")
-        self.clear_log = QPushButton("Clear log")
         self.browse_move_storage.clicked.connect(self._browse_move_storage_dir)
         self.move_outputs.clicked.connect(self._move_outputs_to_storage)
         self.basepath.textChanged.connect(self._update_move_storage_destination)
         self.multi_day_name.textChanged.connect(self._update_move_storage_destination)
-        self.force_stop.clicked.connect(self._force_stop_process)
-        self.clear_log.clicked.connect(self.log.clear)
-        layout.addWidget(self.move_dat_to_basepath, 0, 0)
-        layout.addWidget(self.move_overwrite, 0, 1)
-        layout.addWidget(self.move_clean_local, 0, 2)
-        layout.addWidget(QLabel("Storage destination"), 1, 0)
-        layout.addWidget(self.move_storage_dir, 1, 1)
-        layout.addWidget(self.browse_move_storage, 1, 2)
-        layout.addWidget(self.move_outputs, 1, 3)
-        layout.addWidget(self.force_stop, 2, 2)
-        layout.addWidget(self.clear_log, 2, 3)
-        layout.setColumnStretch(0, 1)
-        layout.setColumnStretch(1, 1)
+        layout.addWidget(QLabel("Storage destination"))
+        layout.addWidget(self._field_with_button(self.move_storage_dir, self.browse_move_storage))
+        layout.addWidget(self.move_dat_to_basepath)
+        layout.addWidget(self.move_overwrite)
+        layout.addWidget(self.move_clean_local)
+        layout.addWidget(self.move_outputs)
+        storage = QToolButton()
+        storage.setText("Storage")
+        storage.setProperty("hasPopup", True)
+        storage.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        storage_menu = QMenu(storage)
+        option_action = QWidgetAction(storage_menu)
+        option_action.setDefaultWidget(options)
+        storage_menu.addAction(option_action)
+        storage.setMenu(storage_menu)
+        self.run_scope_button = QToolButton()
+        self.run_scope_button.setText("Run…")
+        self.run_scope_button.setProperty("hasPopup", True)
+        self.run_scope_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.run_scope_menu = QMenu(self.run_scope_button)
+        self.run_all = self.run_scope_menu.addAction("Run all")
+        self.run_pre = self.run_scope_menu.addAction("Preprocess only")
+        self.run_post = self.run_scope_menu.addAction("Postprocess only")
+        self.run_all.triggered.connect(lambda: self._start_run("all"))
+        self.run_pre.triggered.connect(lambda: self._start_run("preprocess"))
+        self.run_post.triggered.connect(lambda: self._start_run("postprocess"))
+        self.run_scope_button.setMenu(self.run_scope_menu)
+        panel = QWidget()
+        footer = QHBoxLayout(panel)
+        footer.setContentsMargins(0, 3, 0, 0)
+        footer.addWidget(self.run_scope_button, 1)
+        footer.addWidget(storage)
         self._update_move_storage_destination()
         return panel
 
@@ -4094,167 +4280,25 @@ class MainWindow(QMainWindow):
         layout.addWidget(button)
         return panel
 
-    def _build_probe_assignment_editor(self) -> QWidget:
-        panel = QWidget()
-        layout = QVBoxLayout(panel)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(6)
-
-        header = QWidget()
-        header_layout = QHBoxLayout(header)
-        header_layout.setContentsMargins(0, 0, 0, 0)
-        for text, stretch in [("geometry", 3), ("channel groups", 3), ("x offset", 1), ("", 0)]:
-            label = QLabel(text)
-            header_layout.addWidget(label, stretch)
-        layout.addWidget(header)
-
-        self.probe_rows_container = QWidget()
-        self.probe_rows_layout = QVBoxLayout(self.probe_rows_container)
-        self.probe_rows_layout.setContentsMargins(0, 0, 0, 0)
-        self.probe_rows_layout.setSpacing(6)
-        layout.addWidget(self.probe_rows_container)
-
-        self.add_probe_assignment = QPushButton("Add probe assignment")
-        self.add_probe_assignment.clicked.connect(lambda: self._add_probe_assignment_row())
-        layout.addWidget(self.add_probe_assignment)
-        return panel
-
-    def _add_probe_assignment_row(self, assignment: dict[str, Any] | None = None) -> None:
-        if assignment is None:
-            self._mark_probe_assignments_dirty()
-        assignment = assignment or {"type": "staggered", "groups": [], "x_offset": 0}
-        row_panel = QWidget()
-        row_layout = QHBoxLayout(row_panel)
-        row_layout.setContentsMargins(0, 0, 0, 0)
-        row_layout.setSpacing(6)
-
-        geometry = NoWheelComboBox()
-        geometry.addItems(list(PROBE_TYPES))
-        geometry.setSizeAdjustPolicy(
-            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
-        )
-        geometry.setMinimumContentsLength(11)
-        geometry.setMinimumWidth(140)
-        geometry.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
-        geometry.setCurrentText(
-            _normalize_chanmap_layout(str(assignment.get("type") or "staggered"))
-        )
-        geometry.setToolTip(geometry.currentText())
-        geometry.currentTextChanged.connect(geometry.setToolTip)
-
-        groups = QLineEdit()
-        groups.setMinimumWidth(100)
-        groups.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        raw_groups = assignment.get("groups") or []
-        groups.setPlaceholderText("0, 1, 2, 3")
-        groups.setToolTip("0-based channel groups from XML or recording metadata")
-        groups.setText(", ".join(str(int(v)) for v in raw_groups))
-
-        x_offset = self._spin(-1000000, 1000000, int(assignment.get("x_offset") or 0))
-        x_offset.setMinimumWidth(78)
-        x_offset.setMaximumWidth(96)
-        x_offset.setToolTip("Horizontal center position of this probe assignment (um)")
-
-        remove = QPushButton("-")
-        remove.setFixedWidth(34)
-        remove.clicked.connect(lambda: self._remove_probe_assignment_row(row_panel))
-
-        row_layout.addWidget(geometry, 3)
-        row_layout.addWidget(groups, 3)
-        row_layout.addWidget(x_offset, 1)
-        row_layout.addWidget(remove)
-        self.probe_rows_layout.addWidget(row_panel)
-
-        row: dict[str, QWidget] = {
-            "panel": row_panel,
-            "type": geometry,
-            "groups": groups,
-            "x_offset": x_offset,
-            "remove": remove,
-        }
-        self._probe_rows.append(row)
-        for widget in [geometry, groups, x_offset]:
-            self._connect_refresh(widget)
-        geometry.currentTextChanged.connect(self._mark_probe_assignments_dirty)
-        groups.textChanged.connect(self._mark_probe_assignments_dirty)
-        x_offset.valueChanged.connect(self._mark_probe_assignments_dirty)
-        self._schedule_refresh()
-
-    def _remove_probe_assignment_row(self, row_panel: QWidget) -> None:
-        if len(self._probe_rows) <= 1:
-            return
-        self._probe_rows = [row for row in self._probe_rows if row["panel"] is not row_panel]
-        row_panel.setParent(None)
-        row_panel.deleteLater()
-        self._mark_probe_assignments_dirty()
-        self._schedule_refresh()
-
-    def _render_probe_assignments(self, assignments: list[dict[str, Any]]) -> None:
-        for row in self._probe_rows:
-            row["panel"].setParent(None)
-            row["panel"].deleteLater()
-        self._probe_rows = []
-        for assignment in assignments or [{"type": "staggered", "groups": [], "x_offset": 0}]:
-            self._add_probe_assignment_row(assignment)
-
-    def _probe_rows_to_assignments(self) -> list[dict[str, Any]]:
-        assignments: list[dict[str, Any]] = []
-        for row in self._probe_rows:
-            geometry = row["type"].currentText()  # type: ignore[attr-defined]
-            groups = parse_int_list(row["groups"].text())  # type: ignore[attr-defined]
-            x_offset = row["x_offset"].value()  # type: ignore[attr-defined]
-            assignments.append({"type": geometry, "groups": groups, "x_offset": int(x_offset)})
-        return assignments
-
-    @staticmethod
-    def _mat_text(value: Any) -> str:
-        arr = np.asarray(value)
-        if arr.size == 0:
-            return ""
-        if arr.dtype.kind in {"U", "S"} and arr.ndim > 1:
-            return "".join(str(v) for v in arr.reshape(-1)).strip()
-        item = arr.reshape(-1)[0]
-        if isinstance(item, bytes):
-            return item.decode("utf-8", errors="replace")
-        return str(item)
-
-    def _assignments_from_chanmap_data(self, data: dict[str, Any]) -> list[dict[str, Any]] | None:
-        raw = data.get("probe_assignments_json")
-        if raw is None:
-            return None
-        text = self._mat_text(raw).strip()
-        if not text:
-            return None
-        parsed = json.loads(text)
-        if not isinstance(parsed, list):
-            return None
-        return parsed
-
-    def _mark_chanmap_controls_dirty(self, *_args: Any) -> None:
-        if self._refresh_suspended:
-            return
-        self._chanmap_controls_dirty = True
-
-    def _mark_probe_assignments_dirty(self, *_args: Any) -> None:
-        if self._refresh_suspended:
-            return
-        self._probe_assignments_automatic = False
-        self._mark_chanmap_controls_dirty()
-        # Editing geometry explicitly requests a newly generated map.
-        self.chanmap_path.clear()
-        self._map_bad_channels.clear()
-        self._update_bad_channel_field()
-
     def _mark_reject_channels_dirty(self, *_args: Any) -> None:
         if self._refresh_suspended:
             return
-        self._mark_chanmap_controls_dirty()
         try:
             entered = set(parse_int_list(self.reject_channels.text()))
+            settings = self._collect_settings()
         except ValueError:
             return
+        viewer = self._viewer_for_settings(settings)
+        if viewer is not None and (viewer.recording.pipeline_channel_ids is None
+                                   or not self._viewer_metadata_matches(settings, viewer)):
+            return
         automatic = self._xml_skipped_channels | self._map_bad_channels
-        self._manual_reject_channels = (entered - automatic) | (entered & self._manual_reject_channels)
+        self._manual_reject_channels = (entered - automatic) | (entered & set(settings.preprocess.reject_channels))
+        self._manual_bad_basepath = settings.basepath
+        self._manual_bad_ids = viewer.recording.pipeline_channel_ids if viewer is not None else None
+        self._manual_bad_signal_columns = viewer.recording.chunks[0].columns if viewer is not None else None
+        if viewer is not None and viewer.recording.pipeline_channel_ids is not None:
+            viewer.set_manual_bad(viewer.recording.viewer_bad_from_pipeline(sorted(self._manual_reject_channels)))
 
     def _sync_np_controls(self, settings: PipelineGuiSettings, basepath: Path) -> None:
         key = (basepath.resolve(), tuple(settings.subsession_order))
@@ -4269,8 +4313,6 @@ class MainWindow(QMainWindow):
             ports = sorted(probe["physical_port"] for probe in first.probes)
             self._refresh_suspended = True
             try:
-                self._render_probe_assignments(json.loads(data["probe_assignments_json"]))
-                self._probe_assignments_automatic = not bool(settings.preprocess.probe_assignments)
                 self._map_bad_channels.clear()
                 self._xml_skipped_channels = set(self._bad_channels_from_chanmap_data(data))
                 self._update_bad_channel_field()
@@ -4279,12 +4321,6 @@ class MainWindow(QMainWindow):
                     control.setChecked(False)
                 self.sorter.setCurrentText("kilosort4")
                 self.sorter_partition_mode.setCurrentIndex(self.sorter_partition_mode.findData("probe"))
-                for row in self._probe_rows:
-                    row["groups"].setReadOnly(True)
-                    row["x_offset"].setEnabled(True)
-                    row["x_offset"].setToolTip("Horizontal translation of this NP probe's site coordinates (um)")
-                    row["remove"].setEnabled(False)
-                self.add_probe_assignment.setEnabled(False)
             finally:
                 self._refresh_suspended = False
             self._np_controls_key = key
@@ -4302,13 +4338,23 @@ class MainWindow(QMainWindow):
         self.recording_info.setText(self._np_recording_summary)
 
     def _sync_xml_controls(self, *_args: Any) -> None:
-        if self._refresh_suspended or self.tabs.currentIndex() == 1:
+        if self._refresh_suspended or self._behavior_active():
             return
         try:
             settings = self._collect_settings()
         except ValueError:
             return
         self._sync_anatomical_context(settings)
+        viewer = self._viewer_for_settings(settings)
+        if viewer is not None and viewer.recording.nonidentity_channels:
+            recording = viewer.recording
+            if recording.pipeline_channel_ids is not None and self._viewer_metadata_matches(settings, viewer):
+                self._xml_skipped_channels = recording.pipeline_bad_from_viewer(
+                    recording.xml_skipped | recording.xml_omitted
+                )
+                self._map_bad_channels = recording.pipeline_bad_from_viewer(recording.map_bad)
+                self._update_bad_channel_field()
+            return
         basepath = settings.preprocess_source_path or settings.basepath_path
         if basepath is not None and has_wildx_np_marker(basepath):
             try:
@@ -4318,11 +4364,6 @@ class MainWindow(QMainWindow):
             return
         self._np_controls_key = None
         self.xml_path.setPlaceholderText("Auto: basepath/basename.xml, or Load XML")
-        self.add_probe_assignment.setEnabled(True)
-        for row in self._probe_rows:
-            row["groups"].setReadOnly(False)
-            row["x_offset"].setEnabled(True)
-            row["remove"].setEnabled(True)
         xml = settings.resolved_xml_path()
         if xml is None or not xml.is_file():
             if self._xml_controls_key is not None or self._xml_skipped_channels:
@@ -4336,7 +4377,6 @@ class MainWindow(QMainWindow):
         if key == self._xml_controls_key:
             return
         try:
-            assignments, _skipped = derive_probe_assignments_from_xml(xml)
             skipped = settings.xml_excluded_channels()
         except Exception as exc:
             self._xml_controls_key = None
@@ -4346,12 +4386,9 @@ class MainWindow(QMainWindow):
             return
         self._refresh_suspended = True
         try:
-            if self._probe_assignments_automatic:
-                self._render_probe_assignments(assignments)
             self._xml_skipped_channels = set(skipped)
             self._update_bad_channel_field()
             self._xml_controls_key = key
-            self._chanmap_controls_dirty = True
             self._last_chanmap_preview_key = None
         finally:
             self._refresh_suspended = False
@@ -4364,8 +4401,11 @@ class MainWindow(QMainWindow):
         self._update_bad_channel_field()
 
     def _update_bad_channel_field(self) -> None:
-        """Only manual entries persist across replacement XML and map files."""
-        combined = self._manual_reject_channels | self._xml_skipped_channels | self._map_bad_channels
+        try:
+            manual = set(self._collect_settings().preprocess.reject_channels)
+        except ValueError:
+            manual = self._manual_reject_channels
+        combined = manual | self._xml_skipped_channels | self._map_bad_channels
         with QSignalBlocker(self.reject_channels):
             self.reject_channels.setText(", ".join(map(str, sorted(combined))))
 
@@ -4429,53 +4469,19 @@ class MainWindow(QMainWindow):
         self.chanmap_canvas.load_chanmap(path)
         self._last_chanmap_preview_key = key
 
-    def _candidate_existing_chanmaps(self, *, include_explicit: bool = True) -> list[Path]:
-        settings = self._collect_settings()
-        candidates: list[Path] = []
-
-        explicit = Path(settings.chanmap_path).expanduser() if settings.chanmap_path.strip() else None
-        if include_explicit and explicit is not None:
-            candidates.append(explicit)
-
-        source = settings.preprocess_source_path
-        if source is not None:
-            candidates.append(source / "chanMap.mat")
-
-        output_dir = settings.local_output_dir
-        if output_dir is not None:
-            candidates.append(output_dir / "chanMap.mat")
-            sorter_candidates: list[Path] = []
-            for pattern in ("Kilosort_*", "Kilosort2_5_*", "Kilosort2.5_*", "Kilosort4_*"):
-                for run_dir in output_dir.glob(pattern):
-                    if not run_dir.is_dir() or run_dir.name.endswith("_spi"):
-                        continue
-                    sorter_candidates.extend(
-                        [run_dir / "chanMap.mat", run_dir / "sorter_output" / "chanMap.mat"]
-                    )
-            sorter_candidates = [p for p in sorter_candidates if p.exists()]
-            sorter_candidates.sort(key=lambda p: p.stat().st_mtime, reverse=True)
-            candidates.extend(sorter_candidates)
-
-        basepath = settings.basepath_path
-        if basepath is not None:
-            candidates.append(basepath / "chanMap.mat")
-
-        local_root_text = self.local_root.text().strip()
-        if local_root_text:
-            candidates.append(Path(local_root_text).expanduser() / "chanMap.mat")
-
-        seen: set[Path] = set()
-        unique: list[Path] = []
-        for candidate in candidates:
-            try:
-                resolved = candidate.resolve()
-            except Exception:
-                resolved = candidate
-            if resolved in seen:
-                continue
-            seen.add(resolved)
-            unique.append(candidate)
-        return unique
+    @staticmethod
+    def _preprocess_chanmap_path(settings: PipelineGuiSettings) -> Path | None:
+        if settings.chanmap_path.strip():
+            return Path(settings.chanmap_path).expanduser()
+        candidates = [settings.preprocess_source_path or settings.basepath_path]
+        if settings.existing_session_dir:
+            candidates.insert(0, Path(settings.existing_session_dir))
+        for root in candidates:
+            if root is not None:
+                for name in ("chanMap.mat", f"{root.name}.chanMap.mat"):
+                    if (root / name).is_file():
+                        return root / name
+        return None
 
     def _apply_chanmap_file_to_controls(self, path: Path) -> bool:
         # Keep the selected path visible even when it conflicts with the current XML.
@@ -4486,14 +4492,6 @@ class MainWindow(QMainWindow):
             self._map_bad_channels.clear()
             self._update_bad_channel_field()
             self._last_chanmap_preview_key = None
-            if path.is_file():
-                assignments = self._assignments_from_chanmap_data(
-                    loadmat(path, variable_names=["probe_assignments_json"])
-                )
-                if assignments:
-                    self._render_probe_assignments(assignments)
-                    self._probe_assignments_automatic = False
-            self._chanmap_controls_dirty = False
         except (OSError, ValueError, TypeError, KeyError, IndexError, NotImplementedError) as exc:
             self._watch_channel_files(self._collect_settings().resolved_xml_path(), path)
             self._show_recording_error(str(exc))
@@ -4507,9 +4505,9 @@ class MainWindow(QMainWindow):
         return True
 
     def _auto_load_existing_chanmap(self) -> bool:
-        for candidate in self._candidate_existing_chanmaps(include_explicit=False):
-            if candidate.exists():
-                return self._apply_chanmap_file_to_controls(candidate)
+        selected = self._preprocess_chanmap_path(self._collect_settings())
+        if selected is not None and selected.is_file():
+            return self._apply_chanmap_file_to_controls(selected)
         return False
 
     def _warn_missing_xml_for_settings(self, settings: PipelineGuiSettings, *, context: str) -> None:
@@ -4525,14 +4523,14 @@ class MainWindow(QMainWindow):
         self._append_warning_log(message)
 
     def _load_settings_chanmap_preview(self, settings: PipelineGuiSettings) -> bool:
-        if self.tabs.currentIndex() == 1:
+        if self._behavior_active():
             return False
         self._chanmap_preview_error = None
         basepath = settings.preprocess_source_path or settings.basepath_path
         xml_path = settings.resolved_xml_path()
         try:
             explicit = self._preview_chanmap_path(settings)
-            if (basepath is not None and not (self.tabs.currentIndex() == 0 and self.ephys_tabs.currentIndex() == 1)
+            if (basepath is not None and not (self._postprocess_active())
                     and has_wildx_np_marker(basepath)):
                 self._watch_channel_files()
                 data = self._current_chanmap_data(settings)
@@ -4546,15 +4544,15 @@ class MainWindow(QMainWindow):
                 if self._map_bad_channels:
                     self._map_bad_channels.clear()
                     self._update_bad_channel_field()
-                self.recording_info.setText("Using XML geometry." if xml_path else "Load XML or a chanMap.")
+                self.recording_info.setText("Load chanMap.mat to display probe contacts.")
             if xml_path is not None and not xml_path.is_file():
                 raise FileNotFoundError(f"Selected XML not found: {xml_path}")
-            if xml_path is None and explicit is None:
+            if explicit is None:
                 self._last_chanmap_preview_key = None
                 self._warn_missing_xml_for_settings(settings, context="chanmap-preview")
                 return False
             assignments_json = json.dumps(settings.preprocess.probe_assignments, sort_keys=True)
-            source = explicit if explicit is not None else xml_path
+            source = explicit
             stat = source.stat()
             xml_stat = xml_path.stat() if xml_path is not None and xml_path.exists() else None
             key = (
@@ -4573,7 +4571,7 @@ class MainWindow(QMainWindow):
             data = self._current_chanmap_data(settings, update_controls=True)
             if data is None:
                 return False
-            self.chanmap_canvas.render_chanmap(data, source=explicit or "current GUI settings")
+            self.chanmap_canvas.render_chanmap(data, source=explicit)
             self._last_chanmap_preview_key = key
             return True
         except Exception as exc:
@@ -4586,10 +4584,9 @@ class MainWindow(QMainWindow):
     def _preview_chanmap_path(self, settings: PipelineGuiSettings) -> Path | None:
         if settings.chanmap_path.strip():
             return Path(settings.chanmap_path).expanduser()
-        if self.tabs.currentIndex() == 0 and self.ephys_tabs.currentIndex() == 1:
+        if self._postprocess_active():
             return settings.postprocess_chanmap_path()
-        resolved = settings.resolved_chanmap_path()
-        return resolved if resolved is not None and resolved.is_file() else None
+        return self._preprocess_chanmap_path(settings)
 
     def _current_chanmap_data(
         self, settings: PipelineGuiSettings | None = None, *, update_controls: bool = False,
@@ -4598,7 +4595,22 @@ class MainWindow(QMainWindow):
         explicit = self._preview_chanmap_path(settings)
         basepath = settings.preprocess_source_path or settings.basepath_path
         xml_path = settings.resolved_xml_path()
-        use_np = (not (self.tabs.currentIndex() == 0 and self.ephys_tabs.currentIndex() == 1)
+        viewer = self._viewer_for_settings(settings)
+        if viewer is not None and viewer.recording.nonidentity_channels:
+            recording = viewer.recording
+            if recording.channel_mapping_issue:
+                raise ValueError(recording.channel_mapping_issue)
+            if not self._viewer_metadata_matches(settings, viewer):
+                raise ValueError("Reload the recording to preview the current channel metadata.")
+            if recording.normalized_chanmap is not None:
+                data = dict(recording.normalized_chanmap)
+                ids = np.asarray(data["chanMap0ind"] if "chanMap0ind" in data else data["chanMap"] - 1)
+                excluded = recording.protected | set(recording.viewer_bad_from_pipeline(settings.preprocess.reject_channels))
+                data["connected"] = (~np.isin(ids, sorted(excluded))).reshape(-1, 1)
+                if update_controls:
+                    self.recording_info.setText(f"{recording.count} channels · verified Open Ephys channel map")
+                return data
+        use_np = (not (self._postprocess_active())
                   and basepath is not None and has_wildx_np_marker(basepath))
         if use_np:
             recordings = session_recordings(discover_subsessions(
@@ -4622,15 +4634,6 @@ class MainWindow(QMainWindow):
                     f"{ids.size} channels  |  {detail}  ·  map {len(map_bad)}  ·  "
                     f"manual {len(settings.preprocess.reject_channels)}  |  {len(rejected)} excluded"
                 )
-        elif xml_path is not None and xml_path.is_file():
-            data = build_channel_map_data(
-                basepath=basepath or xml_path.parent,
-                basename=settings.basename,
-                reject_channels=settings.preprocess.reject_channels,
-                probe_assignments=settings.preprocess.probe_assignments,
-                xml_path=xml_path,
-                emit_warnings=False,
-            )
         else:
             return None
         return data
@@ -4638,6 +4641,9 @@ class MainWindow(QMainWindow):
     def _current_anatomical_channel_groups(self) -> list[AnatomicalChannelGroup]:
         try:
             settings = self._collect_settings()
+            viewer = self._viewer_for_settings(settings)
+            if viewer is not None and not self._viewer_metadata_matches(settings, viewer):
+                raise AnatomicalMapError("Reload the recording before editing anatomy for changed channel metadata.")
             self._sync_anatomical_context(settings)
             data = self._current_chanmap_data(settings)
             if data is None:
@@ -4709,7 +4715,7 @@ class MainWindow(QMainWindow):
             QMessageBox.information(
                 self,
                 "Anatomical map",
-                "Generate or load a chanMap before loading an anatomical map.",
+                "Load chanMap.mat before loading an anatomical map.",
             )
             return
         default = self._default_anatomical_map_path()
@@ -4758,6 +4764,7 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "Anatomical map", str(exc))
             return
         self._channel_regions = regions
+        self._refresh_signal_regions()
         self._append_log(log_message)
 
     def _edit_anatomical_map(self) -> None:
@@ -4770,7 +4777,7 @@ class MainWindow(QMainWindow):
             QMessageBox.information(
                 self,
                 "Anatomical map",
-                "Generate or load a chanMap before editing an anatomical map.",
+                "Load chanMap.mat before editing an anatomical map.",
             )
             return
         default = self._default_anatomical_map_path()
@@ -4790,7 +4797,18 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "Anatomical map", str(exc))
             return
         self._channel_regions = dialog.channel_regions
+        self._refresh_signal_regions()
         self._append_log(f"Saved anatomical map for CellExplorer: {saved}\n")
+
+    def _refresh_signal_regions(self) -> None:
+        viewer = self._lfp_viewer
+        if viewer is None or self.basepath.text().strip() != self._accepted_basepath:
+            return
+        count = viewer.recording.count
+        viewer.recording.regions = viewer.recording.session_regions | {
+            channel - 1: label for channel, label in self._channel_regions.items() if 1 <= channel <= count
+        }
+        viewer.refresh_state()
 
     def _create_file_dialog(
         self, title: str, start: str, file_filter: str = ""
@@ -4838,23 +4856,224 @@ class MainWindow(QMainWindow):
         dialog.setAcceptMode(QFileDialog.AcceptMode.AcceptSave)
         return dialog.selectedFiles()[0] if dialog.exec() else ""
 
+    @staticmethod
+    def _recording_root(settings: PipelineGuiSettings) -> Path | None:
+        return Path(settings.existing_session_dir) if settings.existing_session_dir else settings.basepath_path
+
+    def _viewer_for_settings(self, settings: PipelineGuiSettings) -> LfpViewer | None:
+        viewer, root = self._lfp_viewer, self._recording_root(settings)
+        if viewer is not None and root is not None and viewer.recording.basepath == root.resolve():
+            return viewer
+        return None
+
+    def _viewer_metadata_matches(self, settings: PipelineGuiSettings, viewer: LfpViewer) -> bool:
+        recording = viewer.recording
+        try:
+            current = recording.metadata_current()
+        except OSError:
+            return False
+        if viewer.metadata_stale or not current:
+            return False
+        if recording.map_path is None and recording.map_layout is not None:
+            return True
+        xml = (settings.resolved_xml_path() or recording.basepath / f"{recording.basename}.xml").resolve()
+        chanmap = self._preprocess_chanmap_path(settings)
+        return (xml == recording.xml_path.resolve()
+                and (chanmap.resolve() if chanmap is not None else None) == recording.map_path)
+
+    def _refresh_recording_preview(self, settings: PipelineGuiSettings) -> bool:
+        from scipy.io.matlab import MatReadError
+
+        from .lfp_recording import open_basepath_recording
+        from .lfp_viewer import LfpViewer
+
+        if self.basepath.hasFocus() and self.basepath.isModified():
+            return False
+        basepath = self._recording_root(settings)
+        xml = settings.resolved_xml_path()
+        chanmap = self._preprocess_chanmap_path(settings)
+        def stamp(path: Path | None) -> tuple | None:
+            if path is None:
+                return None
+            try:
+                stat = path.stat()
+            except OSError:
+                return (str(path),)
+            return str(path.resolve()), stat.st_size, stat.st_mtime_ns
+
+        key = (
+            str(basepath), stamp(xml), stamp(chanmap), tuple(settings.subsession_order),
+            settings.multi_day_enabled, json.dumps(settings.preprocess.probe_assignments, sort_keys=True),
+        )
+        if key == self._recording_preview_key:
+            return self._lfp_viewer is None or not self._lfp_viewer.metadata_stale
+        if key == self._declined_preview_key:
+            return False
+        if not self._approve_recording_change():
+            self._declined_preview_key = key
+            if self._lfp_viewer is not None:
+                self._lfp_viewer.mark_metadata_stale()
+                self._sync_workspace_panels()
+            return False
+        self._recording_preview_key = key
+        if basepath is None or settings.multi_day_enabled:
+            self.signal_empty_text.setText(
+                "Multi-day signal preview is unavailable. Select one Basepath to preview its recording."
+                if settings.multi_day_enabled else "Select Basepath in Settings to preview a DAT recording."
+            )
+            self._sync_workspace_panels()
+            return True
+        try:
+            if has_wildx_np_marker(basepath):
+                xml = None
+                chanmap = None
+            recording = open_basepath_recording(
+                basepath, xml_path=xml, chanmap=chanmap, order=settings.subsession_order,
+                probe_assignments=settings.preprocess.probe_assignments,
+            )
+            manual = (sorted(self._manual_reject_channels)
+                      if self._manual_bad_basepath == settings.basepath else [])
+            pipeline_ids = recording.pipeline_channel_ids
+            if pipeline_ids is not None and self._manual_bad_basepath == settings.basepath:
+                old_ids = self._manual_bad_ids
+                signal_columns = recording.chunks[0].columns
+                if old_ids is not None and old_ids != pipeline_ids:
+                    missing = set(manual) - set(old_ids)
+                    if not missing and self._manual_bad_signal_columns == signal_columns:
+                        self._manual_reject_channels = {
+                            pipeline_id for old_id, pipeline_id in zip(old_ids, pipeline_ids, strict=True)
+                            if old_id in manual
+                        }
+                        manual = sorted(self._manual_reject_channels)
+                    elif manual:
+                        recording.pipeline_channel_ids = None
+                        recording.channel_mapping_issue = (
+                            "Previous manual Bad IDs could not be verified in this layout. "
+                            "Restore the previous map or load a config with matching Bad IDs."
+                        )
+                if recording.pipeline_channel_ids is not None:
+                    self._manual_bad_ids = pipeline_ids
+                    self._manual_bad_signal_columns = signal_columns
+            manual = recording.viewer_bad_from_pipeline(manual)
+            viewer = LfpViewer(recording, self.signal_stack, manual_bad=manual)
+        except (OSError, KeyError, TypeError, ValueError, SyntaxError, NotImplementedError, MatReadError) as exc:
+            self.signal_empty_text.setText(str(exc))
+            self._sync_workspace_panels()
+            return True
+        self._lfp_viewer = viewer
+        self.signal_stack.addWidget(viewer)
+        self.probe_stack.addWidget(viewer.probe_panel)
+        self.lfp_tag_stack.addWidget(viewer.tags_panel)
+        viewer.tagsChanged.connect(self._on_recording_tags_changed)
+        self._sync_workspace_panels()
+        return True
+
+    def _approve_recording_change(self) -> bool:
+        if self._lfp_viewer is not None and not self._lfp_viewer.approve_discard():
+            return False
+        self._remove_lfp_viewer()
+        self._recording_preview_key = None
+        self._declined_preview_key = None
+        return True
+
+    def _reload_recording_preview(self) -> None:
+        if self._approve_recording_change():
+            self._refresh_preview()
+
+    def _on_recording_tags_changed(self) -> None:
+        try:
+            settings = self._collect_settings()
+            viewer = self._viewer_for_settings(settings)
+            if (viewer is not None and viewer.recording.pipeline_channel_ids is not None
+                    and self._viewer_metadata_matches(settings, viewer)):
+                if viewer.recording.session_path is None:
+                    self._manual_reject_channels = set(settings.preprocess.reject_channels)
+                    self._manual_bad_basepath = settings.basepath
+                    self._manual_bad_ids = viewer.recording.pipeline_channel_ids
+                    self._manual_bad_signal_columns = viewer.recording.chunks[0].columns
+                self._update_bad_channel_field()
+        except (OSError, ValueError):
+            pass
+        self._refresh_lfp_analysis_options()
+
+    def _sync_workspace_panels(self) -> None:
+        behavior_active = self._behavior_active()
+        viewer = self._lfp_viewer
+        self.monitor_stack.setCurrentWidget(self.center_scroll_area if behavior_active else self._signal_page)
+        self.signal_stack.setCurrentWidget(viewer if viewer is not None else self._empty_signal)
+        self.probe_stack.setCurrentWidget(
+            viewer.probe_panel if viewer is not None and not behavior_active else self._pipeline_probe
+        )
+        self._probe_column.setVisible(not behavior_active)
+        self.run_scope_button.setVisible(self.tabs.currentWidget() is self.ephys_page)
+        self.anatomy_load_action.setEnabled(not behavior_active)
+        self.anatomy_edit_action.setEnabled(not behavior_active)
+        self.lfp_tag_stack.setCurrentWidget(viewer.tags_panel if viewer is not None else self._no_lfp_tags)
+        self.reject_channels.setEnabled(
+            viewer is None or (not viewer.metadata_stale and viewer.recording.pipeline_channel_ids is not None)
+        )
+        self.lfp_recording_label.setText(
+            f"{viewer.recording.basename} · {viewer.recording.source_kind}" if viewer is not None else ""
+        )
+        self.lfp_recording_label.setToolTip(str(viewer.recording.basepath) if viewer is not None else "")
+        self._refresh_lfp_analysis_options()
+        self._sync_viewer_shortcuts(None, QApplication.focusWidget())
+
+    def _sync_viewer_shortcuts(self, _previous: QWidget | None, current: QWidget | None) -> None:
+        if self._lfp_viewer is not None:
+            self._lfp_viewer.update_shortcut_scope(current)
+
+    def _remove_lfp_viewer(self) -> None:
+        viewer = self._lfp_viewer
+        if viewer is None:
+            return
+        self._lfp_viewer = None
+        self.signal_stack.removeWidget(viewer)
+        self.probe_stack.removeWidget(viewer.probe_panel)
+        self.lfp_tag_stack.removeWidget(viewer.tags_panel)
+        viewer.release()
+
     def _browse_basepath(self) -> None:
         path = self._select_directory("Select basepath", self.basepath.text() or str(Path.cwd()))
         if path:
-            self._clear_move_storage_override()
-            self._set_subsession_order([])
             self.basepath.setText(path)
             self._reload_basepath_metadata()
 
     def _reload_basepath_metadata(self) -> None:
         if self._refresh_suspended:
             return
-        behavior_only = self.tabs.currentIndex() == 1
+        selected = self.basepath.text().strip()
+        self.basepath.setModified(False)
+        if selected == self._accepted_basepath:
+            return
+        if not self._approve_recording_change():
+            with QSignalBlocker(self.basepath):
+                self.basepath.setText(self._accepted_basepath)
+            return
+        same_basepath = False
+        if selected and self._accepted_basepath:
+            try:
+                same_basepath = (
+                    Path(selected).expanduser().resolve()
+                    == Path(self._accepted_basepath).expanduser().resolve()
+                )
+            except OSError:
+                pass
+        if not same_basepath:
+            self._set_cell_explorer_sorting_folders([])
+        self._accepted_basepath = selected
+        self._manual_bad_basepath = selected
+        self._manual_bad_ids = None
+        self._manual_bad_signal_columns = None
+        self._manual_reject_channels.clear()
+        self._clear_move_storage_override()
+        self._set_subsession_order([])
+        behavior_only = self._behavior_active()
         try:
             self._refresh_suspended = True
             try:
                 self._np_controls_key = None
-                self._probe_assignments_automatic = True
+                self._saved_probe_assignments = []
                 self._xml_controls_key = None
                 self._xml_skipped_channels.clear()
                 self._map_bad_channels.clear()
@@ -4891,11 +5110,10 @@ class MainWindow(QMainWindow):
             self.xml_path.text() or self.basepath.text() or str(Path.cwd()),
             "XML files (*.xml);;All files (*)",
         )
-        if path:
+        if path and self._approve_recording_change():
             xml_path = Path(path).expanduser()
             self._xml_controls_key = None
             self.xml_path.setText(str(xml_path))
-            self._sync_xml_controls()
             self._refresh_preview()
             if not self._last_recording_error:
                 self._append_log(f"Loaded XML: {xml_path}\n")
@@ -4919,6 +5137,8 @@ class MainWindow(QMainWindow):
             cleaned.append(key)
         previous = list(self._multi_day_session_paths)
         self._multi_day_session_paths = cleaned
+        self.multi_day_details.setVisible(bool(cleaned))
+        self.multi_day_order_action.setEnabled(bool(cleaned))
         if cleaned != previous and hasattr(self, "move_storage_dir"):
             self._clear_move_storage_override()
         if selected_subepoch_paths is not None:
@@ -5062,6 +5282,8 @@ class MainWindow(QMainWindow):
                 QMessageBox.warning(dialog, "Update order", "Subsession table is incomplete.")
                 return
             relative_order = table.relative_paths()
+            if relative_order != self._subsession_order and not self._approve_recording_change():
+                return
             self._set_subsession_order(relative_order)
             self._schedule_refresh()
             self._append_log(
@@ -5093,12 +5315,13 @@ class MainWindow(QMainWindow):
         self._cell_explorer_sorting_folders = cleaned
         if not hasattr(self, "cell_explorer_folders_summary"):
             return
+        self.cell_explorer_folders_summary.setToolTip("\n".join(cleaned))
         if not cleaned:
             self.cell_explorer_folders_summary.clear()
         elif len(cleaned) == 1:
-            self.cell_explorer_folders_summary.setText(f"1 folder: {Path(cleaned[0]).name}")
+            self.cell_explorer_folders_summary.setText(f"1 result: {Path(cleaned[0]).name}")
         else:
-            self.cell_explorer_folders_summary.setText(f"{len(cleaned)} folders selected")
+            self.cell_explorer_folders_summary.setText(f"{len(cleaned)} results registered")
 
     def _cell_explorer_candidate_rows(self, settings: PipelineGuiSettings) -> list[dict[str, str]]:
         rows: list[dict[str, str]] = []
@@ -5113,7 +5336,7 @@ class MainWindow(QMainWindow):
             if status_note:
                 status = f"{source}; {status_note}"
             else:
-                status = f"{source}; {'ok' if (resolved / 'params.py').exists() else 'missing params.py'}"
+                status = f"{source}; {'ok' if phy_params_path(resolved).is_file() else 'missing params.py'}"
             rows.append(
                 {
                     "path": key,
@@ -5150,7 +5373,7 @@ class MainWindow(QMainWindow):
                 if not folder_text:
                     continue
                 raw_folder = Path(folder_text).expanduser()
-                raw_group = str(raw_folder.expanduser().resolve())
+                raw_group = CellExploreFolderTable._default_group_key(raw_folder)
                 spi_folder = postprocess_output_folder_for_sorting(raw_folder)
                 if raw_folder.exists():
                     raw_status = "_spi available" if spi_folder.exists() else "raw folder"
@@ -5162,14 +5385,8 @@ class MainWindow(QMainWindow):
     def _select_cell_explorer_folders(self) -> None:
         settings = self._collect_settings()
         rows = self._cell_explorer_candidate_rows(settings)
-        if not rows:
-            QMessageBox.information(
-                self,
-                "CellExplore folders",
-                "No candidate folders found. Run postprocess first or add folders manually.",
-            )
         dialog = QDialog(self)
-        dialog.setWindowTitle("CellExplore folders")
+        dialog.setWindowTitle("CellExplorer sorting results")
         dialog.resize(1100, 520)
         dialog.setStyleSheet(
             """
@@ -5192,6 +5409,14 @@ class MainWindow(QMainWindow):
             """
         )
         layout = QVBoxLayout(dialog)
+        selection_hint = (
+            "Check the sorting results to include, then register them."
+            if rows else "No sorting results were found automatically. Use Add folder to select results."
+        )
+        layout.addWidget(self._hint_label(
+            f"{selection_hint} Register one folder per sorting. "
+            "CellExplorer uses the exact result you register. Select its _spi folder to use the postprocessed result."
+        ))
         table = CellExploreFolderTable(rows, self._cell_explorer_sorting_folders, dialog)
         layout.addWidget(table, 1)
         buttons = QHBoxLayout()
@@ -5206,7 +5431,7 @@ class MainWindow(QMainWindow):
 
         def _add_folder() -> None:
             path = self._select_directory(
-                "Add CellExplore sorting folder",
+                "Add CellExplorer sorting folder",
                 self.local_root.text() or str(Path.cwd()),
             )
             if path:
@@ -5215,7 +5440,7 @@ class MainWindow(QMainWindow):
         def _register() -> None:
             self._set_cell_explorer_sorting_folders(table.selected_paths())
             self._append_log(
-                "Registered CellExplore folders:\n"
+                "Registered CellExplorer results:\n"
                 + "".join(f"  - {path}\n" for path in self._cell_explorer_sorting_folders)
             )
             dialog.accept()
@@ -5297,6 +5522,9 @@ class MainWindow(QMainWindow):
             if not selected_subepochs:
                 QMessageBox.warning(dialog, "Update selection", "Select at least one subepoch.")
                 return
+            if (paths != self._multi_day_session_paths
+                    or selected_subepochs != self._multi_day_selected_subepoch_paths):
+                self._set_cell_explorer_sorting_folders([])
             self._set_multi_day_session_paths(
                 paths,
                 selected_subepoch_paths=selected_subepochs,
@@ -5320,16 +5548,20 @@ class MainWindow(QMainWindow):
             "Select multi-day session folders",
             self.basepath.text() or str(Path.cwd()),
         )
-        if not paths:
+        if not paths or not self._approve_recording_change():
             return
         self._clear_move_storage_override()
         cleaned = [str(Path(path).expanduser()) for path in paths]
+        if (cleaned != self._multi_day_session_paths or self._multi_day_selected_subepoch_paths):
+            self._set_cell_explorer_sorting_folders([])
         self._set_multi_day_session_paths(cleaned, selected_subepoch_paths=[])
         if not self.multi_day_name.text().strip() and len(cleaned) >= 2:
             first = Path(cleaned[0]).name
             last = Path(cleaned[-1]).name
             self.multi_day_name.setText(f"multiday_{first}_to_{last}")
         self.basepath.setText(cleaned[0])
+        self._accepted_basepath = self.basepath.text().strip()
+        self.chanmap_path.clear()
         existing_multiday_xml = Path(cleaned[0]).parent / self.multi_day_name.text().strip() / f"{self.multi_day_name.text().strip()}.xml"
         if existing_multiday_xml.exists():
             self.xml_path.setText(str(existing_multiday_xml))
@@ -5357,6 +5589,8 @@ class MainWindow(QMainWindow):
             )
             return
 
+        if not self._approve_recording_change():
+            return
         self._apply_settings(recovered.settings, preserve_missing_paths=True)
         self._resume_paths = (self.basepath.text(), self.local_root.text(), session_dir,
                               recovered.settings.preprocess_source_path or recovered.settings.basepath_path)
@@ -5368,14 +5602,10 @@ class MainWindow(QMainWindow):
         else:
             self._active_run_dir = None
             self._active_run_session_dir = None
-            self._persistent_log_offsets.clear()
-            self._persistent_log_announced.clear()
-            self._last_persistent_status_signature = ""
+            self._reset_persistent_progress_logs()
             self.execution_run_status.setText("No active Run")
             self.execution_run_status.setToolTip("")
-            for stage in StageName:
-                self.execution_stage_status_labels[stage.value].setText("—")
-                self.execution_stage_job_labels[stage.value].setText("—")
+            self._update_execution_progress({})
             self.force_stop.setEnabled(False)
             self._refresh_persistent_run_monitor()
             if recovered.metadata_source == "preprocess_run.yaml":
@@ -5386,6 +5616,8 @@ class MainWindow(QMainWindow):
         self._append_log(
             f"Loaded local session {session_dir}{detail}. No job was started or retried.\n"
         )
+        if recovered.run_dir is not None:
+            self.run_detail_tabs.setCurrentWidget(self.execution_progress_page)
         if recovered.metadata_source not in {"persistent_run", "preprocess_run.yaml"}:
             missing_postprocess = (
                 " Legacy preprocessSession JSON does not record postprocessing settings."
@@ -5492,9 +5724,8 @@ class MainWindow(QMainWindow):
             else self._session_dir_for_run(self._active_run_dir)
         )
         self._persistent_monitor_ticks = 0
-        self._persistent_log_offsets.clear()
-        self._persistent_log_announced.clear()
-        self._last_persistent_status_signature = ""
+        self._reset_persistent_progress_logs()
+        self._update_execution_progress({})
         self._run_monitor_timer.start()
         self._refresh_persistent_run_monitor()
 
@@ -5777,16 +6008,71 @@ class MainWindow(QMainWindow):
                 unique.append(resolved)
         return unique
 
+    def _reset_persistent_progress_logs(self) -> None:
+        self._persistent_log_offsets.clear()
+        self._persistent_log_announced.clear()
+        self._last_persistent_status_signature = ""
+        self._preprocess_stdout = None
+        self._preprocess_step_tail = b""
+        self._preprocess_steps.clear()
+
+    def _read_preprocess_steps(self, payload: bytes) -> None:
+        lines = (self._preprocess_step_tail + payload).split(b"\n")
+        tail = lines.pop()
+        self._preprocess_step_tail = tail if len(tail) <= 4096 else b" "
+        for line in lines:
+            match = re.fullmatch(rb"\[Step ([0-9]{1,9})/([0-9]{1,9})\][ \t]+(.+?)\r?", line)
+            if match is None:
+                continue
+            index, total = int(match[1]), int(match[2])
+            label = match[3].decode(errors="replace").strip()
+            if not label or not 1 <= index <= total:
+                continue
+            if self._preprocess_steps:
+                last_index = next(reversed(self._preprocess_steps))
+                if index <= last_index or total != self._preprocess_steps[last_index][0]:
+                    continue
+            self._preprocess_steps[index] = (total, label)
+
     def _tail_persistent_progress_logs(self, state: dict[str, Any]) -> None:
         max_initial_bytes = 128 * 1024
+        step_stdout = None
+        preprocess_view = (state.get("stages") or {}).get(StageName.PREPROCESS.value) or {}
+        attempt = self._selected_attempt_view(preprocess_view) or {}
+        attempt_number = int(attempt.get("attempt") or 0)
+        if (
+            self._active_run_dir is not None
+            and preprocess_view.get("enabled")
+            and attempt_number > 0
+            and not (
+                preprocess_view.get("status") == StageStatus.COMPLETED.value
+                and (attempt.get("result") or {}).get("adopted")
+            )
+        ):
+            step_stdout = (
+                self._active_run_dir / "stages" / StageName.PREPROCESS.value
+                / f"attempt-{attempt_number:03d}" / "stdout.log"
+            ).resolve()
+        if step_stdout != self._preprocess_stdout:
+            self._preprocess_stdout = step_stdout
+            self._preprocess_step_tail = b""
+            self._preprocess_steps.clear()
+
         for path in self._persistent_progress_log_paths(state):
+            parse_steps = path == step_stdout
             try:
                 size = path.stat().st_size
                 offset = self._persistent_log_offsets.get(path)
                 if offset is None:
                     offset = max(0, size - max_initial_bytes)
+                    if parse_steps and offset:
+                        # The bounded reconnect tail can start inside a line.
+                        self._preprocess_step_tail = b" "
                 elif offset > size:
                     offset = 0
+                    if parse_steps:
+                        self._preprocess_step_tail = b""
+                        self._preprocess_steps.clear()
                 with path.open("rb") as handle:
                     handle.seek(offset)
                     payload = handle.read()
@@ -5795,6 +6081,8 @@ class MainWindow(QMainWindow):
                 continue
             if not payload:
                 continue
+            if parse_steps:
+                self._read_preprocess_steps(payload)
             if path not in self._persistent_log_announced:
                 self._persistent_log_announced.add(path)
                 try:
@@ -5812,6 +6100,93 @@ class MainWindow(QMainWindow):
                 .replace("\r", "\n")
             )
             self._queue_log(text)
+
+    @staticmethod
+    def _execution_timestamp(value: Any) -> datetime | None:
+        if not isinstance(value, str):
+            return None
+        try:
+            timestamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        return timestamp if timestamp.tzinfo is not None else None
+
+    @staticmethod
+    def _execution_elapsed(start: datetime | None, end: datetime | None) -> str:
+        if start is None or end is None or end < start:
+            return "—"
+        minutes, seconds = divmod(int((end - start).total_seconds()), 60)
+        hours, minutes = divmod(minutes, 60)
+        return f"{hours:02d}:{minutes:02d}:{seconds:02d}"
+
+    def _update_execution_progress(self, state: dict[str, Any]) -> list[str]:
+        now = datetime.now(timezone.utc)
+        starts: list[datetime] = []
+        ends: list[datetime] = []
+        missing_finish = False
+        stages = state.get("stages") or {}
+        status_parts = []
+        last_step = next(reversed(self._preprocess_steps), None)
+        step_text = "No preprocessing steps observed"
+
+        for stage in StageName:
+            key = stage.value
+            stage_view = stages.get(key) or {}
+            enabled = bool(stage_view.get("enabled"))
+            attempt = (self._selected_attempt_view(stage_view) or {}) if enabled else {}
+            status = stage_view.get("status") if enabled else None
+            running = status == StageStatus.RUNNING.value
+            adopted = status == StageStatus.COMPLETED.value and bool((attempt.get("result") or {}).get("adopted"))
+            human_status = self._human_stage_status(stage_view) if state else "—"
+            if adopted:
+                human_status = "Reused"
+            status_label = self.execution_stage_status_labels[key]
+            status_label.setText(human_status)
+            status_label.setToolTip(human_status)
+            status_parts.append(f"{key}={human_status}")
+            job_ids = ", ".join(str(job["job_id"]) for job in attempt.get("jobs", []) if job.get("job_id"))
+            self.execution_stage_job_labels[key].setText(job_ids or "—")
+
+            start = self._execution_timestamp(attempt.get("started_at")) if not adopted else None
+            end = self._execution_timestamp(attempt.get("finished_at"))
+            if running and end is None:
+                end = now
+            self.execution_stage_time_labels[key].setText(self._execution_elapsed(start, end))
+            if start is not None:
+                starts.append(start)
+                if end is None or end < start:
+                    missing_finish = True
+                else:
+                    ends.append(end)
+
+            bar = self.execution_stage_progress_bars[key]
+            count, value, label = 100, 0, "—"
+            if status == StageStatus.COMPLETED.value:
+                value, label = 100, "%p%"
+            if stage is StageName.PREPROCESS and enabled:
+                if last_step is not None:
+                    total, name = self._preprocess_steps[last_step]
+                    heading = "Step" if running else "Last step"
+                    step_text = f"{heading} {last_step}/{total} · {name}"
+                    if status != StageStatus.COMPLETED.value:
+                        count, value, label = total, last_step - 1, "%p%"
+                elif running:
+                    step_text = "No recent preprocessing step in the log"
+            if running and label == "—":
+                count = 0
+            bar.setRange(0, count)
+            bar.setFormat(label)
+            bar.setValue(value)
+
+        self.execution_step_label.setText(step_text)
+        if state.get("status") in {"pending", "submitted", "running"} and starts and not missing_finish:
+            ends.append(now)
+        total_elapsed = self._execution_elapsed(
+            min(starts) if starts and not missing_finish else None,
+            max(ends) if ends else None,
+        )
+        self.execution_total_time.setText(f"Elapsed {total_elapsed}")
+        return status_parts
 
     @staticmethod
     def _persistent_state_has_active_work(state: dict[str, Any]) -> bool:
@@ -5879,14 +6254,10 @@ class MainWindow(QMainWindow):
                 return
             self._active_run_dir = None
             self._active_run_session_dir = None
-            self._persistent_log_offsets.clear()
-            self._persistent_log_announced.clear()
-            self._last_persistent_status_signature = ""
+            self._reset_persistent_progress_logs()
             self.execution_run_status.setText("No active Run for this session")
             self.execution_run_status.setToolTip("")
-            for stage in StageName:
-                self.execution_stage_status_labels[stage.value].setText("—")
-                self.execution_stage_job_labels[stage.value].setText("—")
+            self._update_execution_progress({})
             self.force_stop.setEnabled(False)
             legacy_running = (
                 self._process is not None
@@ -5971,24 +6342,14 @@ class MainWindow(QMainWindow):
         ):
             self._launch_persistent_controller(["--reconcile"], report_errors=False)
 
-        status_parts: list[str] = []
-        for stage in StageName:
-            stage_view = (state.get("stages") or {}).get(stage.value) or {}
-            human_status = self._human_stage_status(stage_view)
-            attempt = self._selected_attempt_view(stage_view) or {}
-            jobs = attempt.get("jobs") or []
-            job_ids = ", ".join(str(job.get("job_id") or "") for job in jobs)
-            self.execution_stage_status_labels[stage.value].setText(human_status)
-            self.execution_stage_job_labels[stage.value].setText(job_ids or "—")
-            status_parts.append(f"{stage.value}={human_status}")
-
+        self._tail_persistent_progress_logs(state)
+        status_parts = self._update_execution_progress(state)
         signature = f"{run_status}|{'|'.join(status_parts)}"
         if signature != self._last_persistent_status_signature:
             self._last_persistent_status_signature = signature
             self._append_log(
                 f"[Run progress] {run_status}: " + ", ".join(status_parts) + "\n"
             )
-        self._tail_persistent_progress_logs(state)
         legacy_running = (
             self._process is not None
             and self._process.state() != QProcess.ProcessState.NotRunning
@@ -6005,7 +6366,7 @@ class MainWindow(QMainWindow):
             self.local_root.text() or str(Path.cwd()),
             "MAT files (*.mat);;All files (*)",
         )
-        if path:
+        if path and self._approve_recording_change():
             self._apply_chanmap_file_to_controls(Path(path))
 
     def _browse_postprocess_dat(self) -> None:
@@ -6132,7 +6493,7 @@ class MainWindow(QMainWindow):
             self._append_behavior_warnings("Behavior sync warnings", [str(exc)])
 
     def _load_behavior_from_basepath(self) -> None:
-        self.tabs.setCurrentIndex(1)
+        self.tabs.setCurrentWidget(self.behavior_page)
         self._reset_behavior_discovery_state()
         if not self.basepath.text().strip():
             self._browse_basepath()
@@ -6666,7 +7027,10 @@ class MainWindow(QMainWindow):
             return
         try:
             config_path = Path(path)
-            self._apply_config_settings(PipelineGuiSettings.load(config_path), config_path)
+            settings = PipelineGuiSettings.load(config_path)
+            if not self._approve_recording_change():
+                return
+            self._apply_config_settings(settings, config_path)
             self._append_log(f"Loaded config: {path}\n")
         except Exception as exc:
             QMessageBox.critical(self, "Load config failed", str(exc))
@@ -6703,6 +7067,8 @@ class MainWindow(QMainWindow):
             loaded.postprocess.cell_explorer_sorting_folders = list(
                 current.postprocess.cell_explorer_sorting_folders
             )
+            if not self._approve_recording_change():
+                return
             self._apply_config_settings(loaded, DEFAULT_CONFIG_PATH)
             self._append_log(f"Loaded default config: {DEFAULT_CONFIG_PATH}\n")
         except Exception as exc:
@@ -6824,8 +7190,8 @@ class MainWindow(QMainWindow):
             highamp_ms_after=self.highamp_after.value(),
             highamp_mode=self.highamp_mode.currentText(),
             highamp_merge_intervals=self.highamp_merge_intervals.isChecked(),
-            reject_channels=sorted(self._manual_reject_channels),
-            probe_assignments=[] if self._probe_assignments_automatic else self._probe_rows_to_assignments(),
+            reject_channels=sorted(self._manual_reject_channels) if self.basepath.text().strip() == self._manual_bad_basepath else [],
+            probe_assignments=list(self._saved_probe_assignments),
             run_sorter=self.run_sorter.isChecked(),
             sorter=self.sorter.currentText(),
             sorter_partition_mode=str(self.sorter_partition_mode.currentData() or "all"),
@@ -6897,6 +7263,7 @@ class MainWindow(QMainWindow):
             postprocess=self._resource_settings_from_widgets(StageName.POSTPROCESS),
         )
         settings = PipelineGuiSettings(
+            lfp_detection_targets=[role for role, field in self.lfp_detection_targets.items() if field.isChecked()],
             basepath=self.basepath.text().strip(),
             local_root=self.local_root.text().strip(),
             xml_path=self.xml_path.text().strip(),
@@ -6917,8 +7284,13 @@ class MainWindow(QMainWindow):
             _, _, output, original = self._resume_paths
             settings.existing_session_dir = str(output)
             settings.source_basepath = str(original or "")
-        elif self.tabs.currentIndex() != 1:
+        elif not self._behavior_active():
             resolve_existing_session_settings(settings)
+        viewer = self._viewer_for_settings(settings)
+        if (viewer is not None and viewer.recording.pipeline_channel_ids is not None
+                and self._viewer_metadata_matches(settings, viewer)):
+            inactive = set(settings.preprocess.reject_channels) - set(viewer.recording.pipeline_channel_ids)
+            settings.preprocess.reject_channels = sorted(inactive | viewer.recording.pipeline_bad_from_viewer(viewer.tags["Bad"]))
         return settings
 
     def _apply_config_settings(
@@ -6945,6 +7317,9 @@ class MainWindow(QMainWindow):
         self._refresh_suspended = True
         try:
             self.basepath.setText(settings.basepath)
+            self._accepted_basepath = self.basepath.text().strip()
+            for role, checkbox in self.lfp_detection_targets.items():
+                checkbox.setChecked(role in settings.lfp_detection_targets)
             self.local_root.setText(settings.local_root or str(settings.local_root_path))
             xml_text = settings.xml_path.strip()
             if (
@@ -7006,13 +7381,14 @@ class MainWindow(QMainWindow):
             self.highamp_merge_intervals.setChecked(p.highamp_merge_intervals)
             self.reject_channels.setText(", ".join(str(v) for v in p.reject_channels))
             self._manual_reject_channels = set(p.reject_channels)
+            self._manual_bad_basepath = self.basepath.text().strip()
+            self._manual_bad_ids = None
+            self._manual_bad_signal_columns = None
             self._xml_skipped_channels = set()
             self._xml_controls_key = None
             self._map_bad_channels.clear()
             self._last_chanmap_preview_key = None
-            self._probe_assignments_automatic = not bool(p.probe_assignments)
-            self._render_probe_assignments(p.probe_assignments)
-            self._chanmap_controls_dirty = False
+            self._saved_probe_assignments = list(p.probe_assignments)
             self.run_sorter.setChecked(p.run_sorter and (p.sorter or "disabled") != "disabled")
             self.sorter.setCurrentText(p.sorter or "disabled")
             partition_index = self.sorter_partition_mode.findData(getattr(p, "sorter_partition_mode", "all"))
@@ -7098,16 +7474,19 @@ class MainWindow(QMainWindow):
 
     def _refresh_preview(self) -> None:
         try:
-            current_tab = self.tabs.currentIndex()
-            if current_tab != 1:
-                self._sync_xml_controls()
+            behavior_active = self._behavior_active()
+            ephys_active = self.tabs.currentWidget() is self.ephys_page
+            if self.basepath.hasFocus() and self.basepath.isModified():
+                return
             settings = self._collect_settings()
-            if hasattr(self, "monitor_stack"):
-                self.monitor_stack.setCurrentIndex(1 if current_tab == 1 else 0)
-            ephys_tab = self.ephys_tabs.currentIndex() if hasattr(self, "ephys_tabs") else 0
-            mode: RunMode = "postprocess" if current_tab == 0 and ephys_tab == 1 else "preprocess"
+            if not behavior_active:
+                if not self._refresh_recording_preview(settings):
+                    return
+                self._sync_xml_controls()
+                settings = self._collect_settings()
+            mode: RunMode = "postprocess" if self._postprocess_active() else "preprocess"
             try:
-                checks = [] if current_tab == 1 else run_preflight(settings, mode)
+                checks = run_preflight(settings, mode) if ephys_active else []
             except Exception as exc:
                 checks = [CheckResult("Preflight", "warn", str(exc))]
             behavior_output = (
@@ -7124,9 +7503,9 @@ class MainWindow(QMainWindow):
                 f"Basename: {settings.basename or '-'}",
                 f"Local output: {settings.local_output_dir or '-'}",
                 f"chanMap: {self._preview_chanmap_path(settings) or settings.resolved_chanmap_path() or '-'}"
-                if current_tab != 1 else "Timing: " + self._behavior_sync_label(settings.behavior.camera_sync_selection),
+                if not behavior_active else "Timing: " + self._behavior_sync_label(settings.behavior.camera_sync_selection),
                 f"Behavior output: {behavior_output or '-'}",
-                f"Active workflow: {'Behavior' if current_tab == 1 else 'Ephys ' + mode}",
+                f"Active workflow: {'Behavior' if behavior_active else 'Ephys ' + mode if ephys_active else 'LFP Analysis'}",
             ]
             if settings.multi_day_enabled:
                 selected_count = len(settings.multi_day_selected_subepoch_paths)
@@ -7136,7 +7515,7 @@ class MainWindow(QMainWindow):
                     if selected_count
                     else "Multi-day subepochs: all discovered",
                 )
-            if current_tab == 1:
+            if behavior_active:
                 lines.extend(
                     [
                         "",
@@ -7147,11 +7526,11 @@ class MainWindow(QMainWindow):
                         f"[OK] Export target: basepath",
                     ]
                 )
-            else:
+            elif ephys_active:
                 lines.extend(["", "Ephys preflight:"])
                 lines.extend(self._format_checks(checks))
             self._settings_preview_text = "\n".join(lines)
-            if current_tab == 1:
+            if behavior_active:
                 return
             if not self._load_settings_chanmap_preview(settings):
                 if self._chanmap_preview_error:
@@ -7177,113 +7556,6 @@ class MainWindow(QMainWindow):
     def _format_checks(self, checks: list[CheckResult]) -> list[str]:
         prefix = {"ok": "[OK]", "warn": "[WARN]", "error": "[ERROR]"}
         return [f"{prefix.get(c.status, '[?]')} {c.label}: {c.detail}" for c in checks]
-
-    def _prepare_chanmap_with_claim(self, **kwargs):
-        from src.execution.session import acquire_manual_session_claim, release_manual_session_claim
-
-        directory = Path(kwargs["local_output_dir"])
-        token = acquire_manual_session_claim(session_dir=directory, owner="channel map preparation")
-        try:
-            return prepare_chanmap(**kwargs)
-        finally:
-            release_manual_session_claim(session_dir=directory, token=token)
-
-    def _generate_chanmap(self) -> None:
-        try:
-            settings = self._collect_settings()
-            if settings.basepath_path is None:
-                raise ValueError("basepath is required.")
-            if has_wildx_np_marker(settings.basepath_path):
-                recordings = session_recordings(discover_subsessions(
-                    settings.basepath_path, sort_files=True, alt_sort=None, ignore_folders=[],
-                    subsession_order=settings.subsession_order))
-                xml_path, chanmap_path = prepare_session_metadata(
-                    recordings, output_dir=settings.local_output_dir, basename=settings.basename,
-                    reject_channels=settings.preprocess.reject_channels, overwrite=True,
-                    source_basepath=settings.basepath_path, lfp_fs=settings.preprocess.lfp_fs,
-                    probe_assignments=settings.preprocess.probe_assignments)
-                self.xml_path.setText(str(xml_path))
-                self.chanmap_path.setText(str(chanmap_path))
-                connected = np.asarray(channel_map_data(recordings[0])["connected"]).reshape(-1)
-                self._append_log(f"Generated WILDX NP chanMap: {chanmap_path}\n"
-                                 f"Inactive binary columns: {np.flatnonzero(~connected).tolist()}\n")
-                self._load_chanmap_preview(chanmap_path)
-                self._refresh_preview()
-                return
-            xml_path = settings.resolved_xml_path()
-            if xml_path is None or not xml_path.exists():
-                self._warn_missing_xml_for_settings(settings, context="generate-chanmap")
-                return
-            basepath, basename, local_output_dir, _xml_path = select_paths_with_gui(
-                use_gui=False,
-                manual_basepath=settings.basepath_path,
-                local_root=settings.local_root_path,
-                manual_xml_path=xml_path,
-            )
-            chanmap_path, bad_channels = self._prepare_chanmap_with_claim(
-                basepath=basepath,
-                basename=basename,
-                local_output_dir=local_output_dir,
-                probe_assignments=settings.preprocess.probe_assignments,
-                reject_channels=settings.preprocess.reject_channels,
-                xml_path=_xml_path,
-            )
-            self.chanmap_path.setText(str(chanmap_path))
-            self._refresh_suspended = True
-            try:
-                self.reject_channels.setText(", ".join(str(v) for v in bad_channels))
-            finally:
-                self._refresh_suspended = False
-            self._load_chanmap_preview(chanmap_path)
-            self._append_log(f"Generated chanMap: {chanmap_path}\nBad channels: {bad_channels}\n")
-            self._refresh_preview()
-        except Exception as exc:
-            QMessageBox.critical(self, "Generate chanMap failed", str(exc))
-
-    def _ensure_current_chanmap_for_run(self, settings: PipelineGuiSettings) -> PipelineGuiSettings:
-        if settings.basepath_path is None:
-            return settings
-        basepath = settings.preprocess_source_path or settings.basepath_path
-        if basepath is not None and has_wildx_np_marker(basepath):
-            # The worker creates XML/chanMap from the applied sites. The generic
-            # XML layout generator must not replace a recorded NP mapping.
-            self._current_chanmap_data(settings)
-            return settings
-        xml_path = settings.resolved_xml_path()
-        if xml_path is None or not xml_path.exists():
-            return settings
-        basename = settings.basename
-        local_output_dir = settings.local_output_dir
-        if basepath is None or local_output_dir is None:
-            raise ValueError("Cannot resolve raw source and processed-session output paths")
-        selected_map = settings.resolved_chanmap_path()
-        if selected_map is not None and not selected_map.is_file():
-            if settings.chanmap_path.strip():
-                raise FileNotFoundError(f"Selected chanMap does not exist: {selected_map}")
-            selected_map = None
-        chanmap_path, bad_channels = self._prepare_chanmap_with_claim(
-            basepath=basepath,
-            basename=basename,
-            local_output_dir=local_output_dir,
-            probe_assignments=settings.preprocess.probe_assignments,
-            reject_channels=settings.preprocess.reject_channels,
-            xml_path=xml_path,
-            source_chanmap_path=selected_map,
-            overwrite=settings.preprocess.overwrite,
-        )
-        settings.chanmap_path = str(chanmap_path)
-        settings.preprocess.reject_channels = list(bad_channels)
-        self._refresh_suspended = True
-        try:
-            self.reject_channels.setText(", ".join(str(v) for v in bad_channels))
-        finally:
-            self._refresh_suspended = False
-        self.chanmap_path.setText(str(chanmap_path))
-        self._chanmap_controls_dirty = False
-        self._last_chanmap_preview_key = None
-        self._load_chanmap_preview(chanmap_path)
-        self._append_log(f"Prepared chanMap for run: {chanmap_path}\nBad channels: {bad_channels}\n")
-        return settings
 
     def _default_move_storage_dir_from_widgets(self) -> Path | None:
         basepath_text = self.basepath.text().strip()
@@ -7332,6 +7604,29 @@ class MainWindow(QMainWindow):
         except Exception as exc:
             QMessageBox.critical(self, "Select storage failed", str(exc))
 
+    def _viewer_blocks_output_changes(self, *targets: Path) -> bool:
+        viewer = self._lfp_viewer
+        if viewer is None or not viewer.has_unsaved_assignments():
+            return False
+        recording = viewer.recording
+        watched_paths = (*recording.source_paths, recording.session_path, recording.xml_path, recording.map_path)
+        for target in targets:
+            for watched in watched_paths:
+                if watched is None:
+                    continue
+                try:
+                    require_separate_paths(target, watched)
+                except ValueError:
+                    action = ("Use Reload to discard the temporary roles before continuing."
+                              if recording.session_path is None else
+                              "Save the assignments or use Reload to discard them before continuing.")
+                    QMessageBox.warning(
+                        self, "Unsaved channel assignments",
+                        "This operation would replace or remove files used by the Signal Viewer. " + action,
+                    )
+                    return True
+        return False
+
     def _move_outputs_to_storage(self) -> None:
         if self._process is not None and self._process.state() != QProcess.ProcessState.NotRunning:
             QMessageBox.warning(self, "Run active", "Cannot move outputs while a pipeline job is running.")
@@ -7366,6 +7661,9 @@ class MainWindow(QMainWindow):
             inventory_text = "Inventory will be resolved during staged transfer."
             preview_root = source_dir or settings.local_output_dir
             preview_basename = source_basename or settings.basename
+            if (preview_root is not None and self.move_clean_local.isChecked()
+                    and self._viewer_blocks_output_changes(Path(preview_root))):
+                return
             if preview_root is not None and Path(preview_root).is_dir():
                 destination_path = Path(destination).expanduser().resolve() if destination else None
                 session_xml_name = f"{preview_basename}.xml"
@@ -7394,6 +7692,9 @@ class MainWindow(QMainWindow):
                         )
                     )
                     (retained if keep_local else selected).append(item)
+                if (destination_path is not None and self.move_overwrite.isChecked()
+                        and self._viewer_blocks_output_changes(*(destination_path / item.name for item in selected))):
+                    return
                 total_bytes = sum(
                     p.stat().st_size if p.is_file() else sum(q.stat().st_size for q in p.rglob("*") if q.is_file())
                     for p in selected
@@ -7560,31 +7861,96 @@ class MainWindow(QMainWindow):
             )
         return matlab_cmd
 
-    def _resolve_cell_explorer_sorting_dir(self, settings: PipelineGuiSettings) -> Path:
-        manual_text = self.manual_sorting_folder.text().strip()
-        sorting_folder = Path(manual_text).expanduser() if manual_text else settings.postprocess_sorting_folder()
-        if sorting_folder is None:
-            raise FileNotFoundError(
-                "No sorting folder could be resolved. Run sorting/postprocess first or set Postprocess target > sorting folder."
-            )
-        return self._resolve_phy_params_path(sorting_folder, prefer_postprocessed=True).parent
-
-    def _resolve_cell_explorer_sorting_dirs(self, settings: PipelineGuiSettings) -> list[Path]:
+    def _resolve_cell_explorer_sorting_dirs(self) -> list[Path]:
         if not self._cell_explorer_sorting_folders:
             raise ValueError(
-                "No CellExplore folders registered. Use Select folders and check at least one folder first."
+                "No CellExplorer results registered. Use Select results, check one or more results and register them."
             )
         folders: list[Path] = []
-        seen: set[str] = set()
+        seen: set[Path] = set()
+        groups: set[str] = set()
         for folder_text in self._cell_explorer_sorting_folders:
             folder = Path(folder_text).expanduser()
-            resolved = self._resolve_phy_params_path(folder, prefer_postprocessed=True).parent
-            key = str(resolved.resolve())
-            if key in seen:
+            params = phy_params_path(folder)
+            if not params.is_file():
+                raise FileNotFoundError(
+                    f"No params.py in the registered result {folder} or its sorter_output. "
+                    "Use Select results to register the exact original or _spi result."
+                )
+            resolved = params.parent.resolve()
+            if resolved in seen:
                 continue
+            group = CellExploreFolderTable._default_group_key(resolved)
+            if group in groups:
+                raise ValueError(
+                    f"Both the original and _spi result are registered for {group}. "
+                    "Use Select results to register only one."
+                )
             folders.append(resolved)
-            seen.add(key)
+            seen.add(resolved)
+            groups.add(group)
         return folders
+
+    def _confirm_cell_explorer_session(
+        self, sorting_dirs: list[Path], basepath: Path, source_basepath: Path,
+    ) -> bool:
+        roots = {basepath.resolve(), source_basepath.resolve()}
+        names = {root.name.casefold() for root in roots}
+        unverified: dict[Path, str] = {}
+        for folder in sorting_dirs:
+            try:
+                dat = resolve_phy_dat_path(folder)
+            except (OSError, SyntaxError, ValueError) as exc:
+                dat = None
+                unverified[folder] = f"DAT could not be resolved: {exc}"
+            reference = f"DAT: {dat}" if dat is not None else "No usable DAT reference in params.py"
+            parents = dat.parents if dat is not None else (folder, *folder.parents)
+            for parent in parents:
+                if parent in roots:
+                    break
+                name = parent.name
+                if not name:
+                    continue
+                has_session = (parent / f"{name}.session.mat").is_file()
+                has_recording = (parent / f"{name}.dat").is_file() and any(
+                    (parent / marker).is_file()
+                    for marker in (f"{name}.xml", "preprocess_run.yaml", "sorter_partition_manifest.json")
+                )
+                if not (has_session or has_recording):
+                    continue
+                if name.casefold() in names:
+                    # A separately located session with the same name could be a copy.
+                    unverified.setdefault(folder, reference)
+                    break
+                raise ValueError(
+                    f"CellExplorer result {folder} refers to another session ({parent}).\n"
+                    f"{reference}\n"
+                    f"Current session: {basepath}\n"
+                    "Use Select results to remove it before running CellExplorer."
+                )
+            else:
+                unverified.setdefault(folder, reference)
+
+        if not unverified:
+            return True
+        confirmation = QMessageBox(self)
+        confirmation.setIcon(QMessageBox.Icon.Warning)
+        confirmation.setWindowTitle("Confirm CellExplorer session")
+        confirmation.setTextFormat(Qt.TextFormat.PlainText)
+        confirmation.setText("Confirm that the listed sorting results belong to the current session.")
+        result_names = "\n".join(
+            str(folder.parent.name if folder.name == "sorter_output" else folder.name)
+            for folder in unverified
+        )
+        confirmation.setInformativeText(
+            f"Session: {basepath}\nWaveform source: {source_basepath}\n\n"
+            f"Results requiring confirmation:\n{result_names}"
+        )
+        confirmation.setDetailedText("\n\n".join(f"{folder}\n  {reason}" for folder, reason in unverified.items()))
+        confirmation.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
+        confirmation.setDefaultButton(QMessageBox.StandardButton.No)
+        confirmation.button(QMessageBox.StandardButton.Yes).setText("Run these results")
+        return confirmation.exec() == QMessageBox.StandardButton.Yes
 
     @staticmethod
     def _matlab_string(value: Path | str) -> str:
@@ -7644,7 +8010,7 @@ class MainWindow(QMainWindow):
             self.launch_cell_explorer.setEnabled(True)
         QMessageBox.critical(
             self,
-            "Run CellExplore postprocess failed",
+            "CellExplorer failed",
             f"MATLAB process failed to start: {error.name}",
         )
 
@@ -7676,7 +8042,7 @@ class MainWindow(QMainWindow):
 
     def _launch_cell_explorer(self) -> None:
         if self._process is not None and self._process.state() != QProcess.ProcessState.NotRunning:
-            QMessageBox.warning(self, "Run active", "Cannot run CellExplore postprocess while a pipeline job is running.")
+            QMessageBox.warning(self, "Run active", "Cannot run CellExplorer while a pipeline job is running.")
             return
         if self._phy_is_running():
             QMessageBox.warning(self, "Phy active", "Close Phy before launching CellExplorer.")
@@ -7701,7 +8067,9 @@ class MainWindow(QMainWindow):
             wrapper_path = MATLAB_SUPPORT_ROOT / "run_cell_explorer_processing.m"
             if not wrapper_path.exists():
                 raise FileNotFoundError(f"CellExplorer MATLAB wrapper not found: {wrapper_path}")
-            sorting_dirs = self._resolve_cell_explorer_sorting_dirs(settings)
+            sorting_dirs = self._resolve_cell_explorer_sorting_dirs()
+            if not self._confirm_cell_explorer_session(sorting_dirs, basepath, source_basepath):
+                return
             matlab_program = self._resolve_matlab_program(settings)
             from src.execution.session import acquire_manual_session_claim
 
@@ -7739,13 +8107,13 @@ class MainWindow(QMainWindow):
                 "exit(0); "
                 "catch ME, disp(getReport(ME, 'extended', 'hyperlinks', 'off')); exit(1); end"
             )
-            self._append_log("\n=== Running CellExplore postprocess ===\n")
+            self._append_log("\n=== Running CellExplorer ===\n")
             self._append_log(f"MATLAB: {matlab_program}\n")
             self._append_log(f"Working directory: {basepath}\n")
             self._append_log(f"Waveform source basepath: {source_basepath}\n")
             self._append_log(f"CellExplorer root: {VENDORED_CELLEXPLORER_ROOT}\n")
             self._append_log(
-                f"CellExplore sorter mode: {'multi-sorter' if len(sorting_dirs) > 1 else 'single-sorter'}\n"
+                f"CellExplorer sorter mode: {'multi-sorter' if len(sorting_dirs) > 1 else 'single-sorter'}\n"
             )
             self._append_log(
                 "Sorting folders:\n" + "".join(f"  - {path}\n" for path in sorting_dirs)
@@ -7784,9 +8152,10 @@ class MainWindow(QMainWindow):
                 except Exception:
                     self._terminate_cell_explorer_process()
                     raise
+                self.run_detail_tabs.setCurrentWidget(self.execution_log_page)
         except Exception as exc:
             self._release_cell_explorer_session_claim()
-            QMessageBox.critical(self, "Run CellExplore postprocess failed", str(exc))
+            QMessageBox.critical(self, "CellExplorer failed", str(exc))
 
     def _format_seconds(self, total_seconds: float) -> str:
         total_seconds = max(0.0, float(total_seconds))
@@ -7915,7 +8284,7 @@ class MainWindow(QMainWindow):
             self.run_phy.setEnabled(True)
             if not self._cell_explorer_is_running():
                 self.launch_cell_explorer.setEnabled(True)
-        QMessageBox.critical(self, "Run phy failed", f"Phy process failed to start: {error.name}")
+        QMessageBox.critical(self, "Open Phy failed", f"Phy process failed to start: {error.name}")
 
     def _run_phy(self) -> None:
         if self._process is not None and self._process.state() != QProcess.ProcessState.NotRunning:
@@ -7934,7 +8303,7 @@ class MainWindow(QMainWindow):
             sorting_folder = Path(manual_text).expanduser() if manual_text else settings.postprocess_sorting_folder()
             if sorting_folder is None:
                 raise FileNotFoundError(
-                    "No sorting folder could be resolved. Run postprocess first or choose a Manual Curation folder."
+                    "No sorting folder could be resolved. Run postprocess first or use Choose result under Phy."
                 )
             params_path = self._resolve_phy_params_path(
                 sorting_folder,
@@ -7983,9 +8352,10 @@ class MainWindow(QMainWindow):
             QTimer.singleShot(3000, lambda: self._append_phy_curation_status(force=True))
             QTimer.singleShot(3000, lambda path=working_dir / "phy.log": self._append_phy_log_summary(path))
             self._phy_status_timer.start()
+            self.run_detail_tabs.setCurrentWidget(self.execution_log_page)
         except Exception as exc:
             self._release_phy_session_claim()
-            QMessageBox.critical(self, "Run phy failed", str(exc))
+            QMessageBox.critical(self, "Open Phy failed", str(exc))
 
     def _force_stop_process(self) -> None:
         if self._process is None or self._process.state() == QProcess.ProcessState.NotRunning:
@@ -8071,6 +8441,8 @@ class MainWindow(QMainWindow):
         return True
 
     def _start_run(self, mode: RunMode) -> None:
+        if self.tabs.currentWidget() is not self.ephys_page:
+            return
         if self._process is not None and self._process.state() != QProcess.ProcessState.NotRunning:
             QMessageBox.warning(self, "Run already active", "A pipeline job is already running.")
             return
@@ -8079,6 +8451,43 @@ class MainWindow(QMainWindow):
         except Exception as exc:
             QMessageBox.critical(self, "Invalid settings", str(exc))
             return
+
+        viewer = self._viewer_for_settings(settings)
+        if viewer is not None and mode in {"all", "preprocess", "postprocess", "noise_label"}:
+            recording = viewer.recording
+            issue = recording.channel_mapping_issue
+            if not self._viewer_metadata_matches(settings, viewer):
+                issue = "The recording metadata changed. Reload the Basepath preview before running."
+            elif recording.nonidentity_channels and (
+                set(settings.preprocess.reject_channels) - set(recording.pipeline_channel_ids or ())
+            ):
+                issue = "Some Bad channels are outside the verified chanMap numbering."
+            if issue:
+                QMessageBox.warning(self, "Channel metadata unresolved", issue)
+                return
+
+        if mode in {"all", "preprocess"} and not settings.multi_day_enabled:
+            source = settings.preprocess_source_path or settings.basepath_path
+            if source is not None and not has_wildx_np_marker(source):
+                loaded_map = self._preprocess_chanmap_path(settings)
+                if loaded_map is None or not loaded_map.is_file():
+                    QMessageBox.warning(self, "chanMap required", "Load the recorded chanMap.mat before preprocessing.")
+                    return
+                settings.chanmap_path = str(loaded_map)
+        output_dir = settings.local_output_dir
+        if mode in {"all", "preprocess"} and settings.preprocess.overwrite and output_dir is not None:
+            try:
+                if self._viewer_blocks_output_changes(
+                    output_dir / f"{settings.basename}.dat",
+                    output_dir / f"{settings.basename}.lfp",
+                    output_dir / f"{settings.basename}.session.mat",
+                    output_dir / f"{settings.basename}.xml",
+                    output_dir / "chanMap.mat",
+                ):
+                    return
+            except OSError as exc:
+                QMessageBox.warning(self, "Cannot verify output paths", str(exc))
+                return
 
         checks = run_preflight(settings, mode)
         blocking = [c for c in checks if c.status == "error"]
@@ -8222,8 +8631,7 @@ class MainWindow(QMainWindow):
             f"Resolved backend: {resolved.value}\n"
             "The GUI may be closed without cancelling this Run.\n"
         )
-        self.tabs.setCurrentIndex(0)
-        self.ephys_tabs.setCurrentIndex(self._ephys_run_tab_index)
+        self.run_detail_tabs.setCurrentWidget(self.execution_progress_page)
         QTimer.singleShot(750, self._refresh_persistent_run_monitor)
 
     def _read_process_stdout(self) -> None:
@@ -8434,9 +8842,13 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event: Any) -> None:
         if self._process is not None and self._process.state() != QProcess.ProcessState.NotRunning:
             if self._force_stop_requested:
+                if self._lfp_viewer is not None and not self._lfp_viewer.approve_discard():
+                    event.ignore()
+                    return
                 self._send_signal_to_process_tree(signal.SIGKILL)
                 self._process.kill()
                 self._append_log("\n=== Closing GUI after force stop request ===\n")
+                self._remove_lfp_viewer()
                 super().closeEvent(event)
                 return
             QMessageBox.warning(
@@ -8454,7 +8866,8 @@ class MainWindow(QMainWindow):
             )
             event.ignore()
             return
-        if self._cell_explorer_is_running():
+        cell_explorer_running = self._cell_explorer_is_running()
+        if cell_explorer_running:
             dialog = QMessageBox(self)
             dialog.setIcon(QMessageBox.Icon.Warning)
             dialog.setWindowTitle("CellExplorer active")
@@ -8466,8 +8879,13 @@ class MainWindow(QMainWindow):
             if dialog.clickedButton() is not terminate_button:
                 event.ignore()
                 return
+        if self._lfp_viewer is not None and not self._lfp_viewer.approve_discard():
+            event.ignore()
+            return
+        if cell_explorer_running:
             self._terminate_cell_explorer_process()
             self._append_log("\n=== Terminated CellExplorer MATLAB process while closing GUI ===\n")
+        self._remove_lfp_viewer()
         super().closeEvent(event)
 
     def _set_running(self, running: bool) -> None:
