@@ -631,6 +631,11 @@ def run_preprocess_session(
     _step("Make session metafile context")
     basepath, basename = resolve_basepath_and_basename(config.basepath)
     output_dir = resolve_local_output_dir(basepath, basename, config)
+    # Persistent workers carry their own inventory. Direct runs publish the
+    # same evidence via the legacy manifest.
+    from .transfer import reusable_dat_files
+
+    reused_dat = reusable_dat_files(output_dir, basename, config.overwrite) if config.save_manifest_json else None
     # NP receipts determine the actual stream width/rate before XML is read.
     np_paths = None
     np_recordings = []
@@ -1485,6 +1490,7 @@ def run_preprocess_session(
         result=result,
         output_dir=output_dir,
         script_path=Path(__file__).resolve(),
+        reused_dat=reused_dat,
     )
     _make_tree_world_rw(output_dir)
     return result

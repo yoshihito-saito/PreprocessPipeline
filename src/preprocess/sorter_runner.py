@@ -1842,6 +1842,19 @@ def execute_sorting_job(
     )
     from .disk_space import require_disk_space, sorting_space_components
 
+    from .paths import check_phy_output, preserve_output, reject_links, require_separate_paths
+
+    for source in (dat_path, xml_path, chanmap_mat_path, config_path):
+        if source is not None:
+            require_separate_paths(output_folder, source)
+    reject_links(output_folder)
+    previous = None
+    if Path(output_folder).exists():
+        if not remove_existing_folder:
+            raise FileExistsError(f"Existing sorter output retained: {output_folder}")
+        check_phy_output(Path(output_folder))
+        previous = Path(output_folder).stat()
+
     # Reject insufficient space before resolving MATLAB or creating sorter logs.
     # KS4 uses its configured file-lifecycle estimate after parameter resolution.
     if sorter_input != "kilosort4":
@@ -2035,12 +2048,18 @@ def execute_sorting_job(
         "folder": output_folder,
         "verbose": bool(sorter_verbose),
         "with_output": True,
-        "remove_existing_folder": remove_existing_folder,
         **params,
+        # Even a late collision must never authorize recursive removal.
+        "remove_existing_folder": False,
     }
     if docker_image:
         run_kwargs["docker_image"] = docker_image
 
+    if previous is not None:
+        check_phy_output(output_folder)
+        if not os.path.samestat(previous, output_folder.stat()):
+            raise ValueError(f"Sorter output changed during preparation: {output_folder}")
+        print(f"Preserved previous sorter output at {preserve_output(output_folder)}")
     print(f"Running sorter={sorter_name} -> {output_folder}")
     try:
         chanmap_override_path = (

@@ -8,6 +8,10 @@ from scipy.io import savemat
 from .io import atomic_save_figure, atomic_savemat, atomic_write_path, validate_mat_output
 
 
+ANALOG_FIGURE = Path("pulses/analogPulsesDetection.png")
+DIGITAL_FIGURE = Path("Pulses/digitalIn.png")
+
+
 ANALOG_BEHAVIOR_DEFAULT_FS = 1250.0
 ANALOG_PULSE_PERIOD_LAG_SEC = 20.0
 DIGITAL_PERIOD_LAG_SEC = 5.0
@@ -590,9 +594,8 @@ def _save_analog_plot(
     *, overwrite: bool,
     openephys_adc_epochs: list[tuple[int, int, list[float]]] | None = None,
 ) -> None:
-    out_dir = output_dir / "pulses"
-    out_dir.mkdir(parents=True, exist_ok=True)
-    out_path = out_dir / "analogPulsesDetection.png"
+    out_path = output_dir / ANALOG_FIGURE
+    out_path.parent.mkdir(parents=True, exist_ok=True)
     if out_path.exists() and not overwrite:
         if out_path.is_file() and out_path.stat().st_size > 0:
             return
@@ -628,9 +631,8 @@ def _save_analog_plot(
 
 
 def _save_digital_plot(output_dir: Path, digital_in: dict[str, Any], *, overwrite: bool) -> None:
-    out_dir = output_dir / "Pulses"
-    out_dir.mkdir(parents=True, exist_ok=True)
-    out_path = out_dir / "digitalIn.png"
+    out_path = output_dir / DIGITAL_FIGURE
+    out_path.parent.mkdir(parents=True, exist_ok=True)
     if out_path.exists() and not overwrite:
         if out_path.is_file() and out_path.stat().st_size > 0:
             return

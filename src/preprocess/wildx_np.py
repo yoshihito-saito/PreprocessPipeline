@@ -498,8 +498,13 @@ def _host_timing(recording: WildxNpRecording) -> dict:
 
 
 def ensure_separate_output(output_dir: Path, source_basepath: Path) -> None:
-    if Path(output_dir).resolve().is_relative_to(Path(source_basepath).resolve()):
-        raise ValueError("WILD-NP outputs must be outside the selected raw recording directory")
+    from .paths import reject_links, require_separate_paths
+
+    reject_links(output_dir)
+    try:
+        require_separate_paths(output_dir, source_basepath)
+    except ValueError as exc:
+        raise ValueError(f"Outputs must be outside the selected raw recording directory: {exc}") from exc
 
 
 def _recorded_lfp_metadata(recordings: list[WildxNpRecording], lfp_fs: float) -> dict:

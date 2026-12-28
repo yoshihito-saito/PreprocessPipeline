@@ -7,7 +7,6 @@ import json
 import os
 from pathlib import Path
 import re
-import shutil
 from typing import Any
 import uuid
 import xml.etree.ElementTree as ET
@@ -406,12 +405,14 @@ def _inventory_entry(path: Path, role: str) -> dict[str, str]:
     return {"path": str(path.expanduser().resolve()), "role": role}
 
 
-def preprocess_output_inventory(result: Any, config: Any) -> dict[str, Any]:
+def preprocess_output_inventory(result: Any, config: Any, *, reused_dat=None) -> dict[str, Any]:
     """Return every preprocess product requested by this immutable config.
 
     The inventory is intentionally path-oriented: it is both the completion
     checkpoint and the evidence that a later Run must revalidate before reuse.
     """
+    from src.preprocess.transfer import dat_evidence
+
     output_dir = Path(result.local_output_dir)
     basename = str(result.basename)
     entries: list[dict[str, Any]] = []
@@ -531,6 +532,7 @@ def preprocess_output_inventory(result: Any, config: Any) -> dict[str, Any]:
             "n_channels": int(result.n_channels),
             "dtype": str(getattr(config, "dtype", "int16")),
             "dat_frames": int(sum(int(value) for value in result.subsession_sample_counts)),
+            "dat_evidence": dat_evidence(result, save_raw=getattr(config, "save_raw", False), reused=reused_dat),
             # LFP is resampled, so its frame count is not the raw-data count;
             # it must still consist of complete channel frames.
             "lfp_n_channels": int(result.n_channels),
@@ -849,7 +851,11 @@ def _preprocess_contract_identity(store: RunStore, session_dir: Path) -> dict[st
     }
 
 
-def _known_preprocess_outputs(session_dir: Path, basename: str) -> list[Path]:
+def preprocess_products(session_dir: Path, basename: str) -> set[Path]:
+    """Canonical files, never their containing folders."""
+    from src.preprocess.events import ANALOG_FIGURE, DIGITAL_FIGURE
+    from src.preprocess.state_scoring import _expected_state_score_outputs
+
     names = (
         f"{basename}.dat", f"{basename}.lfp", f"{basename}.session.mat",
         "wildx_np_metadata.json", f"{basename}.lfp_metadata.json",
@@ -869,21 +875,27 @@ def _known_preprocess_outputs(session_dir: Path, basename: str) -> list[Path]:
             f"{basename}.pulses.events.mat",
             f"{basename}.artifactTTL.events.mat",
             f"{basename}.artifactHigh.events.mat",
-            f"{basename}.EMGFromLFP.LFP.mat",
-            f"{basename}.SleepScoreLFP.LFP.mat",
-            f"{basename}.SleepState.states.mat",
-            f"{basename}.SleepStateEpisodes.states.mat",
         )
     )
+    *_, state = _expected_state_score_outputs(basepath=session_dir, basename=basename, save_lfp_mat=True)
+    paths.extend(state)
+    paths.extend((session_dir / ANALOG_FIGURE, session_dir / DIGITAL_FIGURE))
     paths.extend(session_dir.glob("*DigitalIn.events.mat"))
     paths.extend(session_dir.glob("*.dat.layout.json"))
-    for directory in ("StateScoreFigures", "pulses", "Pulses"):
-        path = session_dir / directory
-        if path.exists():
-            paths.append(path)
-    # A path may match both an explicit name and a glob.  Sorting largest
-    # paths first prevents moving a child after its parent directory.
-    unique = {path.resolve() for path in paths if path.exists()}
+    return set(paths)
+
+
+def _known_preprocess_outputs(session_dir: Path, basename: str) -> list[Path]:
+    paths = preprocess_products(session_dir, basename)
+    from src.preprocess.paths import reject_links
+
+    for path in paths:
+        if not path.is_relative_to(session_dir) or ".." in path.parts:
+            raise ValueError(f"Output outside session: {path}")
+        reject_links(path)
+        if path.exists() and not path.is_file():
+            raise FileExistsError(f"Expected an output file, preserving {path}")
+    unique = {path for path in paths if path.exists()}
     return sorted(unique, key=lambda path: (len(path.parts), str(path)), reverse=True)
 
 
@@ -945,7 +957,14 @@ def prepare_preprocess_output_contract(
     store: RunStore, settings: Any, *, overwrite: bool
 ) -> Path:
     """Commit or verify the pre-mutation authority for canonical preprocess outputs."""
+    from src.preprocess.paths import reject_links, require_separate_paths
+
     session_dir = session_output_dir(settings)
+    for original in (settings.preprocess_source_path, *map(Path, settings.multi_day_session_paths)):
+        if original is not None:
+            require_separate_paths(session_dir, original)
+    reject_links(session_dir / _PREPROCESS_CONTRACT_NAME)
+    reject_links(session_dir / ".preprocess-output-backups")
     session_dir.mkdir(parents=True, exist_ok=True)
     identity = _preprocess_contract_identity(store, session_dir)
     contract_path = session_dir / _PREPROCESS_CONTRACT_NAME
@@ -958,17 +977,21 @@ def prepare_preprocess_output_contract(
         except (OSError, ValueError, json.JSONDecodeError) as exc:
             if not overwrite:
                 raise RuntimeError(f"Invalid preprocess output contract: {contract_path}") from exc
-    if existing == identity:
+    from src.preprocess.transfer import verified_dat_files
+
+    authorized = verified_dat_files(session_dir, existing_outputs, archiving=True) if overwrite else {}
+    protect_dat = overwrite and any(p.suffix.lower() == ".dat" and p not in authorized for p in existing_outputs)
+    if existing == identity and not protect_dat:
         return contract_path
     if isinstance(existing, dict) and existing.get("producer_schema") == "legacy-preprocess-v1":
         legacy_identity = dict(existing)
         legacy_identity.pop("producer_schema", None)
         current_identity = dict(identity)
         current_identity.pop("producer_schema", None)
-        if legacy_identity == current_identity:
+        if legacy_identity == current_identity and not protect_dat:
             return contract_path
     if (
-        isinstance(existing, dict)
+        not protect_dat and isinstance(existing, dict)
         and existing.get("schema") == identity["schema"]
         and existing.get("session_dir") == identity["session_dir"]
         and existing.get("stage_fingerprint") == identity["stage_fingerprint"]
@@ -987,7 +1010,7 @@ def prepare_preprocess_output_contract(
         migrated_identity["producer_schema"] = str(existing["producer_schema"])
         atomic_write_json(contract_path, migrated_identity)
         return contract_path
-    if existing is None and existing_outputs and _trusted_preprocess_evidence(store, settings, identity):
+    if not protect_dat and existing is None and existing_outputs and _trusted_preprocess_evidence(store, settings, identity):
         assert_preprocess_geometry(settings, session_dir)
         legacy_identity = dict(identity)
         legacy_identity["producer_schema"] = "legacy-preprocess-v1"
@@ -1007,14 +1030,28 @@ def prepare_preprocess_output_contract(
         moved: list[tuple[Path, Path]] = []
         contract_publish_attempted = False
         try:
+            from src.preprocess.transfer import BACKUP_INDEX, file_evidence
+
+            archived = {}
             for path in existing_outputs:
-                target = backup / path.name
-                shutil.move(str(path), str(target))
+                relative = path.relative_to(session_dir)
+                target = backup / relative
+                target.parent.mkdir(exist_ok=True)
+                reject_links(path)
+                if path.suffix.lower() != ".dat":
+                    archived[relative.as_posix()] = file_evidence(path)
+                elif path in authorized:
+                    archived[relative.as_posix()] = authorized[path]
+                # An unverified DAT is preserved but deliberately absent from
+                # the cleanup index. verified_backups rejects incomplete sets.
+                reject_links(backup)
+                path.rename(target)
                 moved.append((path, target))
             if contract_path.exists():
                 target = backup / contract_path.name
-                shutil.move(str(contract_path), str(target))
+                contract_path.rename(target)
                 moved.append((contract_path, target))
+            atomic_write_json(backup / BACKUP_INDEX, archived)
             # Contract publication is the commit record for this migration and
             # therefore belongs to the same rollback boundary as the moves.
             contract_publish_attempted = True
@@ -1023,10 +1060,12 @@ def prepare_preprocess_output_contract(
         except BaseException:
             # Never leave a partially migrated canonical session behind.
             if contract_publish_attempted and contract_path.exists():
-                contract_path.unlink()
+                contract_path.rename(backup / "unconfirmed-contract.json")
             for original, moved_path in reversed(moved):
                 if moved_path.exists():
-                    shutil.move(str(moved_path), str(original))
+                    if original.exists() or original.is_symlink():
+                        raise FileExistsError(f"Restore conflict. Prior outputs retained at {backup}")
+                    moved_path.rename(original)
             try:
                 backup.rmdir()
                 backup.parent.rmdir()
@@ -1515,12 +1554,36 @@ def _write_adopted_result(
     if stage == StageName.PREPROCESS:
         from scipy.io import loadmat
         from src.preprocess.channel_layout import channel_map_geometry_sha256
+        from src.preprocess.transfer import local_receipts, verified_dat_files
 
+        settings = settings_for_store(store)
+        root = session_output_dir(settings)
         previous_inventory = outputs.get("output_inventory") or {}
-        previous_metadata = previous_inventory.get("metadata") or {}
-        map_path = Path(outputs.get("chanmap_path") or session_output_dir(settings_for_store(store)) / "chanMap.mat")
+        if previous_inventory:
+            prior = {**pre, "inventory": previous_inventory,
+                     "dat_evidence": (previous_inventory.get("metadata") or {}).get("dat_evidence"),
+                     "input_days": settings.multi_day_session_paths}
+        else:
+            prior = local_receipts(root, None, during_preprocessing=True)
+            previous_inventory = prior.get("inventory") or {}
+        previous_metadata = dict(previous_inventory.get("metadata") or {})
+        previous_entries = {Path(e["path"]): e for e in previous_inventory.get("entries", [])}
+        validated = {Path(p) for p in validated_paths}
+        verified_dat_files(root, validated, prior=prior)
+        for index, entry in enumerate(inventory["entries"]):
+            path = Path(entry["path"])
+            if path in previous_entries:
+                inventory["entries"][index] = previous_entries[path]
+            elif path == Path(pre["dat_path"]):
+                entry["role"] = "dat"
+        previous_metadata.setdefault("n_channels", pre["n_channels"])
+        previous_metadata.setdefault("dtype", outputs.get("dtype") or "int16")
+        previous_metadata.setdefault("dat_frames", sum(pre["subsession_sample_counts"]))
+        if prior.get("dat_evidence"):
+            previous_metadata["dat_evidence"] = prior["dat_evidence"]
+        map_path = Path(outputs.get("chanmap_path") or root / "chanMap.mat")
         if not previous_metadata.get("channel_layout_geometry_sha256"):
-            assert_preprocess_geometry(settings_for_store(store), map_path.parent)
+            assert_preprocess_geometry(settings, map_path.parent)
         inventory["metadata"] = {
             **previous_metadata,
             "channel_layout_geometry_sha256": channel_map_geometry_sha256(loadmat(map_path)),

@@ -29,6 +29,7 @@ from .unit_classify import mark_noise_clusters_from_metrics
 from .unit_split import autosplit_outliers_pca
 from .principal_components import compute_principal_components
 
+from ..preprocess.paths import preserve_output, reject_links
 from ..preprocess.metafile import PreprocessConfig, PreprocessResult
 from ..preprocess.recording import (
     analysis_channel_locations,
@@ -125,11 +126,18 @@ def _resolve_postprocess_output_folder(sorting_phy_folder: Path) -> Path:
 def _resolve_analyzer_cache_root(config: PostprocessConfig, output_folder: Path) -> Path | None:
     if config.analyzer_format != "binary_folder":
         return None
-    return (
-        Path(config.analyzer_cache_dir).resolve()
-        if config.analyzer_cache_dir is not None
-        else (output_folder / "analyzer_cache").resolve()
-    )
+    if config.analyzer_cache_dir is not None:
+        root = Path(config.analyzer_cache_dir).expanduser()
+        reject_links(root)
+        if root.exists() and not config.noise_label_only:
+            reject_links(root / "split")
+            if any(root.iterdir()):
+                marker = root / "split" / "pipeline_input_identity.json"
+                reject_links(marker)
+                if not marker.is_file() or not json.loads(marker.read_text(encoding="utf-8")).get("identity"):
+                    raise FileExistsError(f"Unverified analyzer cache. Preserving {root}")
+        return root.resolve()
+    return (output_folder / "analyzer_cache").resolve()
 
 
 def _should_skip_postprocess_target(
@@ -514,14 +522,7 @@ def _preserve_or_remove_postprocess_output(folder: Path) -> Path | None:
 
     if not folder.exists():
         return None
-    suffix = time.strftime("%Y-%m-%d_%H%M%S")
-    preserved = folder.with_name(f"{folder.name}.preserved-{suffix}")
-    counter = 1
-    while preserved.exists():
-        preserved = folder.with_name(f"{folder.name}.preserved-{suffix}-{counter}")
-        counter += 1
-    folder.rename(preserved)
-    return preserved
+    return preserve_output(folder)
 
 
 def _count_units_and_spikes(sorting) -> tuple[int, int]:
@@ -1235,7 +1236,7 @@ def _config_for_sorting_target(
         return config
     return replace(
         config,
-        analyzer_cache_dir=(Path(config.analyzer_cache_dir).resolve() / _resolve_sorting_run_root(sorting_phy_folder).name),
+        analyzer_cache_dir=(Path(config.analyzer_cache_dir) / _resolve_sorting_run_root(sorting_phy_folder).name),
     )
 
 
@@ -1377,12 +1378,22 @@ def _run_postprocess_single_session_impl(
     # inside this attempt directory. The canonical *_spi directory remains
     # untouched until a complete attempt has been validated and published.
     _log(f"staging_output_folder={output_folder}")
+    owned_cache = config.analyzer_cache_dir is None
     if analyzer_cache_root is not None:
-        if config.analyzer_cache_dir is None:
+        if owned_cache:
             analyzer_cache_root = output_folder / "analyzer_cache"
-        elif analyzer_cache_root.exists() and overwrite and not config.skip_curation:
-            _safe_rmtree(analyzer_cache_root)
         analyzer_cache_root.mkdir(parents=True, exist_ok=True)
+        if not owned_cache and overwrite and not config.skip_curation:
+            if config.delete_analyzer_cache:
+                # Only the fresh attempt child is disposable, never the chosen root.
+                analyzer_cache_root = Path(tempfile.mkdtemp(prefix=".analyzer-", dir=analyzer_cache_root))
+                owned_cache = True
+            else:
+                for name in ("main", "merged", "split"):
+                    stage = analyzer_cache_root / name
+                    reject_links(stage)
+                    if stage.is_dir():
+                        _log(f"Preserved previous analyzer at {preserve_output(stage)}")
         _log(f"analyzer_cache_dir={analyzer_cache_root}")
 
     # Container to track intermediate analyzers for cleanup before export
@@ -1412,13 +1423,13 @@ def _run_postprocess_single_session_impl(
         if config.analyzer_format == "binary_folder":
             assert analyzer_cache_root is not None
             stage_folder = analyzer_cache_root / stage_name
-            if stage_folder.exists():
-                _safe_rmtree(stage_folder)
+            if stage_folder.exists() or stage_folder.is_symlink():
+                raise FileExistsError(f"Existing analyzer retained at {stage_folder}")
             return si.create_sorting_analyzer(
                 **analyzer_kwargs,
                 format="binary_folder",
                 folder=stage_folder,
-                overwrite=True,
+                overwrite=False,
                 **config.job_kwargs,
             )
         return si.create_sorting_analyzer(
@@ -1540,8 +1551,9 @@ def _run_postprocess_single_session_impl(
             if config.analyzer_format == "binary_folder":
                 assert analyzer_cache_root is not None
                 merge_folder = analyzer_cache_root / "merged"
-                if merge_folder.exists():
-                    _safe_rmtree(merge_folder)
+                if merge_folder.exists() or merge_folder.is_symlink():
+                    raise FileExistsError(f"Existing analyzer retained at {merge_folder}")
+                merge_kwargs["overwrite"] = False
                 merge_kwargs["folder"] = merge_folder
             analyzer_merged = analyzer.merge_units(
                 **merge_kwargs,
@@ -1667,7 +1679,10 @@ def _run_postprocess_single_session_impl(
         n_noise_clusters = int((updated["group"] == "noise").sum())
 
     n_units_final, total_spikes_final = _count_units_and_spikes(sorting_split)
-    if config.delete_analyzer_cache and analyzer_cache_root is not None and analyzer_cache_root.exists():
+    if not owned_cache and analyzer_cache_root is not None:
+        _log(f"Retaining existing analyzer cache at {analyzer_cache_root}")
+        analyzer_cache_for_result = analyzer_cache_root
+    elif config.delete_analyzer_cache and analyzer_cache_root is not None and analyzer_cache_root.exists():
         _intermediate_analyzers.clear()
         try:
             del analyzer_split

@@ -1433,8 +1433,7 @@ def resolve_local_output_dir(basepath: Path, basename: str, config: PreprocessCo
     else:
         root = find_project_root(Path(__file__)) / "sorting_temp"
     out = root / basename
-    if out.resolve().is_relative_to(basepath.resolve()) and find_wildx_np_recording_directories(basepath):
-        ensure_separate_output(out, basepath)
+    ensure_separate_output(out, basepath)
     out.mkdir(parents=True, exist_ok=True)
     return out.resolve()
 
@@ -2504,6 +2503,7 @@ def save_params_and_manifest(
     result: PreprocessResult,
     output_dir: Path,
     script_path: Path | None = None,
+    *, reused_dat=None,
 ) -> None:
     def _sanitize_for_json(value):
         if isinstance(value, os.PathLike):
@@ -2582,6 +2582,9 @@ def save_params_and_manifest(
     }
 
     if config.save_manifest_json:
+        from .transfer import dat_evidence
+
+        manifest["dat_evidence"] = dat_evidence(result, save_raw=config.save_raw, reused=reused_dat)
         with open(output_dir / "preprocessSession_manifest.json", "w", encoding="utf-8") as f:
             json.dump(manifest, f, indent=2)
 
@@ -2636,45 +2639,76 @@ def copy_results_to_basepath(
     basepath: Path,
     delete_local: bool = False,
 ) -> Path:
-    src = Path(local_output_dir).resolve()
-    dst = Path(basepath).resolve()
+    from .paths import reject_links, require_new_path, require_separate_paths
+    from .transfer import (
+        BACKUPS, check_working_tree, file_digest, inventory, local_receipts, remove_inventory,
+        is_multiday_recovery, same_metadata, verified_backups,
+    )
 
-    if not src.exists() or not src.is_dir():
-        raise FileNotFoundError(f"Local output directory does not exist: {src}")
-    if not dst.exists() or not dst.is_dir():
-        raise NotADirectoryError(f"Basepath does not exist or is not a directory: {dst}")
-    if src == dst:
-        raise ValueError(f"Source and destination are identical: {src}")
+    reject_links(local_output_dir)
+    reject_links(basepath)
+    src, dst = Path(local_output_dir).resolve(), Path(basepath).resolve()
+    require_separate_paths(src, dst)
+    for folder in (src, dst):
+        if not folder.is_dir():
+            raise NotADirectoryError(folder)
 
-    changed_paths: list[Path] = []
-
-    def _copy_path_contents_no_metadata(source_path: Path, target_path: Path) -> bool:
-        copied = False
-        if source_path.is_dir():
-            created = not target_path.exists()
-            target_path.mkdir(parents=True, exist_ok=True)
-            if created:
-                changed_paths.append(target_path)
-            for nested in source_path.iterdir():
-                copied = _copy_path_contents_no_metadata(nested, target_path / nested.name) or copied
-            return copied
-        if source_path.is_file():
-            target_path.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(source_path, target_path)
-            changed_paths.append(target_path)
-            return True
-        return False
-
-    copied_any = False
-    for child in src.iterdir():
-        copied_any = _copy_path_contents_no_metadata(child, dst / child.name) or copied_any
-
-    if copied_any:
-        set_paths_world_rw(changed_paths)
-
+    basename = src.name
     if delete_local:
-        shutil.rmtree(src)
+        manifest = local_receipts(src, dst)
+        if not manifest or not manifest.get("subsession_paths"):
+            raise ValueError(f"Missing native output manifest. Retaining {src}")
+        basename = manifest.get("basename") or src.name
+        check_working_tree(src, basename, deleting=True)
+        if (src / BACKUPS).exists() and not verified_backups(src, basename):
+            raise ValueError(f"Unverified backups. Retaining {src}")
+        before = inventory(src)
+    copies: list[tuple[Path, Path]] = []
 
+    def collect(path: Path) -> None:
+        reject_links(path)
+        target = dst / path.relative_to(src)
+        if path.parent != src or not same_metadata(path, target, basename):
+            require_new_path(target)
+        copies.append((path, target))
+        if path.is_dir():
+            for child in path.iterdir():
+                collect(child)
+        elif not path.is_file():
+            raise ValueError(f"Unsupported output item: {path}")
+
+    for child in src.iterdir():
+        if is_multiday_recovery(child):
+            if delete_local:
+                raise ValueError(f"Unverified multi-day recovery files. Retaining {child}")
+            continue
+        collect(child)
+    published = {}
+    for source, target in copies:
+        reject_links(source)
+        reject_links(target)
+        if source.parent == src and same_metadata(source, target, basename):
+            published[target] = target.stat()
+            continue
+        if source.is_dir():
+            target.mkdir()
+            set_paths_world_rw([target])
+        else:
+            with source.open("rb") as reader, target.open("xb") as writer:
+                shutil.copyfileobj(reader, writer)
+                reject_links(target)
+                if os.path.samestat(os.fstat(writer.fileno()), target.stat()) and target.stat().st_nlink == 1:
+                    set_paths_world_rw([target])
+        published[target] = target.stat()
+    if delete_local:
+        for source, target in copies:
+            reject_links(target)
+            if (not os.path.samestat(published[target], target.stat())
+                    or (source.is_file() and file_digest(source) != file_digest(target))):
+                raise ValueError(f"Copy changed. Retaining {src}. Check {target}")
+        if inventory(src) != before or len(before) != len(copies) + 1:
+            raise ValueError(f"Local inventory changed. Retaining {src}")
+        remove_inventory(before)
     return dst
 
 
@@ -2762,7 +2796,10 @@ def load_rez(rez_path: str | Path):
 
 def rezToPhy(rez: dict, save_path: str | Path) -> None:
     """Extract Kilosort rez fields and write Phy-compatible .npy files."""
+    from .paths import check_phy_output, reject_links
+
     save_dir = Path(save_path)
+    reject_links(save_dir)
     save_dir.mkdir(parents=True, exist_ok=True)
 
     outputs = [
@@ -2782,13 +2819,16 @@ def rezToPhy(rez: dict, save_path: str | Path) -> None:
         "whitening_mat.npy",
         "whitening_mat_inv.npy",
     ]
-    for filename in outputs:
-        fp = save_dir / filename
-        if fp.exists():
-            fp.unlink()
-    phy_dir = save_dir / ".phy"
-    if phy_dir.exists():
-        shutil.rmtree(phy_dir)
+    previous = []
+    for filename in (*outputs, ".phy", "params.py"):
+        target = save_dir / filename
+        reject_links(target)
+        if target.exists():
+            if filename != ".phy" and not target.is_file():
+                raise FileExistsError(f"Unexpected directory: {target}")
+            previous.append(target)
+    if previous:
+        check_phy_output(save_dir)
 
     st3 = np.asarray(rez["st3"])
     spike_times = st3[:, 0].astype(np.uint64)
@@ -2829,6 +2869,14 @@ def rezToPhy(rez: dict, save_path: str | Path) -> None:
     if template_feature_inds.shape[0] != n_templates:
         template_feature_inds = template_feature_inds.T
 
+    if previous:
+        backup = save_dir / f".phy.preserved-{uuid.uuid4().hex}"
+        backup.mkdir()
+        for target in previous:
+            reject_links(target)
+            target.rename(backup / target.name)
+        print(f"Preserved previous Phy files at {backup}")
+
     np.save(save_dir / "spike_times.npy", np.ascontiguousarray(spike_times))
     np.save(save_dir / "spike_templates.npy", np.ascontiguousarray(spike_templates))
     np.save(save_dir / "spike_clusters.npy", np.ascontiguousarray(spike_clusters))
@@ -2863,7 +2911,7 @@ def rezToPhy(rez: dict, save_path: str | Path) -> None:
     dat_path = "../" + os.path.basename(fbinary)
     n_chan_tot = int(np.atleast_1d(ops["NchanTOT"]).flatten()[0])
     fs = float(np.atleast_1d(ops["fs"]).flatten()[0])
-    with open(params_path, "w", encoding="utf-8") as f:
+    with open(params_path, "x", encoding="utf-8") as f:
         f.write(f"dat_path = r'{dat_path}'\n")
         f.write(f"n_channels_dat = {n_chan_tot}\n")
         f.write("dtype = 'int16'\n")

@@ -70,6 +70,7 @@ tests
 !/tests/execution/test_progress.py
 !/tests/preprocess/
 /tests/preprocess/*
+!/tests/preprocess/test_recording_safety.py
 !/tests/preprocess/test_state_scoring_memory.py
 !/tests/preprocess/test_kilosort_partition_channels.py
 !/tests/preprocess/test_flex_g5_ver2.py

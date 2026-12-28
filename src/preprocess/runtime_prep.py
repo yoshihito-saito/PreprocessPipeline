@@ -65,6 +65,10 @@ def prepare_preprocess_settings(settings: Any) -> dict[str, Any]:
     basename = settings.basename
     local_output_dir = settings.local_output_dir
     xml_path = settings.resolved_xml_path()
+    if basepath is not None and local_output_dir is not None:
+        from .wildx_np import ensure_separate_output
+
+        ensure_separate_output(local_output_dir, basepath)
     if basepath is not None and local_output_dir is not None and has_wildx_np_marker(basepath):
         # Match run_preprocess_session so mapped drives and UNC paths do not
         # produce different provenance for the same source recordings.

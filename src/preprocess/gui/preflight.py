@@ -249,12 +249,21 @@ def run_preflight(settings: PipelineGuiSettings, mode: RunMode) -> list[CheckRes
             )
         )
     source = settings.preprocess_source_path
+    if mode in ("all", "preprocess") and output_dir is not None:
+        from src.preprocess.multiday import _common_parent, _safe_name, check_multiday_outputs
+
+        try:
+            if source is not None:
+                ensure_separate_output(output_dir, source)
+            if settings.multi_day_enabled and settings.multi_day_session_paths:
+                sessions = list(map(Path, settings.multi_day_session_paths))
+                server = _common_parent(sessions) / _safe_name(settings.multi_day_name)
+                check_multiday_outputs(sessions, output_dir, server)
+        except (ValueError, OSError) as exc:
+            checks.append(CheckResult("Local output", "error", str(exc)))
     if output_dir is None:
         checks.append(CheckResult("Local output", "error", "basepath is required first"))
-    elif (source is not None and mode in ("all", "preprocess")
-          and (source.resolve().is_relative_to(output_dir) or output_dir.is_relative_to(source.resolve()))):
-        checks.append(CheckResult("Local output", "error", "Choose a working directory separate from raw recordings."))
-    else:
+    elif not any(check.label == "Local output" for check in checks):
         checks.append(CheckResult("Local output", "ok" if output_dir.parent.exists() else "warn", str(output_dir)))
 
     if basepath is not None:
@@ -265,8 +274,6 @@ def run_preflight(settings: PipelineGuiSettings, mode: RunMode) -> list[CheckRes
                     basepath, sort_files=True, alt_sort=None, ignore_folders=[],
                     subsession_order=settings.subsession_order))
                 first = np_recordings[0]
-                if output_dir is not None:
-                    ensure_separate_output(output_dir, basepath)
                 _, excluded = discover_wildx_np_recordings(basepath)
                 connected = np.asarray(channel_map_data(
                     first, settings.preprocess.reject_channels,

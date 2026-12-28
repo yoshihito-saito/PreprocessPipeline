@@ -992,3 +992,103 @@ def test_concatenated_dat_removes_partial_after_keyboard_interrupt(
 
     assert not output.exists()
     assert list(tmp_path.glob("session.dat.partial-*")) == []
+
+
+@pytest.mark.parametrize("stale", [True, False])
+def test_multiday_preserves_real_directory_in_link_slot(tmp_path, stale):
+    days = [tmp_path / "day1", tmp_path / "day2"]
+    for day in days:
+        day.mkdir()
+        _write_xml(day)
+        _write_epoch(day, "ep_240101_120000")
+    root = tmp_path / "combined"
+    folder = root / ("previous" if stale else "001_day1_ep_240101_120000")
+    folder.mkdir(parents=True)
+    (folder / "original.rhd").write_bytes(b"original")
+    if stale:
+        (root / "multi_day_manifest.json").write_text(json.dumps({
+            "subepochs": [{"staged_subepoch_path": str(folder)}],
+        }))
+    with pytest.raises(FileExistsError, match="retained"):
+        prepare_multi_day_basepath(session_paths=days, local_root=tmp_path / "work",
+                                   name="combined", overwrite=True)
+    assert (folder / "original.rhd").read_bytes() == b"original"
+
+
+@pytest.mark.parametrize("overwrite", [False, True])
+@pytest.mark.parametrize("api", [False, True])
+def test_reprepare_then_copy_does_not_transfer_recovery_directories(tmp_path, monkeypatch, overwrite, api):
+    """Model both committed views and directory emptiness without destructive calls."""
+    from src.preprocess.gui.app import _move_local_output_to_storage
+    from src.preprocess.io import copy_results_to_basepath
+
+    days = [tmp_path / "day1", tmp_path / "day2"]
+    for day in days:
+        day.mkdir()
+        _write_xml(day)
+        _write_epoch(day, "ep_240101_120000")
+    work = tmp_path / "work/combined"
+    storage = tmp_path / "combined"
+    storage.mkdir()
+    _write_xml(storage)
+    settings = PipelineGuiSettings(basepath=str(days[0]), local_root=str(work.parent),
+                                   multi_day_enabled=True, multi_day_name=work.name,
+                                   multi_day_session_paths=list(map(str, days)))
+    view, links, removed = {}, {}, []
+    original_stat, original_open = Path.stat, Path.open
+    original_iter, original_resolve = Path.iterdir, Path.resolve
+
+    def actual(path):
+        if view.get(path, path) is None:
+            raise FileNotFoundError(errno.ENOENT, "virtual removal", str(path))
+        return view.get(path, path)
+
+    def children(path):
+        names = set(original_iter(path)) | {p for p in view if p.parent == path}
+        return iter(p for p in names if view.get(p, p) is not None)
+
+    def replace(old, new):
+        view[new] = actual(old)
+        view[old] = None
+
+    def remove(path, *args, **kwargs):
+        if path.is_dir() and not path.is_symlink() and list(children(path)):
+            raise OSError(errno.ENOTEMPTY, "not empty")
+        removed.append(path)
+        view[path] = None
+
+    def symlink(path, target, **kwargs):
+        path.mkdir()
+        links[path] = target
+
+    def resolve(path, **kwargs):
+        return links.get(view.get(path, path), original_resolve(path, **kwargs))
+
+    monkeypatch.setattr(Path, "iterdir", children)
+    monkeypatch.setattr(Path, "stat", lambda p, **kw: original_stat(actual(p), **kw))
+    monkeypatch.setattr(Path, "open", lambda p, *a, **kw: original_open(actual(p), *a, **kw))
+    monkeypatch.setattr(Path, "resolve", resolve)
+    monkeypatch.setattr(Path, "symlink_to", symlink)
+    monkeypatch.setattr(Path, "is_symlink", lambda p: view.get(p, p) in links)
+    monkeypatch.setattr(Path, "rmdir", remove)
+    monkeypatch.setattr(Path, "unlink", remove)
+    monkeypatch.setattr(Path, "rename", replace)
+    monkeypatch.setattr(os, "rename", replace)
+    monkeypatch.setattr(os, "replace", replace)
+    monkeypatch.setattr(multiday, "atomic_write_json", lambda p, v: p.write_text(json.dumps(v)))
+    monkeypatch.setattr(multiday, "atomic_write_path", lambda p, writer, **kw: writer(p))
+
+    for attempt in range(2):
+        prepare_multi_day_basepath(session_paths=days, name=work.name, local_root=work.parent,
+                                   overwrite=overwrite)
+        if attempt:
+            (work / "metrics.csv").write_bytes(b"metrics")
+        if api:
+            copy_results_to_basepath(local_output_dir=work, basepath=storage)
+        else:
+            _move_local_output_to_storage(settings, move_dat=False, overwrite=bool(attempt),
+                                          clean_after_move=False)
+    assert (storage / "metrics.csv").read_bytes() == b"metrics"
+    assert len([p for p in removed if p.parent.name == "backups"]) == 6
+    assert not any(day in p.parents for p in removed for day in days)
+    assert not any(p.name.startswith(".multiday-publish-") for p in work.iterdir())

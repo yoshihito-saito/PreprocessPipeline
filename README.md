@@ -139,10 +139,27 @@ itself. The GUI restores saved settings; browsing does not submit a job.
 With `overwrite=False`, compatible completed outputs are reused. Review settings
 before restarting; incompatible outputs require an explicit overwrite.
 
-Use **Copy outputs to storage** for final storage. Local outputs are retained by
-default. **Delete local after verified copy** removes the complete local session
-only after the copy is verified and published. Copied destination files and
-directories are made readable and writable by all users.
+Use **Copy outputs to storage** for final storage. **Browse save dir** changes
+only the copy destination. Enable **Overwrite copied files** to update known
+session products. An existing DAT can be replaced only when its content matches
+the digest recorded by a previous transfer. An identical older binary can stay
+in place. Generated figures are updated individually. Repeated transfers reuse
+matching sorting files and stop on conflicts with edits such as manual curation.
+Existing epoch folders, session XML and unrelated files are preserved.
+
+Local deletion is off by default. **Delete local after verified copy** checks the
+working session and verifies the transfer. When **Copy basename.dat** is off,
+the working DAT can still be removed if its creation record and original inputs
+match. For files over 192 KiB this check uses file identity, size, modification
+time and three 64 KiB samples. It cannot detect every edit outside the samples.
+Older DATs without this evidence must match the raw concatenation byte for byte.
+Unverified backups and relocated sessions are retained. If transfer stops, inspect
+the reported recovery and storage paths before retrying.
+
+Keep processing outputs separate from every recording day. On rebuild, verified
+sorter and Phy results are preserved before writing replacements. For an explicit
+analyzer cache, automatic cleanup applies only to a fresh private attempt folder.
+The existing cache root stays in place.
 
 Main session outputs include:
 

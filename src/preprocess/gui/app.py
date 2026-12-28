@@ -77,15 +77,20 @@ from src.preprocess.io import (
     discover_subsessions,
     load_session_xml_metadata,
     save_cell_explorer_chan_coords,
-    set_tree_world_rw,
+    set_paths_world_rw,
 )
-from src.preprocess.multiday import MULTI_DAY_MANIFEST, discover_multi_day_subepochs
+from src.preprocess.transfer import (
+    BACKUPS, CONTRACT, MANIFEST, RUN, check_working_tree, file_digest, fingerprint, generated_dat, inventory,
+    is_multiday_recovery, local_receipts, remove_inventory, replacement_plan, same_metadata,
+    stored_dat_digests, valid_contract, verified_backups,
+)
+from src.preprocess.multiday import MULTI_DAY_MANIFEST, MULTI_DAY_SELECTED_SUBEPOCHS_CSV, discover_multi_day_subepochs
 from src.preprocess.wildx_np import (
     has_wildx_np_marker, session_recordings, prepare_session_metadata,
     channel_map_data,
 )
 from src.preprocess.neuropixels_geometry import NP1_GEOMETRY_NAME, np1_site_geometry
-from src.preprocess.paths import find_project_root, resolve_project_path
+from src.preprocess.paths import find_project_root, reject_links, require_separate_paths, resolve_project_path
 from src.worker_defaults import default_worker_count, normalize_worker_count
 from src.execution.backends import SlurmCapabilities, detect_slurm_capabilities
 from src.execution.controller import create_run, resolve_backend
@@ -93,6 +98,7 @@ from src.execution.models import BackendName, RequestedBackend, StageName, Stage
 from src.execution.store import RunStore, read_json
 
 from .config_model import (
+    SORTING_OUTPUT_PATTERNS,
     BehaviorGuiSettings,
     PipelineGuiSettings,
     PostprocessGuiSettings,
@@ -307,73 +313,45 @@ def _default_output_storage_dir(settings: PipelineGuiSettings) -> Path | None:
     if basepath is None:
         return None
     if settings.multi_day_enabled and settings.multi_day_name.strip():
-        return (basepath.resolve().parent / settings.multi_day_name.strip()).resolve()
-    return basepath.resolve()
+        local = settings.local_output_dir
+        if local is not None and (local / MULTI_DAY_MANIFEST).is_file():
+            reject_links(local / MULTI_DAY_MANIFEST)
+            metadata = read_json(local / MULTI_DAY_MANIFEST)
+            server = Path(metadata.get("server_basepath") or "")
+            if (not server.is_absolute() or server.name != local.name
+                    or metadata.get("name") != local.name
+                    or [Path(p).resolve() for p in metadata.get("source_sessions", [])]
+                    != [Path(p).resolve() for p in settings.multi_day_session_paths]):
+                raise ValueError(f"Cannot verify multi-day destination for {local}")
+            reject_links(server)
+            return server
+        return basepath.resolve().parent / settings.multi_day_name.strip()
+    return basepath
 
 
-def _guard_output_tree(root: Path, settings: PipelineGuiSettings, *, deleting: bool) -> None:
+def _guard_output_tree(root: Path, settings: PipelineGuiSettings, *, deleting: bool) -> dict:
     """Never treat a recording or a parent of one as disposable working space."""
-    import stat
-    import yaml
-
     root = root.resolve(strict=True)
-    originals = [settings.preprocess_source_path, *map(Path, settings.multi_day_session_paths)]
-    owned = False
+    for original in (settings.preprocess_source_path, *map(Path, settings.multi_day_session_paths)):
+        if original is not None:
+            require_separate_paths(root, original)
+
+    check_working_tree(root, settings.basename, deleting=deleting)
     if deleting:
-        for filename, output_key, source_key in (
-            ("preprocess_run.yaml", "session_output_dir", "source_basepath"),
-            ("preprocessSession_manifest.json", "local_output_dir", "basepath"),
-        ):
-            receipt = root / filename
-            if not receipt.is_file():
-                continue
-            data = yaml.safe_load(receipt.read_text(encoding="utf-8"))
-            if (not isinstance(data, dict) or not data.get(output_key)
-                    or not Path(data[output_key]).is_absolute() or not root.samefile(data[output_key])):
-                raise ValueError(f"Cannot verify local output ownership from {receipt}")
-            saved = (data.get("analysis") or {}).get("settings") or {}
-            source = data.get(source_key) or saved.get("source_basepath") or saved.get("basepath")
-            if not source or not Path(source).is_absolute():
-                raise ValueError(f"Missing original recording path in {receipt}")
-            if (not settings.multi_day_enabled and settings.preprocess_source_path is not None
-                    and not settings.preprocess_source_path.samefile(source)):
-                raise ValueError(f"Original recording does not match {receipt}")
-            originals.append(Path(source))
-            originals.extend(Path(p) for p in saved.get("multi_day_session_paths", []))
-            owned = True
-        if (not owned or root.parent != settings.local_root_path.resolve()
-                or (root / ".pipeline-active-run.json").exists()):
-            raise ValueError(f"Cannot verify local output ownership. Copy without deleting: {root}")
-
-    for original in set(originals):
-        if original is None:
-            continue
-        source = Path(original).expanduser().resolve(strict=deleting)
-        if (root.is_relative_to(source) or source.is_relative_to(root)
-                or (source.exists() and (any(root.samefile(p) for p in (source, *source.parents))
-                                         or any(source.samefile(p) for p in root.parents)))):
-            raise ValueError(f"Local output overlaps an original recording: {source}")
-
-    def scan(folder):
-        for item in folder.iterdir():
-            if item.name.lower() in {"amplifier.dat", "continuous.dat", "structure.oebin",
-                                      "neuropixels_ap.dat", "info.rhd", "wild_preprocess_run.json"}:
-                raise ValueError(f"Local output contains original recording data: {item}")
-            status = item.lstat()
-            if (stat.S_ISLNK(status.st_mode)
-                    or getattr(status, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
-                if deleting:
-                    raise ValueError(f"Cannot verify linked output for deletion: {item}")
-            elif stat.S_ISDIR(status.st_mode):
-                scan(item)
-    scan(root)
+        if not settings.local_root_path.is_dir() or not root.parent.samefile(settings.local_root_path):
+            raise ValueError(f"Cannot verify local output ownership: {root}")
+        return local_receipts(root, None if settings.multi_day_enabled else settings.preprocess_source_path)
+    return {}
 
 
-def _delete_verified_output(root: Path, settings: PipelineGuiSettings, identity: os.stat_result) -> None:
+def _delete_verified_output(root: Path, settings: PipelineGuiSettings, identity: os.stat_result,
+                            *, verified: dict[Path, tuple] | None = None) -> None:
     if not os.path.samestat(identity, root.stat()):
-        raise ValueError("Local output directory changed during transfer.")
+        raise ValueError(f"Local output directory changed during transfer: {root}")
     _guard_output_tree(root, settings, deleting=True)
-    shutil.rmtree(root)
+    if verified is None or inventory(root) != verified:
+        raise ValueError(f"Missing verification or local inventory changed. Retaining {root}")
+    remove_inventory(verified)
 
 
 def _move_local_output_to_storage(
@@ -395,36 +373,45 @@ def _move_local_output_to_storage(
     if local_output_dir is None:
         raise ValueError("local output directory cannot be resolved.")
 
+    if Path(basename).name != basename or basename in (".", ".."):
+        raise ValueError(f"Invalid session basename: {basename}")
+    if settings.existing_session_dir:
+        reject_links(Path(settings.existing_session_dir))
+    else:
+        reject_links(settings.local_root_path / basename)
+    reject_links(local_output_dir)
+    reject_links(storage_dir)
     src_root = local_output_dir.resolve()
     dst_root = storage_dir.expanduser().resolve()
+
+    source_identity = src_root.stat()
+    initial = inventory(src_root) if clean_after_move else {}
+    storage_identity = dst_root.stat() if dst_root.exists() else None
 
     def _report(message: str) -> None:
         if progress_callback is not None:
             progress_callback(f"[transfer] {message}")
+            reject_links(src_root)
+            reject_links(dst_root)
+            if not os.path.samestat(source_identity, src_root.stat()) or (
+                storage_identity is not None and not os.path.samestat(storage_identity, dst_root.stat())
+            ):
+                raise ValueError(f"Transfer root changed. Inspect {src_root} and {dst_root}")
 
     _report(f"Starting copy to storage: {src_root} -> {dst_root}")
     if not src_root.exists() or not src_root.is_dir():
         raise FileNotFoundError(f"Local output directory does not exist: {src_root}")
+    require_separate_paths(src_root, dst_root)
+    if settings.multi_day_enabled:
+        for original in settings.multi_day_session_paths:
+            require_separate_paths(dst_root, Path(original))
     if destination_dir is None and settings.multi_day_enabled:
         dst_root.mkdir(parents=False, exist_ok=True)
+        storage_identity = dst_root.stat()
     if not dst_root.exists() or not dst_root.is_dir():
         raise NotADirectoryError(
             f"Storage destination does not exist or is not a directory: {dst_root}"
         )
-    if src_root == dst_root:
-        raise ValueError(f"Local output and storage destination are identical: {src_root}")
-    try:
-        src_root.relative_to(dst_root)
-    except ValueError:
-        try:
-            dst_root.relative_to(src_root)
-        except ValueError:
-            pass
-        else:
-            raise ValueError(f"Storage destination cannot be inside local output: {dst_root}")
-    else:
-        raise ValueError(f"Local output cannot be inside storage destination: {src_root}")
-
     # A persistent Run marker associates this output folder with immutable Run
     # records, which can live in an external workspace.  Relocating only the
     # session tree would leave those records inconsistent, so reject before
@@ -436,14 +423,18 @@ def _move_local_output_to_storage(
             "Resume or resolve the persistent Run before moving its outputs."
         )
 
-    original_identity = src_root.stat()
-    _guard_output_tree(src_root, settings, deleting=clean_after_move)
+    manifest = _guard_output_tree(src_root, settings, deleting=clean_after_move)
+    original = _default_output_storage_dir(settings) if settings.multi_day_enabled else settings.preprocess_source_path
+    backup_items = verified_backups(src_root, basename, allow_partial=not clean_after_move)
     session_xml_name = f"{basename}.xml"
     destination_xml = dst_root / session_xml_name
-    destination_has_xml = destination_xml.exists() or destination_xml.is_symlink()
+    reject_links(destination_xml)
+    destination_has_xml = destination_xml.exists()
+    if destination_has_xml and not destination_xml.is_file():
+        raise FileExistsError(f"Expected a regular session XML. Preserving {destination_xml}")
     excluded: dict[str, str] = {
-        ".preprocess-output-backups": "preprocess backups deleted after verified copy",
-        ".preprocess-output-contract.json": "local preprocess contract stays local",
+        BACKUPS: "only verified backups retired after copy" if backup_items else "unverified backups retained",
+        CONTRACT: "local recovery contract",
         f"{basename}.rhd": "input metadata already belongs in basepath",
         "@eaDir": "system metadata folder",
     }
@@ -452,9 +443,27 @@ def _move_local_output_to_storage(
 
     move_items: list[tuple[Path, Path]] = []
     skipped: list[dict[str, str]] = []
+    duplicates: dict[Path, Path] = {}
+    dat_inputs: dict[Path, tuple] = {}
+    reuse_trees: set[Path] = set()
+    prior_dat = stored_dat_digests(dst_root) if overwrite else {}
+    from src.execution.session import preprocess_products
+
+    figure_dirs = {p.parent for p in preprocess_products(src_root, basename) if p.parent != src_root}
     _report("Scanning output inventory")
     for child in sorted(src_root.iterdir(), key=lambda p: p.name.lower()):
         reason = excluded.get(child.name)
+        if is_multiday_recovery(child):
+            reason = "multi-day recovery material retained locally"
+        target = dst_root / child.name
+        if (settings.multi_day_enabled and child.name in (MULTI_DAY_MANIFEST, MULTI_DAY_SELECTED_SUBEPOCHS_CSV)
+                and target.exists()):
+            reject_links(target)
+            if not same_metadata(child, target, basename):
+                raise FileExistsError(f"Multi-day metadata differs. Preserving {target}")
+            duplicates[child] = target
+            skipped.append({"name": child.name, "reason": "identical multi-day metadata"})
+            continue
         if reason is None and child.name == session_xml_name and destination_has_xml:
             reason = "destination session XML already exists"
         elif (
@@ -465,29 +474,69 @@ def _move_local_output_to_storage(
             reason = "input metadata XML stays local"
         elif reason is None and child.suffix.lower() == ".rhd":
             reason = "input metadata/raw source file stays local"
+        if clean_after_move and child.name == f"{basename}.rhd" and not (dst_root / child.name).exists():
+            reason = None
         if reason is not None:
+            if clean_after_move:
+                other = dst_root / child.name
+                if child.name == BACKUPS and backup_items:
+                    reason = "verified local output backups scheduled for removal"
+                elif child.name == CONTRACT and valid_contract(child, src_root):
+                    reason = "verified local recovery contract scheduled for removal"
+                elif child.name == f"{basename}.dat" and generated_dat(child, manifest):
+                    reason = "regenerable working DAT excluded and scheduled for removal"
+                    dat_inputs = {Path(p).resolve(): fingerprint(Path(p).resolve()) for p in manifest["subsession_paths"]}
+                elif child.name in (session_xml_name, f"{basename}.rhd") and other.is_file():
+                    reject_links(other)
+                    if not same_metadata(child, other, basename):
+                        raise ValueError(f"Untransferred metadata differs. Retaining {child}")
+                    duplicates[child] = other
+                else:
+                    raise ValueError(f"Unverified or untransferred item. Retaining {child}")
             skipped.append({"name": child.name, "reason": reason})
             continue
-        move_items.append((child, dst_root / child.name))
+        if (overwrite and child.is_dir() and target.is_dir()
+                and (any(child.match(pattern) for pattern in SORTING_OUTPUT_PATTERNS)
+                     or child.name.endswith("_spi"))):
+            reject_links(target)
+            reuse_trees.add(target)
+        if (overwrite and child.is_file() and child.suffix.lower() == ".dat" and target.is_file()):
+            reject_links(target)
+            if child.name not in prior_dat and file_digest(child) == file_digest(target):
+                duplicates[child] = target
+                skipped.append({"name": child.name, "reason": "identical existing binary preserved"})
+                continue
+        if overwrite and (child.name == "config" or child in figure_dirs) and child.is_dir() and target.is_dir():
+            reject_links(target)
+            move_items.extend((item, target / item.name) for item in child.iterdir())
+        else:
+            move_items.append((child, target))
 
-    conflicts = [dst for _src, dst in move_items if dst.exists() or dst.is_symlink()]
+    # Place recovery records last so they can reuse the verified binary hashes.
+    move_items.sort(key=lambda pair: pair[0].name in (RUN, MANIFEST))
+    conflicts = [dst for _src, dst in move_items if dst not in reuse_trees and (dst.exists() or dst.is_symlink())]
     if conflicts and not overwrite:
         shown = "\n".join(str(path) for path in conflicts[:20])
         suffix = "\n..." if len(conflicts) > 20 else ""
         raise FileExistsError(
-            "Destination already exists. Enable overwrite to replace it:\n"
+            "Destination already exists. Existing items preserved:\n"
             f"{shown}{suffix}"
         )
+
+    replacements = replacement_plan(src_root, dst_root, basename, conflicts, original, prior_dat) if conflicts else {}
+    if not move_items and clean_after_move:
+        raise ValueError(f"No outputs to verify. Retaining {src_root}")
 
     def _path_size(path: Path) -> int:
         if path.is_file():
             return path.stat().st_size
         return sum(item.stat().st_size for item in path.rglob("*") if item.is_file())
 
-    def _content_signature(path: Path, *, phase: str) -> tuple[tuple[str, str, str], ...]:
+    def _content_signature(path: Path, *, phase: str = "") -> tuple[tuple[str, str, str], ...]:
         """Return a content-aware, symlink-safe inventory rooted at *path*."""
         entries: list[tuple[str, str, str]] = []
-        _report(f"{phase}: {path.name}")
+        if phase:
+            _report(f"{phase}: {path.name}")
         last_progress = time.monotonic()
 
         def digest(file_path: Path) -> str:
@@ -498,7 +547,7 @@ def _move_local_output_to_storage(
             with file_path.open("rb") as handle:
                 for block in iter(lambda: handle.read(1024 * 1024), b""):
                     hasher.update(block)
-                    if progress_callback is not None:
+                    if phase and progress_callback is not None:
                         verified_bytes += len(block)
                         now = time.monotonic()
                         if now - last_progress >= 1.0:
@@ -512,9 +561,8 @@ def _move_local_output_to_storage(
             return hasher.hexdigest()
 
         def visit(item: Path, relative: Path) -> None:
-            if item.is_symlink():
-                entries.append((relative.as_posix(), "symlink", os.readlink(item)))
-            elif item.is_dir():
+            reject_links(item)
+            if item.is_dir():
                 entries.append((relative.as_posix(), "directory", ""))
                 for child in sorted(item.iterdir(), key=lambda candidate: candidate.name):
                     visit(child, relative / child.name)
@@ -526,102 +574,60 @@ def _move_local_output_to_storage(
         visit(path, Path("."))
         return tuple(entries)
 
+    def _relocate(value: Any) -> Any:
+        if isinstance(value, dict):
+            # Original inputs and the external execution workspace stay put.
+            fixed = {"source_basepath", "basepath", "multi_day_session_paths", "workspace",
+                     "local_root", "localpath", "subsession_paths"}
+            return {key: item if key in fixed else _relocate(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [_relocate(item) for item in value]
+        if isinstance(value, str):
+            path = Path(value)
+            if path.is_relative_to(src_root) and ".." not in path.parts:
+                return str(dst_root / path.relative_to(src_root))
+        return value
+
     def _rewrite_relocated_paths(path: Path) -> None:
-        if not path.is_file() or path.suffix.lower() not in {".yaml", ".yml", ".json", ".py"}:
-            return
-        if path.name == "preprocess_run.yaml":
-            # The completed-record execution workspace may be a valid external
-            # Run workspace.  It is not relocated with this session tree and
-            # must stay usable after recovery; update only session-referencing
-            # values in the completed record.
-            import yaml
-
-            payload = yaml.safe_load(path.read_text(encoding="utf-8"))
-
-            def rewrite(value: Any, *, key: str | None = None) -> Any:
-                if isinstance(value, dict):
-                    return {name: rewrite(item, key=str(name)) for name, item in value.items()}
-                if isinstance(value, list):
-                    return [rewrite(item) for item in value]
-                if isinstance(value, str) and key != "workspace":
-                    return value.replace(str(src_root), str(dst_root))
-                return value
-
-            rewritten = rewrite(payload)
-            if rewritten != payload:
-                tmp = path.with_name(f".{path.name}.move-rewrite-{uuid.uuid4().hex}")
-                tmp.write_text(yaml.safe_dump(rewritten, sort_keys=False), encoding="utf-8")
-                os.replace(tmp, path)
-            # Validate that the rewritten file is parseable before publication.
-            if not isinstance(yaml.safe_load(path.read_text(encoding="utf-8")), (dict, list, type(None))):
-                raise ValueError(f"Rewritten YAML metadata has an invalid root: {path}")
-            return
-        if path.suffix.lower() == ".json":
-            payload = json.loads(path.read_text(encoding="utf-8", errors="surrogateescape"))
-
-            def rewrite_json(value: Any) -> Any:
-                if isinstance(value, dict):
-                    return {rewrite_json(key): rewrite_json(item) for key, item in value.items()}
-                if isinstance(value, list):
-                    return [rewrite_json(item) for item in value]
-                if isinstance(value, str):
-                    return value.replace(str(src_root), str(dst_root))
-                return value
-
-            rewritten = rewrite_json(payload)
-            if rewritten != payload:
-                tmp = path.with_name(f".{path.name}.move-rewrite-{uuid.uuid4().hex}")
-                tmp.write_text(json.dumps(rewritten, indent=2), encoding="utf-8")
-                os.replace(tmp, path)
-            json.loads(path.read_text(encoding="utf-8"))
+        reject_links(path)
+        if not path.is_file() or (path.name not in {RUN, "params.py"} and path.suffix.lower() != ".json"):
             return
         text = path.read_text(encoding="utf-8", errors="surrogateescape")
-        rewritten = text.replace(str(src_root), str(dst_root))
-        if rewritten != text:
-            tmp = path.with_name(f".{path.name}.move-rewrite-{uuid.uuid4().hex}")
-            tmp.write_text(rewritten, encoding="utf-8", errors="surrogateescape")
-            os.replace(tmp, path)
+        if path.name == RUN or path.suffix.lower() == ".json":
+            import yaml
 
-    inventory_move = [{"name": src.name, "bytes": _path_size(src)} for src, _dst in move_items]
+            payload = yaml.safe_load(text) if path.name == RUN else json.loads(text)
+            if path.name == RUN and not isinstance(payload, (dict, list, type(None))):
+                raise ValueError(f"Invalid recovery record: {path}")
+            updated = _relocate(payload)
+            if path.name in (RUN, MANIFEST) and isinstance(updated, dict):
+                updated["relocated_to_storage"] = True
+                digests = dict(prior_dat)
+                digests.update({
+                    dst.name: signature[0][2] for dst, signature in staged_signatures.items()
+                    if dst.parent == dst_root and dst.suffix.lower() == ".dat" and signature[0][1] == "file"
+                })
+                updated["storage_dat_sha256"] = digests
+            if updated == payload:
+                return
+            rewritten = yaml.safe_dump(updated, sort_keys=False) if path.name == RUN else json.dumps(updated, indent=2)
+        else:
+            pattern = r"""(?<![\w./\\])""" + re.escape(str(src_root)) + r"""(?=[/\\'"]|$)"""
+            rewritten = re.sub(pattern, lambda _: str(dst_root), text)
+            if rewritten == text:
+                return
+        # Only a private staged copy may be rewritten, never a linked file.
+        reject_links(path)
+        if path.stat().st_nlink != 1:
+            raise ValueError(f"Unexpected hard link in staging: {path}")
+        with path.open("r+b") as handle:
+            handle.write(rewritten.encode("utf-8", errors="surrogateescape"))
+            handle.truncate()
 
-    # A custom storage location must retain the minimal raw metadata required to
-    # reopen a session after local cleanup. The session XML is already either at
-    # the destination or in move_items; RHD metadata retains the established
-    # copy-without-counting semantics.
-    metadata_copies: list[tuple[Path, Path]] = []
-    if destination_dir is not None and clean_after_move:
-        xml_src = src_root / session_xml_name
-        if not destination_has_xml and not xml_src.exists():
-            raise FileNotFoundError(
-                f"Custom storage needs {session_xml_name} before local cleanup, but it is absent "
-                f"from both the source and destination: {dst_root}"
-            )
-        for name in (f"{basename}.rhd",):
-            src = src_root / name
-            dst = dst_root / name
-            if not dst.exists():
-                if not src.exists():
-                    raise FileNotFoundError(
-                        f"Custom storage needs {name} before local cleanup, but it is absent from both "
-                        f"the source and destination: {dst_root}"
-                    )
-                metadata_copies.append((src, dst))
+    inventory_move = [{"name": str(src.relative_to(src_root)), "bytes": _path_size(src)}
+                      for src, _dst in move_items]
 
-    transfer_items = move_items + metadata_copies
-
-    def _copy_size(path: Path) -> int:
-        # Symlinks are copied as links, without reading their targets.
-        if path.is_symlink():
-            return 0
-        if path.is_file():
-            return path.stat().st_size
-        return sum(_copy_size(child) for child in path.iterdir())
-
-    total_bytes = (
-        sum(_copy_size(src) for src, _dst in transfer_items)
-        if progress_callback is not None
-        else 0
-    )
+    total_bytes = sum(item["bytes"] for item in inventory_move)
     copied_bytes = 0
     last_copy_progress = time.monotonic()
 
@@ -638,20 +644,36 @@ def _move_local_output_to_storage(
             )
             last_copy_progress = now
 
-    def _copy_with_progress(src: str | Path, dst: str | Path) -> str | Path:
+    created: dict[Path, os.stat_result] = {}
+    published: dict[Path, os.stat_result] = {}
+
+    def check_staged(path: Path) -> None:
+        reject_links(path)
+        if path not in created or not os.path.samestat(created[path], path.stat()):
+            raise ValueError(f"Staging item changed or is not owned by this transfer: {path}")
+
+    def _copy_with_progress(source: Path, dst: Path) -> None:
         nonlocal copied_bytes
-        source = Path(src)
-        if progress_callback is None or source.is_symlink():
-            return shutil.copy2(src, dst, follow_symlinks=False)
-        with source.open("rb") as source_handle, Path(dst).open("wb") as destination_handle:
+        reject_links(source)
+        check_staged(dst.parent)
+        if source.is_dir():
+            dst.mkdir()
+            created[dst] = dst.stat()
+            for child in source.iterdir():
+                _copy_with_progress(child, dst / child.name)
+            return
+        if not source.is_file():
+            raise ValueError(f"Unsupported transfer item: {source}")
+        with source.open("rb") as source_handle, Path(dst).open("xb") as destination_handle:
+            created[dst] = dst.stat()
             for block in iter(lambda: source_handle.read(8 * 1024 * 1024), b""):
                 destination_handle.write(block)
                 copied_bytes += len(block)
                 _report_copy(source)
-        shutil.copystat(src, dst, follow_symlinks=False)
-        return dst
+        check_staged(dst)
 
-    _report(f"Ready to copy {len(transfer_items)} item(s), {total_bytes:,} bytes")
+    _report(f"Ready to copy {len(move_items)} item(s), {total_bytes:,} bytes")
+    reject_links(dst_root)
     staging: Path | None = None
     for _attempt in range(10):
         candidate = dst_root / f".{basename}.move-staging-{uuid.uuid4().hex}"
@@ -660,175 +682,202 @@ def _move_local_output_to_storage(
         except FileExistsError:
             continue
         staging = candidate
+        created[staging] = staging.stat()
         break
     if staging is None:
         raise FileExistsError(f"Could not allocate a unique move staging directory under {dst_root}")
-    backups = staging / "backups"
-    published: list[tuple[Path, Path | None]] = []
     moved: list[dict[str, str]] = []
     staged_signatures: dict[Path, tuple[tuple[str, str, str], ...]] = {}
     publication_skipped_sources: set[Path] = set()
+    backups: dict[Path, Path] = {}
+    source_signatures = {}
+    staged_paths: dict[Path, Path] = {}
+
+    def verify_reused_tree(target: Path) -> None:
+        for relative, kind, digest in staged_signatures[target]:
+            path = target / relative
+            reject_links(path)
+            if ((kind == "file" and (not path.is_file() or file_digest(path) != digest))
+                    or (kind == "directory" and not path.is_dir())):
+                raise FileExistsError(f"Preserving changed sorting output: {path}")
+
+    def publish(staged: Path, target: Path) -> None:
+        check_staged(staged)
+        reject_links(target)
+        if staged.is_dir():
+            target.mkdir()
+            published[target] = target.stat()
+            for child in list(staged.iterdir()):
+                publish(child, target / child.name)
+            check_staged(staged)
+            staged.rmdir()
+            return
+        try:
+            os.link(staged, target)
+        except FileExistsError:
+            raise
+        except OSError:
+            with staged.open("rb") as reader, target.open("xb") as writer:
+                shutil.copyfileobj(reader, writer)
+        published[target] = target.stat()
+        check_staged(staged)
+        staged.unlink()
+
     try:
         # Stage a byte-for-byte copy before modifying either canonical tree.
-        for src, dst in transfer_items:
-            staged = staging / src.name
+        for index, (src, dst) in enumerate(move_items):
+            staged = staging / src.name if src.parent == src_root else staging / f"{index}-{src.name}"
+            staged_paths[src] = staged
             _report(f"Copying item: {src.name}")
-            if src.is_dir() and not src.is_symlink():
-                shutil.copytree(src, staged, symlinks=True, copy_function=_copy_with_progress)
-            else:
-                _copy_with_progress(src, staged)
+            _copy_with_progress(src, staged)
             _report_copy(src, force=True)
             # First prove that the raw copy is exact.  Metadata rewriting below
             # is intentional and therefore validated separately.
-            if _content_signature(src, phase="Verifying source") != _content_signature(
+            source_signatures[src] = _content_signature(src, phase="Verifying source")
+            if source_signatures[src] != _content_signature(
                 staged, phase="Verifying staged copy"
             ):
                 raise IOError(f"Staged transfer validation failed for {src}")
             _report(f"Updating recovery paths: {src.name}")
             for candidate in [staged, *staged.rglob("*")] if staged.is_dir() else [staged]:
+                check_staged(candidate)
                 _rewrite_relocated_paths(candidate)
-            staged_signatures[dst] = _content_signature(staged, phase="Verifying prepared output")
+            # A binary was already verified above and cannot contain relocated metadata.
+            if staged.is_file() and staged.suffix.lower() in {".dat", ".lfp", ".mat"}:
+                staged_signatures[dst] = source_signatures[src]
+            else:
+                staged_signatures[dst] = _content_signature(staged, phase="Verifying prepared output")
 
-        # Publish only after every item has been copied and validated.  Existing
-        # destinations are held in the staging tree so a later failure restores
-        # the exact prior destination rather than leaving a partial move behind.
-        for src, dst in transfer_items:
-            staged = staging / src.name
-            backup: Path | None = None
-            _report(f"Publishing to storage: {dst.name}")
-            if src.name == session_xml_name:
-                try:
-                    if staged.is_symlink():
-                        os.symlink(os.readlink(staged), dst)
-                    elif staged.is_file():
-                        # Staging is inside dst_root, so this same-filesystem
-                        # hard link publishes atomically without replacing an
-                        # XML another process may have created concurrently.
-                        os.link(staged, dst)
-                    else:
-                        raise ValueError(
-                            f"Session XML must be a file or symlink: {src}"
-                        )
-                except FileExistsError:
-                    publication_skipped_sources.add(src)
-                    skipped.append(
-                        {
-                            "name": src.name,
-                            "reason": "destination session XML appeared during transfer",
-                        }
-                    )
-                    continue
-                except OSError:
-                    if staged.is_symlink():
-                        raise
-                    try:
-                        descriptor = os.open(
-                            dst,
-                            os.O_WRONLY | os.O_CREAT | os.O_EXCL,
-                            staged.stat().st_mode & 0o777,
-                        )
-                    except FileExistsError:
-                        publication_skipped_sources.add(src)
-                        skipped.append(
-                            {
-                                "name": src.name,
-                                "reason": "destination session XML appeared during transfer",
-                            }
-                        )
-                        continue
-                    published.append((dst, None))
-                    with os.fdopen(descriptor, "wb") as destination_handle:
-                        with staged.open("rb") as source_handle:
-                            shutil.copyfileobj(source_handle, destination_handle)
-                        destination_handle.flush()
-                        os.fsync(destination_handle.fileno())
-                    shutil.copystat(staged, dst, follow_symlinks=False)
+        # A previously copied sorter tree can contain manual curation. Only
+        # compare the expected paths and never update or remove its children.
+        for target in reuse_trees:
+            verify_reused_tree(target)
+            staged = staged_paths[src_root / target.name]
+            for relative, kind, _ in reversed(staged_signatures[target]):
+                path = staged / relative
+                check_staged(path)
+                if kind == "directory":
+                    path.rmdir()
                 else:
-                    published.append((dst, None))
-                staged.unlink()
-                moved.append(
-                    {"name": dst.name, "path": str(dst), "bytes": _path_size(dst)}
-                )
-                continue
-            if dst.exists() or dst.is_symlink():
-                if not overwrite:
-                    # Metadata can coexist only when it already existed; output
-                    # conflicts were rejected above.
-                    if (src, dst) in metadata_copies:
-                        continue
-                    raise FileExistsError(f"Destination appeared during move: {dst}")
-                backups.mkdir(exist_ok=True)
-                backup = backups / dst.name
-                os.replace(dst, backup)
-            os.replace(staged, dst)
-            published.append((dst, backup))
-            if (src, dst) in move_items:
-                moved.append({"name": dst.name, "path": str(dst), "bytes": _path_size(dst)})
+                    path.unlink()
+            skipped.append({"name": target.name, "reason": "verified sorting output already present"})
 
-        # Verify the canonical destination after publication before deleting the
-        # source.  This makes injected copy/publish failures recoverable.
-        for src, dst in transfer_items:
-            if src in publication_skipped_sources:
+        # Journal before moving anything. Backups are outside the staged items
+        # and survive interrupts, failed publication and failed restoration.
+        for src, dst in move_items:
+            if dst in reuse_trees:
+                continue
+            staged = staged_paths[src]
+            _report(f"Publishing to storage: {dst.name}")
+            if dst in replacements:
+                check_staged(staging)
+                if fingerprint(dst) != replacements[dst]:
+                    raise ValueError(f"Destination changed before replacement: {dst}")
+                backup = staging / f".prior-{uuid.uuid4().hex}"
+                backups[dst] = backup
+                os.replace(dst, backup)
+                if fingerprint(backup) != replacements[dst]:
+                    raise ValueError(f"Unexpected backup identity: {backup}")
+            try:
+                publish(staged, dst)
+            except FileExistsError:
+                reject_links(dst)
+                if src.name != session_xml_name or not staged.is_file() or not dst.is_file():
+                    raise
+                if clean_after_move:
+                    if not same_metadata(src, dst, basename):
+                        raise ValueError(f"Late XML differs. Retaining {src}")
+                    duplicates[src] = dst
+                publication_skipped_sources.add(src)
+                skipped.append({"name": src.name, "reason": "destination session XML appeared during transfer"})
+                check_staged(staged)
+                staged.unlink()
+                continue
+            moved.append({"name": dst.name, "path": str(dst), "bytes": _path_size(dst)})
+
+        for src, dst in move_items:
+            if src in publication_skipped_sources or dst in reuse_trees:
                 continue
             if _content_signature(dst, phase="Verifying storage output") != staged_signatures[dst]:
                 raise IOError(f"Published transfer validation failed for {dst}")
 
-        # Make the storage root and all published or pre-existing content
-        # collaborative. Directories need execute permission for traversal;
-        # regular files need read/write permission for every user.
-        _report("Updating storage permissions")
-        set_tree_world_rw(dst_root)
-    except Exception:
-        for dst, backup in reversed(published):
-            if dst.exists() or dst.is_symlink():
-                if dst.is_dir() and not dst.is_symlink():
-                    shutil.rmtree(dst)
-                else:
-                    dst.unlink()
-            if backup is not None and backup.exists():
+        for target, identity in published.items():
+            reject_links(target)
+            if not os.path.samestat(identity, target.stat()) or (
+                target.is_file() and target.stat().st_nlink != 1
+            ):
+                continue
+            set_paths_world_rw([target])
+    except BaseException as exc:
+        for dst, backup in reversed(backups.items()):
+            try:
+                reject_links(dst)
+                if not backup.exists() or fingerprint(backup) != replacements[dst]:
+                    continue
+                if dst.exists():
+                    if dst not in published or not os.path.samestat(published[dst], dst.stat()):
+                        continue
+                    if _content_signature(dst) != staged_signatures[dst]:
+                        continue
                 os.replace(backup, dst)
+            except (OSError, ValueError):
+                # Leave the only surviving prior copy for manual recovery.
+                continue
+        message = (
+            f"Copy interrupted. Source retained at {src_root}. Inspect partial outputs at "
+            f"{dst_root} and staging at {staging} before retrying."
+        )
+        if progress_callback is not None:
+            progress_callback(f"[transfer] {message}")
+        if isinstance(exc, Exception):
+            raise OSError(f"{message} {exc}") from exc
         raise
-    finally:
-        if staging.exists():
-            _report("Removing temporary transfer files")
-            shutil.rmtree(staging, ignore_errors=True)
 
-    # Cleanup is outside the publication rollback boundary: the verified copy
-    # remains valid even if removing obsolete recovery artifacts fails.
-    artifact_cleanup = (
-        dst_root / ".preprocess-output-backups",
-        dst_root / ".preprocess-output-contract.json",
-        src_root / ".preprocess-output-backups",
-    )
-    _report("Cleaning preprocess recovery artifacts")
-    for artifact in artifact_cleanup:
-        try:
-            if artifact.is_symlink():
-                artifact.unlink()
-            elif artifact.is_dir():
-                shutil.rmtree(artifact)
-            elif artifact.exists():
-                artifact.unlink()
-        except OSError as exc:
-            raise OSError(
-                "Destination publication succeeded, but preprocess artifact cleanup failed "
-                f"for {artifact}; the destination remains valid at {dst_root}: {exc}"
-            ) from exc
-
-    cleaned = False
+    # No callback may intervene between the final checks and removal.
     if clean_after_move:
         _report(f"Deleting verified local output: {src_root}")
-        try:
-            if src_root.exists():
-                _delete_verified_output(src_root, settings, original_identity)
-            cleaned = True
-        except Exception as exc:
-            raise OSError(
-                "Destination publication succeeded, but local source cleanup failed; "
-                f"the destination remains valid at {dst_root}: {exc}"
-            ) from exc
+    try:
+        check_staged(staging)
+        if clean_after_move or backups or (backup_items and move_items):
+            if storage_identity is None or not os.path.samestat(storage_identity, dst_root.stat()):
+                raise ValueError(f"Storage changed: {dst_root}")
+            for src, dst in move_items:
+                if src in duplicates:
+                    continue
+                if dst in reuse_trees:
+                    verify_reused_tree(dst)
+                if (_content_signature(src) != source_signatures[src]
+                        or (dst not in reuse_trees and _content_signature(dst) != staged_signatures[dst])):
+                    raise ValueError(f"Transfer changed: {src} -> {dst}")
+            for src, dst in duplicates.items():
+                reject_links(dst)
+                if not dst.is_file() or file_digest(src) != file_digest(dst):
+                    raise ValueError(f"Unverified duplicate: {src}")
+            for dst, identity in published.items():
+                if not os.path.samestat(identity, dst.stat()):
+                    raise ValueError(f"Storage item changed: {dst}")
+        if clean_after_move:
+            if dat_inputs and manifest.get("dat_evidence") and not generated_dat(src_root / f"{basename}.dat", manifest):
+                raise ValueError("Unchecked DAT or original recording changed during transfer")
+            if any(fingerprint(p) != identity for p, identity in dat_inputs.items()):
+                raise ValueError("Original DAT inputs changed during transfer")
+            _delete_verified_output(src_root, settings, source_identity, verified=initial)
+        elif backup_items and move_items:
+            _guard_output_tree(src_root, settings, deleting=True)
+            if verified_backups(src_root, basename, allow_partial=True) != backup_items:
+                raise ValueError(f"Backup inventory changed: {src_root / BACKUPS}")
+            remove_inventory(backup_items)
+        remove_inventory({backup: replacements[dst] for dst, backup in backups.items()})
+        staging.rmdir()
+    except (OSError, ValueError) as exc:
+        raise OSError(
+            f"Cleanup stopped. Inspect local files at {src_root}, storage at {dst_root} "
+            f"and recovery files at {staging}: {exc}"
+        ) from exc
 
-    _report(f"Copy to storage complete: {dst_root}; local output deleted: {cleaned}")
+    cleaned = clean_after_move
+    if progress_callback is not None:
+        progress_callback(f"[transfer] Copy to storage complete: {dst_root}; local output deleted: {cleaned}")
     return {
         "basepath": str(dst_root),
         "storage_dir": str(dst_root),
@@ -841,7 +890,7 @@ def _move_local_output_to_storage(
                 for item in inventory_move
                 if (src_root / item["name"]) not in publication_skipped_sources
             ],
-            "retain": [item for item in skipped if item["name"] != ".preprocess-output-backups"],
+            "retain": skipped,
             "delete_local": clean_after_move,
         },
         "overwrite": overwrite,
@@ -7076,7 +7125,13 @@ class MainWindow(QMainWindow):
         basepath = Path(basepath_text).expanduser()
         name = self.multi_day_name.text().strip()
         if self._multi_day_session_paths and name:
-            return (basepath.parent / name).resolve()
+            try:
+                return _default_output_storage_dir(PipelineGuiSettings(
+                    basepath=basepath_text, local_root=self.local_root.text(), multi_day_name=name,
+                    multi_day_enabled=True, multi_day_session_paths=list(self._multi_day_session_paths),
+                ))
+            except (OSError, ValueError):
+                return None
         return basepath.resolve()
 
     def _update_move_storage_destination(self) -> None:
@@ -7100,14 +7155,12 @@ class MainWindow(QMainWindow):
             path = self._select_directory("Select output storage directory", start)
             if not path:
                 return
+            reject_links(Path(path))
             destination = Path(path).expanduser().resolve()
             self._move_original_settings = settings
             self._move_source_snapshot = (settings.local_output_dir.resolve(), settings.basename)
             self._move_storage_override = destination
             self.move_storage_dir.setText(str(destination))
-            # The selected storage location becomes the displayed Basepath as
-            # requested, while the pre-change Local source is retained above.
-            self.basepath.setText(str(destination))
             self._schedule_refresh()
         except Exception as exc:
             QMessageBox.critical(self, "Select storage failed", str(exc))
@@ -7159,10 +7212,9 @@ class MainWindow(QMainWindow):
                 selected: list[Path] = []
                 retained: list[Path] = []
                 for item in Path(preview_root).iterdir():
-                    if item.name == ".preprocess-output-backups":
-                        continue
                     keep_local = (
-                        item.name == "@eaDir"
+                        item.name == ".preprocess-output-backups"
+                        or item.name == "@eaDir"
                         or item.name == ".preprocess-output-contract.json"
                         or item.suffix.lower() == ".rhd"
                         or (
@@ -7180,8 +7232,8 @@ class MainWindow(QMainWindow):
                     for p in selected
                 )
                 inventory_text = (
-                    f"Inventory: move {len(selected)} item(s), {total_bytes:,} bytes; "
-                    f"retain {len(retained)} metadata/unchecked item(s); "
+                    f"Inventory: copy {len(selected)} item(s), {total_bytes:,} bytes; "
+                    f"excluded or separately checked: {len(retained)} item(s); "
                     f"delete local source: {'yes' if self.move_clean_local.isChecked() else 'no'}."
                 )
             message = (
@@ -7193,9 +7245,9 @@ class MainWindow(QMainWindow):
                 "Delete local after verified copy: "
                 f"{'yes' if self.move_clean_local.isChecked() else 'no'}\n\n"
                 f"{inventory_text}\n\n"
-                "After verified copy, preprocess backups are deleted locally and at storage; "
-                "the storage preprocess contract is also deleted. These items are not copied. "
-                "The local contract is retained unless the entire local folder is deleted."
+                "Overwrite applies only to recognized output files. Verified local backups are "
+                "retired after copying. With local deletion enabled, a verified regenerable "
+                "unchecked DAT will also be removed. Unknown or unverified items stop cleanup."
             )
             answer = QMessageBox.question(self, "Copy outputs to storage", message)
             if answer != QMessageBox.StandardButton.Yes:

@@ -281,10 +281,13 @@ def _run_preprocess(store: RunStore, spec: AttemptSpec) -> dict[str, Any]:
         "n_jobs": spec.resources.cpus,
         "max_threads_per_worker": 1,
     }
+    from src.preprocess.transfer import reusable_dat_files
+
+    reused_dat = reusable_dat_files(contract_path.parent, settings.basename, config.overwrite)
     result = run_preprocess_session(config, sorter_for_disk_check=planned_sorter)
     from .session import preprocess_output_inventory, validate_output_inventory
 
-    inventory = preprocess_output_inventory(result, config)
+    inventory = preprocess_output_inventory(result, config, reused_dat=reused_dat)
     try:
         contract = json.loads(contract_path.read_text(encoding="utf-8"))
     except (OSError, ValueError, json.JSONDecodeError):

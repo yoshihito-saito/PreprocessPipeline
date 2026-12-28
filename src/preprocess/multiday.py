@@ -11,6 +11,7 @@ import shutil
 import uuid
 from pathlib import Path
 
+from .paths import reject_links, require_separate_paths
 from .io import (
     atomic_write_json,
     atomic_write_path,
@@ -191,27 +192,6 @@ def _source_binary_info(
     )
 
 
-def _replace_symlink(target: Path, source: Path, *, overwrite: bool) -> None:
-    if target.exists() or target.is_symlink():
-        if target.is_symlink() and target.resolve() == source.resolve():
-            return
-        if not overwrite:
-            raise FileExistsError(
-                f"Staged multi-day subepoch already exists: {target}. "
-                "Enable overwrite to replace it."
-            )
-        if target.is_dir() and not target.is_symlink():
-            shutil.rmtree(target)
-        else:
-            temporary = target.with_name(f".{target.name}.partial-{uuid.uuid4().hex}")
-            temporary.symlink_to(source.resolve(), target_is_directory=source.is_dir())
-            os.replace(temporary, target)
-            return
-    temporary = target.with_name(f".{target.name}.partial-{uuid.uuid4().hex}")
-    temporary.symlink_to(source.resolve(), target_is_directory=source.is_dir())
-    os.replace(temporary, target)
-
-
 def _resolve_path_set(paths: list[Path] | None) -> set[str]:
     if not paths:
         return set()
@@ -227,45 +207,45 @@ def _path_is_within(path: Path, root: Path) -> bool:
 
 
 def _cleanup_stale_staged_subepochs(
-    *,
-    manifest_path: Path,
-    active_staged_folders: set[Path],
-    staging_root: Path,
-    overwrite: bool,
-) -> None:
-    if not manifest_path.exists():
-        return
-    try:
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except Exception:
-        return
-    active = {path.expanduser().absolute() for path in active_staged_folders}
-    for entry in manifest.get("subepochs", []):
-        staged_text = entry.get("staged_subepoch_path")
-        if not staged_text:
-            continue
-        staged_path = Path(staged_text).expanduser().absolute()
+    *, manifest_path: Path, active_staged_folders: set[Path], staging_root: Path, overwrite: bool,
+) -> list[Path]:
+    """Plan link retirement for the transaction without mutating any target."""
+    server_basepath = staging_root.resolve()
+    planned_links = active_staged_folders
+    stale_links: list[Path] = []
+    if manifest_path.exists():
         try:
-            staged_path.relative_to(staging_root.resolve())
-        except ValueError:
-            raise ValueError(
-                f"Refusing to delete manifest path outside multi-day staging root: {staged_path}"
-            )
-        if staged_path.parent.resolve() != staging_root.resolve():
-            raise ValueError(
-                f"Refusing to delete non-direct staged child from manifest: {staged_path}"
-            )
-        if staged_path in active or not (staged_path.exists() or staged_path.is_symlink()):
-            continue
-        if not overwrite:
-            raise FileExistsError(
-                f"Stale staged multi-day subepoch exists: {staged_path}. "
-                "Enable overwrite to remove subepochs excluded from the current selection."
-            )
-        if staged_path.is_dir() and not staged_path.is_symlink():
-            shutil.rmtree(staged_path)
-        else:
-            staged_path.unlink()
+            prior_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            raise ValueError(f"Cannot safely update invalid multi-day manifest: {manifest_path}") from exc
+        for entry in prior_manifest.get("subepochs", []):
+            staged_text = entry.get("staged_subepoch_path")
+            if not staged_text:
+                continue
+            stale = Path(staged_text).expanduser().absolute()
+            if stale.parent.resolve() != server_basepath or stale in planned_links:
+                if stale not in planned_links:
+                    raise ValueError(f"Refusing manifest path outside multi-day staging root: {stale}")
+                continue
+            if stale.exists() or stale.is_symlink():
+                if not stale.is_symlink():
+                    raise FileExistsError(f"Expected a stale link. Existing data retained at {stale}")
+                if not overwrite:
+                    raise FileExistsError(
+                        f"Stale staged multi-day subepoch exists: {stale}. "
+                        "Enable overwrite to remove subepochs excluded from the current selection."
+                    )
+                stale_links.append(stale)
+
+    return stale_links
+
+
+def check_multiday_outputs(sessions: list[Path], local: Path, server: Path) -> None:
+    require_separate_paths(local, server)
+    for output in (local, server):
+        reject_links(output)
+        for session in sessions:
+            require_separate_paths(output, session)
 
 
 def _write_selected_subepochs_csv(path: Path, subepochs: list[MultiDaySubepoch]) -> None:
@@ -341,8 +321,16 @@ def prepare_multi_day_basepath(
         if server_root is not None
         else _common_parent(active_sessions)
     )
-    server_basepath = (root / multiday_name).resolve()
-    local_basepath = (Path(local_root).expanduser().resolve() / multiday_name).resolve()
+    server_basepath = root / multiday_name
+    local_basepath = Path(local_root).expanduser().absolute() / multiday_name
+    check_multiday_outputs(sessions, local_basepath, server_basepath)
+    for output in (local_basepath, server_basepath):
+        for filename in (MULTI_DAY_MANIFEST, MULTI_DAY_SELECTED_SUBEPOCHS_CSV,
+                         f"{multiday_name}.xml", f"{multiday_name}.rhd"):
+            target = output / filename
+            reject_links(target)
+            if target.exists() and not target.is_file():
+                raise FileExistsError(f"Existing directory retained at {target}")
     server_basepath.mkdir(parents=True, exist_ok=True)
     local_basepath.mkdir(parents=True, exist_ok=True)
     if not server_basepath.is_dir():
@@ -452,48 +440,32 @@ def prepare_multi_day_basepath(
     planned_links = {staged for _row, _source, staged in stage_plan}
     for _row, source, staged in stage_plan:
         if staged.exists() or staged.is_symlink():
-            same_link = staged.is_symlink() and staged.resolve() == source.resolve()
+            if not staged.is_symlink():
+                raise FileExistsError(f"Expected a staged link. Existing data retained at {staged}")
+            same_link = staged.resolve() == source.resolve()
             if not same_link and not overwrite:
                 raise FileExistsError(
                     f"Staged multi-day subepoch already exists: {staged}. "
-                    "Enable overwrite to replace it."
+                    "Choose a new multi-day name."
                 )
     if xml_copy_source is not None and (staged_xml.exists() or staged_xml.is_symlink()):
-        if not _same_file(xml_copy_source, staged_xml) and not overwrite:
+        if not _same_file(xml_copy_source, staged_xml):
             raise FileExistsError(
                 f"Multi-day XML already exists with different content: {staged_xml}. "
-                "Enable overwrite to replace it."
+                "Choose a new multi-day name."
             )
     if first_rhd is not None and (staged_rhd.exists() or staged_rhd.is_symlink()):
-        if not _same_file(first_rhd, staged_rhd) and not overwrite:
+        if not _same_file(first_rhd, staged_rhd):
             raise FileExistsError(
                 f"Multi-day RHD already exists with different content: {staged_rhd}. "
-                "Enable overwrite to replace it."
+                "Choose a new multi-day name."
             )
 
     manifest_path = server_basepath / MULTI_DAY_MANIFEST
-    stale_links: list[Path] = []
-    if manifest_path.exists():
-        try:
-            prior_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        except Exception as exc:
-            raise ValueError(f"Cannot safely update invalid multi-day manifest: {manifest_path}") from exc
-        for entry in prior_manifest.get("subepochs", []):
-            staged_text = entry.get("staged_subepoch_path")
-            if not staged_text:
-                continue
-            stale = Path(staged_text).expanduser().absolute()
-            if stale.parent.resolve() != server_basepath or stale in planned_links:
-                if stale not in planned_links:
-                    raise ValueError(f"Refusing manifest path outside direct staging children: {stale}")
-                continue
-            if stale.exists() or stale.is_symlink():
-                if not overwrite:
-                    raise FileExistsError(
-                        f"Stale staged multi-day subepoch exists: {stale}. "
-                        "Enable overwrite to remove subepochs excluded from the current selection."
-                    )
-                stale_links.append(stale)
+    stale_links = _cleanup_stale_staged_subepochs(
+        manifest_path=manifest_path, active_staged_folders=planned_links,
+        staging_root=server_basepath, overwrite=overwrite,
+    )
 
     manifest_xml_path = staged_xml if xml_copy_source is not None or staged_xml.exists() else reference_xml
 
@@ -568,6 +540,24 @@ def prepare_multi_day_basepath(
         "subepochs": [asdict(item) for item in subepochs],
     }
     selected_subepochs_csv_path = server_basepath / MULTI_DAY_SELECTED_SUBEPOCHS_CSV
+    # Only matching prior views are eligible for retirement. Unpaired or
+    # edited recovery material must survive even a successful publication.
+    from .transfer import fingerprint
+
+    retire = {}
+    local_manifest = local_basepath / MULTI_DAY_MANIFEST
+    local_csv = local_basepath / MULTI_DAY_SELECTED_SUBEPOCHS_CSV
+    if _same_file(manifest_path, local_manifest) and _same_file(selected_subepochs_csv_path, local_csv):
+        prior = json.loads(manifest_path.read_text(encoding="utf-8"))
+        if all(prior.get(key) == manifest[key] for key in ("schema_version", "name", "server_basepath", "local_basepath")):
+            for path in (manifest_path, local_manifest, selected_subepochs_csv_path, local_csv):
+                retire[path] = fingerprint(path)
+            for row in prior.get("subepochs", []):
+                link = Path(row["staged_subepoch_path"])
+                if (link.parent == server_basepath and link.is_symlink()
+                        and link.resolve() == Path(row["source_subepoch_path"]).resolve()):
+                    retire[link] = link.lstat()
+
     transaction_id = uuid.uuid4().hex
     # os.replace is only atomic within one filesystem.  Server and local
     # staging commonly reside on distinct mounts, so each side gets its own
@@ -590,11 +580,11 @@ def prepare_multi_day_basepath(
             staged = staged_server / target.name
             staged.symlink_to(source.resolve(), target_is_directory=True)
             publications.append((target, staged, server_backups))
-        if xml_copy_source is not None:
+        if xml_copy_source is not None and not staged_xml.exists():
             staged = staged_server / staged_xml.name
             shutil.copy2(xml_copy_source, staged)
             publications.append((staged_xml, staged, server_backups))
-        if first_rhd is not None:
+        if first_rhd is not None and not staged_rhd.exists():
             staged = staged_server / staged_rhd.name
             shutil.copy2(first_rhd, staged)
             publications.append((staged_rhd, staged, server_backups))
@@ -623,6 +613,13 @@ def prepare_multi_day_basepath(
             for index, (target, staged, backup_root) in enumerate(publications):
                 backup: Path | None = None
                 if target.exists() or target.is_symlink():
+                    if target in planned_links or target in stale_links:
+                        if not target.is_symlink():
+                            raise FileExistsError(f"Expected a link. Preserving {target}")
+                    else:
+                        reject_links(target)
+                        if not target.is_file() or target in (staged_xml, staged_rhd):
+                            raise FileExistsError(f"Unexpected multi-day conflict at {target}")
                     backup = backup_root / str(index)
                     os.replace(target, backup)
                 applied.append((target, backup))
@@ -631,19 +628,35 @@ def prepare_multi_day_basepath(
         except BaseException:
             for target, backup in reversed(applied):
                 if target.exists() or target.is_symlink():
-                    if target.is_dir() and not target.is_symlink():
-                        shutil.rmtree(target)
-                    else:
-                        target.unlink()
-                if backup is not None and backup.exists():
+                    # Preserve the interrupted publication too. Never recursively
+                    # remove a path that may have been replaced by another writer.
+                    recovery = (server_transaction_root if target.parent == server_basepath
+                                else local_transaction_root)
+                    target.rename(recovery / f"interrupted-{uuid.uuid4().hex}")
+                if backup is not None and (backup.exists() or backup.is_symlink()):
                     # Use rename for rollback so a failed/instrumented publish
                     # replace cannot prevent restoration of the prior view.
                     os.rename(backup, target)
             raise
+        # Both views committed. Remove only the exact journaled old items,
+        # never their targets or an unrecognized transaction directory.
+        for target, backup in applied:
+            if backup is None or target not in retire:
+                continue
+            reject_links(backup.parent)
+            if target in planned_links or target in stale_links:
+                if backup.is_symlink() and os.path.samestat(retire[target], backup.lstat()):
+                    backup.unlink()
+            elif fingerprint(backup) == retire[target]:
+                backup.unlink()
     finally:
         for transaction_root in (server_transaction_root, local_transaction_root):
-            if transaction_root.exists():
-                shutil.rmtree(transaction_root, ignore_errors=True)
+            try:
+                for name in ("staged", "backups"):
+                    (transaction_root / name).rmdir()
+                transaction_root.rmdir()
+            except OSError:
+                print(f"Retained multi-day recovery files at {transaction_root}", flush=True)
     return MultiDayStagingResult(
         name=multiday_name,
         server_basepath=server_basepath,
