@@ -127,6 +127,7 @@ def test_persistent_preprocessing_keeps_downstream_sorter_in_estimate(tmp_path, 
     import src.preprocess as preprocess
     config = PreprocessConfig(tmp_path, sorter="Kilosort")
     settings = SimpleNamespace(
+        basename=tmp_path.name,
         preprocess=SimpleNamespace(overwrite=False), to_preprocess_config=lambda: config,
         resolved_chanmap_path=lambda: None, chanmap_path="",
     )
