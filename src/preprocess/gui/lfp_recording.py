@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from copy import copy
 from dataclasses import dataclass
 from hashlib import sha256
 from io import BytesIO
-from itertools import pairwise
+from itertools import accumulate, pairwise
 from pathlib import Path, PurePosixPath
 import os
 import struct
@@ -21,14 +22,16 @@ from src.preprocess.channel_layout import channel_map_geometry_sha256
 from src.preprocess.intan_rhd import read_intan_rhd_header
 from src.preprocess.io import (
     _find_local_intan_rhd, _group_channel_nodes, _parse_xml_channel_groups, _resolve_wild_merged_info,
-    _xml_channel_count, build_acquisition_catalog, chanmap_exclusions, discover_subsessions,
+    _validate_intan_recording, _xml_channel_count, build_acquisition_catalog, chanmap_exclusions, discover_subsessions,
     get_sampling_rate, load_xml_metadata,
 )
 from src.preprocess.state_scoring import _load_binary_lfp
 from src.preprocess.session_lineage import matching_session_sources, read_aster_continuity, source_stamp
 from src.preprocess.wildx_np import channel_map_data, session_recordings
 
-from .anatomical_map import channel_groups_from_chanmap_data, load_anatomical_map_csv
+from .anatomical_map import (
+    anatomical_csv_layout, anatomical_source, channel_groups_from_chanmap_data, load_anatomical_map_csv,
+)
 
 
 ROLES = ("Ripple", "RippleNoise", "Theta", "SharpWave", "SlowWave", "DentateSpike", "DentateMolecular", "Bad")
@@ -72,14 +75,17 @@ class EventLane:
     paired_peaks: np.ndarray | None = None
     unpaired_peaks: np.ndarray | None = None
     source_path: Path | None = None
+    artifact_channels: frozenset[int] | None = None
 
     def in_window(self, first: float, last: float) -> tuple[np.ndarray, np.ndarray]:
-        stop = np.searchsorted(self.timestamps[:, 0], last, side="right")
+        side = "left" if self.artifact else "right"
+        stop = np.searchsorted(self.timestamps[:, 0], last, side=side)
         intervals = self.timestamps[:stop]
         peaks = self.peaks[
-            np.searchsorted(self.peaks, first):np.searchsorted(self.peaks, last, side="right")
+            np.searchsorted(self.peaks, first):np.searchsorted(self.peaks, last, side=side)
         ]
-        return intervals[intervals[:, 1] >= first], peaks
+        overlaps = intervals[:, 1] > first if self.artifact else intervals[:, 1] >= first
+        return intervals[overlaps], peaks
 
     def anchors(self) -> tuple[np.ndarray, np.ndarray]:
         """Use an in-interval peak, otherwise the midpoint, and retain point-only events."""
@@ -175,9 +181,21 @@ def _file_stamp(path: Path) -> tuple[int, int] | None:
     return stat.st_size, stat.st_mtime_ns
 
 
+def _event_payload(path: Path, field: str) -> dict:
+    data = loadmat(path, simplify_cells=True)
+    payload = data.get(field)
+    if isinstance(payload, dict):
+        return payload
+    return next(
+        (val for val in data.values() if isinstance(val, dict) and ("timestamps" in val or "peaks" in val)),
+        {},
+    )
+
+
 class LfpRecording:
     def __init__(
         self, path: Path, chanmap: Path | None = None, *, xml_path: Path | None = None, load_events: bool = True,
+        defer_events: bool = False,
     ) -> None:
         self.path = path.resolve()
         self.session_path = self.path.with_suffix(".session.mat")
@@ -197,11 +215,13 @@ class LfpRecording:
         del signal
         self.basepath = self.path.parent
         self.source_kind = "LFP"
-        self._configure_recording(session, xml_path, chanmap, load_events=load_events, use_saved_epochs=True)
+        self._configure_recording(session, xml_path, chanmap, load_events=load_events, use_saved_epochs=True,
+                                  defer_events=defer_events)
 
     def _configure_recording(
         self, session: dict, xml_path: Path | None, chanmap: Path | None, *,
         hardware_map: dict | None = None, load_events: bool = True, use_saved_epochs: bool = False,
+        defer_events: bool = False,
     ) -> None:
         self.sample_count = sum(chunk.samples for chunk in self.chunks)
         self.duration = self.sample_count / self.rate
@@ -264,6 +284,13 @@ class LfpRecording:
         except (AttributeError, TypeError, ValueError) as exc:
             self.notes.append(f"Brain regions: {exc}")
         self.session_regions = self.regions.copy()
+        self.csv_regions: dict[int, str] = {}
+        self.anatomical_csv_complete = False
+        self.anatomical_overrides: dict[int, str] | None = None
+        self.anatomical_map_path: Path | None = None
+        self.anatomical_map_issue = ""
+        self.anatomical_csv_issue = ""
+        self.anatomical_origin = self.basepath
         self.map_path: Path | None = None
         try:
             self.load_contacts(chanmap, hardware_map=hardware_map)
@@ -280,8 +307,57 @@ class LfpRecording:
                                if isinstance(epoch, dict)]
         self.event_timeline_verified = load_events
         self.lanes: list[EventLane] = []
-        if load_events:
+        self.artifact_stamps: dict[Path, list[int] | None] = {}
+        self.deferred_event_session = {"epochs": session.get("epochs", [])} if load_events and defer_events else None
+        if load_events and not defer_events:
             self.load_events(session)
+
+    def _check_saved_event_timeline(self) -> None:
+        if (not self.metadata_current() or
+                (self.source_kind == "DAT" and not self.event_mergepoints_current())):
+            raise ValueError("Recording metadata changed before the saved events could be linked.")
+
+    def read_deferred_events(self, session: dict) -> tuple[list[EventLane], list[str], dict]:
+        self._check_saved_event_timeline()
+        snapshot = copy(self)
+        snapshot.lanes, snapshot.notes, snapshot.artifact_stamps = [], [], {}
+        snapshot.load_events(session)
+        self._check_saved_event_timeline()
+        return snapshot.lanes, snapshot.notes, snapshot.artifact_stamps
+
+    def event_directory(self) -> Path:
+        return self.session_path.parent if self.session_path is not None else self.basepath
+
+    def read_artifact_updates(self, previous: dict) -> tuple[dict, dict, list[str]]:
+        folder = self.event_directory()
+        stamps, updates, notes = {}, {}, []
+        for field, name, color in (
+            ("artifactTTL", "Artifact TTL", 1), ("artifactHigh", "Artifact high", 2),
+        ):
+            path = folder / f"{self.basename}.{field}.events.mat"
+            stamp = source_stamp(path)
+            stamps[path] = stamp
+            if stamp == previous.get(path):
+                continue
+            updates[path] = []
+            if stamp is not None:
+                try:
+                    updates[path] = self._read_artifact_file(path, field, name, EVENT_COLORS[color])
+                    if source_stamp(path) != stamp:
+                        raise ValueError("Artifact file changed while it was being read.")
+                except (OSError, TypeError, ValueError, NotImplementedError, OverflowError, MatReadError) as exc:
+                    updates[path] = []
+                    notes.append(f"{path.name}: {exc}")
+        if updates:
+            self._check_saved_event_timeline()
+        return stamps, updates, notes
+
+    def _read_artifact_file(self, path: Path, field: str, name: str, color) -> list[EventLane]:
+        payload = _event_payload(path, field)
+        return self._artifact_lanes(
+            name, color, path, payload, _interval_rows(payload.get("timestamps", [])),
+            np.asarray(payload.get("peaks", []), dtype=float).reshape(-1),
+        )
 
     def _load_file_filter_edges(self, path: Path) -> tuple[int, ...]:
         data = loadmat(path, simplify_cells=True, variable_names=["MergePoints"])["MergePoints"]
@@ -340,10 +416,20 @@ class LfpRecording:
 
     @staticmethod
     def _read_chunk_slice(chunk: SignalChunk, first: int, stop: int, columns: list[int]) -> np.ndarray:
-        signal = _load_binary_lfp(chunk.path, chunk.width)
-        if len(signal) != chunk.samples:
-            raise ValueError(f"Recording length changed: {chunk.path.name}")
-        return signal[first:stop, columns]
+        frame_bytes = 2 * chunk.width
+        with chunk.path.open("rb") as handle:
+            if os.fstat(handle.fileno()).st_size != chunk.samples * frame_bytes:
+                raise ValueError(f"Recording length changed: {chunk.path.name}")
+            handle.seek(first * frame_bytes)
+            result = np.empty((stop - first, len(columns)), dtype=np.int16)
+            block_frames = max(1, (8 * 1024 * 1024) // frame_bytes)
+            for offset in range(0, stop - first, block_frames):
+                frames = min(block_frames, stop - first - offset)
+                data = np.fromfile(handle, dtype=np.int16, count=frames * chunk.width)
+                if data.size != frames * chunk.width:
+                    raise ValueError(f"Recording length changed while reading: {chunk.path.name}")
+                result[offset:offset + frames] = data.reshape(-1, chunk.width)[:, columns]
+        return result
 
     def read_samples(
         self, first: int, stop: int, channels: list[int], *,
@@ -390,6 +476,11 @@ class LfpRecording:
             tags[role] = _channels(item.get("channels", []), self.count)
         return tags
 
+    def signal_boundaries(self) -> tuple[int, ...]:
+        if len(self.chunks) == 1:
+            return self.filter_edges[1:-1] if self.filter_edges is not None and not self.filter_boundary_error else ()
+        return tuple(accumulate(chunk.samples for chunk in self.chunks[:-1]))
+
     @property
     def protected(self) -> set[int]:
         return self.source_bad | self.xml_skipped | self.xml_omitted | self.map_bad
@@ -401,11 +492,11 @@ class LfpRecording:
         if continuation is None or continuation[0]["beforeStamp"] != self.session_source_stamp:
             return False
         _, session, current_stamp = continuation
-        overrides = {ch: label for ch, label in self.regions.items() if self.session_regions.get(ch) != label}
         self.general = session["general"]
         self.extra = session["extracellular"]
-        self.session_regions = _regions(session, self.count)
-        self.regions = self.session_regions | overrides
+        if not self.anatomical_map_issue:
+            self.session_regions = _regions(session, self.count)
+        self.set_anatomical_overrides(self.anatomical_overrides)
         self.session_source_stamp = current_stamp
         return True
 
@@ -598,33 +689,229 @@ class LfpRecording:
             if np.isfinite(px) and np.isfinite(py)
         ]
         layout = channel_map_geometry_sha256(data)
-        regions = self.session_regions.copy()
-        labels = local / "anatomical_map.csv"
         attached = hardware_map is not None or (
             path is not None and adjacent is not None and path == adjacent.resolve()
         )
-        if attached and labels.is_file():
-            try:
-                recording_format = str(np.asarray(data.get("recording_format", "")).reshape(-1)[0])
-                if self.xml_groups is None and recording_format != "wildx_np":
-                    raise ValueError("The matching session XML is required to align CSV rows to channel IDs.")
-                csv_groups = channel_groups_from_chanmap_data(data, anatomical_groups_0based=(
-                    None if recording_format == "wildx_np" else self.xml_groups
-                ))
-                regions.update({
-                    ch - 1: region for ch, region in load_anatomical_map_csv(labels, csv_groups).items()
-                })
-            except (OSError, UnicodeError, ValueError) as exc:
-                self.notes.append(f"{labels.name}: {exc}")
         if (path is not None and _file_stamp(path) != stamp) or _file_stamp(self.xml_path) != self.xml_stamp:
             raise ValueError("The XML or chanMap changed while loading the probe contacts.")
         self.contacts, self.map_path, self.map_layout, self.map_stamp = contacts, path, layout, stamp
-        self.map_bad, self.regions, self.map_invalid = map_bad, regions, False
+        self.map_bad, self.map_invalid = map_bad, False
         self.normalized_chanmap = data
+        coords = self.extra.get("chanCoords", {})
+        if isinstance(coords, dict) and coords.get("source") == "PreprocessPipeline chanMap.mat":
+            try:
+                differs = np.zeros(ids.size, dtype=bool)
+                for axis, values in (("x", x), ("y", y)):
+                    saved = np.asarray(coords[axis], dtype=float).reshape(-1)
+                    if len(saved) != self.count:
+                        raise ValueError("session.mat coordinate count differs from chanMap.")
+                    differs |= ~np.isclose(saved[ids], values, rtol=0, atol=1e-6, equal_nan=True)
+                if differs.any():
+                    raise ValueError(f"session.mat and chanMap coordinates differ for {int(differs.sum())} channels "
+                                     f"(first 0-based IDs: {ids[differs][:6].tolist()}).")
+            except (KeyError, TypeError, ValueError) as exc:
+                self.anatomical_map_issue = str(exc)
+                self.notes.append(self.anatomical_map_issue)
+                self.session_regions = {}
+                self.regions = {}
+                return
+        if attached:
+            self.load_anatomical_map(local)
+
+    def anatomical_groups(self):
+        if self.normalized_chanmap is None or self.channel_mapping_issue:
+            raise ValueError("A verified chanMap is required to identify anatomical channels.")
+        data = self.normalized_chanmap
+        wildx = str(np.asarray(data.get("recording_format", "")).reshape(-1)[0]) == "wildx_np"
+        if not self.xml_groups and not wildx:
+            raise ValueError("The matching session XML is required to align CSV rows to channel IDs.")
+        return channel_groups_from_chanmap_data(data, anatomical_groups_0based=None if wildx else self.xml_groups)
+
+    def bind_anatomical_origin(self, expected: Path | None) -> None:
+        try:
+            declared = anatomical_source(self.basepath)
+            self.anatomical_origin = declared or self.basepath
+            if declared is None or expected is None or declared == expected.resolve():
+                return
+            raise ValueError(f"{self.basepath} refers to {declared}, but the selected recording is {expected}.")
+        except (OSError, ValueError, RuntimeError) as exc:
+            self.anatomical_map_issue = str(exc)
+            self.notes.append(self.anatomical_map_issue)
+            self.session_regions = self.csv_regions = {}
+            self.anatomical_map_path = None
+            self.set_anatomical_overrides(None)
+
+    def load_anatomical_map(self, folder: Path, *, separate: bool = False, source: Path | None = None) -> None:
+        labels = folder / "anatomical_map.csv"
+        if self.anatomical_map_issue:
+            return
+        try:
+            label_stamp = _file_stamp(labels)
+            if label_stamp is None:
+                return
+            groups = self.anatomical_groups()
+            receipt = None
+            if separate or labels.with_suffix(".layout.json").exists():
+                origin = source or anatomical_source(self.basepath) or self.basepath
+                groups, receipt = anatomical_csv_layout(labels, origin, self.map_layout, groups)
+            elif self.xml_groups:
+                fields = self.extra.get("electrodeGroups", {})
+                channels = fields.get("channels") if isinstance(fields, dict) else None
+                if channels is not None:
+                    rows = (channels,) if len(groups) == 1 else channels
+                    saved = [np.asarray(row).reshape(-1).tolist() for row in rows]
+                    if saved != [[ch.channel for ch in group.channels] for group in groups]:
+                        raise ValueError("XML and session.mat electrode group order differs. Cannot identify CSV rows.")
+                if channels is None and self.xml_path.resolve().parent != folder.resolve():
+                    sibling = folder / f"{folder.name}.xml"
+                    if (not sibling.is_file()
+                            or _parse_xml_channel_groups(ET.parse(sibling).getroot())[0] != self.xml_groups):
+                        raise ValueError("The anatomical CSV requires matching XML channel group order.")
+            loaded = load_anatomical_map_csv(labels, groups)
+            if _file_stamp(labels) != label_stamp:
+                raise ValueError("The anatomical CSV changed while loading its labels.")
+            self.csv_regions = {ch - 1: region for ch, region in loaded.items()}
+            self.anatomical_csv_complete = receipt is not None
+            self.anatomical_map_path = labels
+            self.anatomical_csv_issue = ""
+            self.set_anatomical_overrides(self.anatomical_overrides)
+        except (OSError, KeyError, UnicodeError, TypeError, ValueError, RuntimeError,
+                ET.ParseError, NotImplementedError, MatReadError) as exc:
+            self.anatomical_csv_issue = f"{labels}: {exc}"
+            self.notes.append(self.anatomical_csv_issue)
+
+    def set_anatomical_overrides(self, regions: dict[int, str] | None) -> None:
+        self.anatomical_overrides = regions
+        if regions is not None:
+            self.regions = regions.copy()
+        else:
+            self.regions = self.csv_regions.copy() if self.anatomical_csv_complete else self.session_regions | self.csv_regions
+
+    def _artifact_lanes(self, name, color, path, payload, rows, peaks):
+        mode = payload.get("group_mode")
+        coordinates = {value: index for index, value in enumerate(self.pipeline_channel_ids or ())}
+        contacts = {contact.channel: (contact.probe, contact.shank) for contact in self.contacts}
+
+        def integers(key, fields=payload):
+            values = np.asarray(fields.get(key, []), dtype=float).reshape(-1)
+            if not np.all(np.isfinite(values) & (values == np.floor(values)) & (np.abs(values) < 2**53)):
+                raise ValueError(f"Invalid artifact {key}")
+            return values.astype(int)
+
+        def lane(scope, channels, selected):
+            valid = selected & _valid_intervals(rows)
+            stamps = rows[valid]
+            order = np.argsort(stamps[:, 0], kind="stable")
+            paired = len(peaks) == len(rows)
+            marked = peaks[selected] if paired else peaks
+            if stamps.size or np.isfinite(marked).any():
+                return EventLane(
+                    f"{name} · {scope}", color, stamps[order], np.sort(marked[np.isfinite(marked)]),
+                    True, peaks[valid][order] if paired else None,
+                    peaks[selected & ~valid & np.isfinite(peaks)] if paired else None,
+                    path, channels,
+                )
+            return None
+
+        all_rows = np.ones(len(rows), dtype=bool)
+        selections = []
+        try:
+            explicit = "display_scope" in payload
+            ids, groups = integers("channel_ids0"), integers("channel_group_ids")
+            if (mode not in ("all", "probe", "shank") or not len(ids) or len(ids) != len(groups)
+                    or len(set(ids)) != len(ids) or len(peaks) != len(rows)):
+                raise ValueError("Missing or inconsistent artifact scope")
+            if explicit:
+                scope = payload["display_scope"]
+                if (not isinstance(scope, dict) or integers("version", scope).tolist() != [1]
+                        or scope.get("scope_type") != mode
+                        or scope.get("interval_groups") != ("all_listed_groups" if name == "Artifact TTL" else "group_id")
+                        or integers("recording_channel_id_base", scope).tolist() != [0]
+                        or integers("dat_column_index_base", scope).tolist() != [0]
+                        or not np.array_equal(ids, integers("recording_channel_ids", scope))
+                        or not np.array_equal(groups, integers("group_ids", scope))):
+                    raise ValueError("Unsupported or inconsistent saved artifact binding")
+                columns = integers("dat_columns", scope)
+                probes = integers("probe_ids", scope)
+                shanks = integers("shank_ids", scope)
+                full_order = integers("recording_channel_ids0")
+                if (len(full_order) != self.count or len(set(full_order)) != self.count
+                        or len(columns) != len(ids) or len(set(columns)) != len(ids)
+                        or np.any(columns < 0) or np.any(columns >= self.count)
+                        or not np.array_equal(full_order[columns], ids)
+                        or np.any(ids < 0) or np.any(groups < 0)
+                        or len(probes) != len(ids) or len(shanks) != len(ids)):
+                    raise ValueError("Saved artifact binding does not match the recording columns")
+                if self.nonidentity_channels or getattr(self, "raw_acquisition", False):
+                    layouts = integers("raw_dat_columns_by_layout", scope).reshape(-1, self.count)
+                    if not {chunk.columns for chunk in self.chunks}.issubset(map(tuple, layouts)):
+                        raise ValueError("Saved artifact binding does not match the raw DAT layout")
+                coordinates = dict(zip(ids, columns, strict=True))
+                saved_contacts = dict(zip(columns, zip(probes, shanks, strict=True), strict=True))
+            elif not set(ids).issubset(coordinates):
+                raise ValueError("Missing recording channel coordinates")
+            event_groups = integers("group_id")
+            if not len(event_groups) and name == "Artifact TTL":
+                # The saved TTL windows were applied to each listed group.
+                event_groups = None
+            elif len(event_groups) != len(rows):
+                raise ValueError("Artifact group IDs do not match the intervals")
+            shank_groups = {}
+            if mode == "shank" and not explicit:
+                full_order = integers("recording_channel_ids0")
+                if not len(full_order) and len(ids) == len(coordinates):
+                    full_order = ids  # No channels were excluded from the saved processing order.
+                if (len(full_order) != len(coordinates) or set(full_order) != set(coordinates)
+                        or any(coordinates[ch] not in contacts for ch in full_order)):
+                    raise ValueError("Cannot verify the original shank numbering from the saved data")
+                for ch in full_order:
+                    pair = contacts[coordinates[ch]]
+                    shank_groups.setdefault(pair, len(shank_groups))
+            matched = np.zeros(len(rows), dtype=bool)
+            for group in sorted(set(groups)):
+                channels = frozenset(coordinates[ident] for ident in ids[groups == group])
+                if mode == "all":
+                    if group != 0:
+                        continue
+                    scope = "All groups"
+                else:
+                    if explicit:
+                        pairs = {saved_contacts[channel] for channel in channels}
+                        if any(
+                            channel in contacts and (
+                                contacts[channel][0] != saved_contacts[channel][0]
+                                or (mode == "shank" and contacts[channel][1] != saved_contacts[channel][1])
+                            )
+                            for channel in channels
+                        ):
+                            continue
+                        if any(probe < 0 or (mode == "shank" and shank < 0) for probe, shank in pairs):
+                            continue
+                    else:
+                        pairs = {contacts.get(channel) for channel in channels}
+                        if None in pairs:
+                            continue
+                    probes = {pair[0] for pair in pairs}
+                    if len(probes) != 1 or (mode == "shank" and len(pairs) != 1):
+                        continue
+                    probe = next(iter(probes))
+                    if not explicit:
+                        expected_group = probe if mode == "probe" else shank_groups[next(iter(pairs))]
+                        if group != expected_group:
+                            continue
+                    scope = f"P{probe}" if mode == "probe" else f"P{probe} S{next(iter(pairs))[1]}"
+                selected = all_rows if event_groups is None else event_groups == group
+                matched |= selected
+                selections.append((scope, channels, selected))
+            if not np.all(matched) or not selections:
+                selections.append(("Scope unknown", None, ~matched))
+        except (TypeError, ValueError, OverflowError):
+            selections = [("Scope unknown", None, all_rows)]
+        return [result for scope, channels, selected in selections if (result := lane(scope, channels, selected))]
 
     def load_events(self, session: dict) -> None:
         stem = f"{self.basename}."
-        folder = self.session_path.parent if self.session_path is not None else self.basepath
+        folder = self.event_directory()
         paths = sorted(folder.glob(f"{stem}*.events.mat"), key=lambda p: p.name.lower())
         primary = {"ripples": ("SWR", 0), "swr": ("SWR", 0), "artifactttl": ("Artifact TTL", 1),
                    "artifacthigh": ("Artifact high", 2)}
@@ -634,13 +921,15 @@ class LfpRecording:
                 continue
             name, color = primary.get(field.lower(), (field, 3 + len(self.lanes) % 3))
             try:
-                data = loadmat(path, simplify_cells=True)
-                payload = data.get(field)
-                if not isinstance(payload, dict):
-                    payload = next(
-                        (val for val in data.values() if isinstance(val, dict) and
-                         ("timestamps" in val or "peaks" in val)), {},
-                    )
+                if field.lower() in {"artifactttl", "artifacthigh"}:
+                    stamp = source_stamp(path)
+                    lanes = self._read_artifact_file(path, field, name, EVENT_COLORS[color])
+                    if source_stamp(path) != stamp:
+                        raise ValueError("Artifact file changed while it was being read.")
+                    self.artifact_stamps[path] = stamp
+                    self.lanes.extend(lanes)
+                    continue
+                payload = _event_payload(path, field)
                 rows = _interval_rows(payload.get("timestamps", []))
                 peaks = np.asarray(payload.get("peaks", []), dtype=float).reshape(-1)
                 valid = _valid_intervals(rows)
@@ -746,7 +1035,8 @@ class DatRecording(LfpRecording):
     def __init__(
         self, basepath: Path, *, xml_path: Path | None = None, chanmap: Path | None = None,
         order: list[str] | None = None, exclusions: list[str] | None = None, order_is_default: bool = False,
-        probe_assignments: list[dict] | None = None,
+        probe_assignments: list[dict] | None = None, preview_paths: list[Path] | None = None,
+        defer_events: bool = False,
     ) -> None:
         self.basepath = basepath
         self.basename = basepath.name
@@ -754,9 +1044,14 @@ class DatRecording(LfpRecording):
         adjacent_xml = basepath / f"{self.basename}.xml"
         xml_path = xml_path or (adjacent_xml if adjacent_xml.is_file() else None)
         self.explicit_subsession_selection = bool(exclusions or (order and not order_is_default))
-        paths = discover_subsessions(basepath, sort_files=True, alt_sort=None, ignore_folders=[],
-                                     subsession_order=order, subsession_exclusions=exclusions,
-                                     subsession_order_is_default=order_is_default)
+        # Browse already resolved and validated the complete candidate list.
+        # The runtime still independently discovers and verifies Run inputs.
+        paths = preview_paths if preview_paths is not None else discover_subsessions(
+            basepath, sort_files=True, alt_sort=None, ignore_folders=[],
+            subsession_order=order, subsession_exclusions=exclusions,
+            subsession_order_is_default=order_is_default,
+        )
+        self.raw_acquisition = bool(paths)
         direct = basepath / f"{self.basename}.dat"
         if not paths and order:
             raise ValueError("The requested epoch order has no matching acquisition files in this Basepath.")
@@ -798,6 +1093,7 @@ class DatRecording(LfpRecording):
         hardware_map = None
         if paths:
             intan_header = None
+            ordinary_intan = []
             requires_width = False
             unverified_epochs = []
             xml_width, xml_rate = bool(widths), bool(rates)
@@ -810,6 +1106,7 @@ class DatRecording(LfpRecording):
                     widths.append(_verified_width(wild.ephys_num_channels))
                     rates.append(float(wild.ephys_sampling_frequency))
                     continue
+                ordinary_intan.append(path)
                 rhd = _find_local_intan_rhd(path.parent)
                 if rhd is not None:
                     try:
@@ -835,26 +1132,42 @@ class DatRecording(LfpRecording):
                 raise ValueError("Cannot verify raw DAT channel count. Load the matching XML or acquisition metadata.")
             if len(set(widths)) > 1:
                 raise ValueError("Acquisition channel counts disagree across the selected metadata or epochs.")
-            catalog = build_acquisition_catalog(paths, widths[0] if widths else 0, "int16", intan_header)
-            if len(set(catalog.source_types)) > 1:
-                raise ValueError("Combined previews require a single acquisition format.")
-            self.count = _verified_width(catalog.amplifier_channels)
-            if widths and self.count != widths[0] and catalog.source_type != "openephys":
-                raise ValueError("Verified metadata and the acquisition catalog disagree on the DAT channel count.")
-            rates.extend(float(rate) for rate in catalog.ephys_sampling_frequencies_by_subsession if rate is not None)
-            self.chunks = []
-            for path, samples, width, indices in zip(
-                catalog.amplifier_paths, catalog.sample_counts, catalog.source_total_channels,
-                catalog.ephys_channel_indices_by_subsession, strict=True,
-            ):
-                columns = tuple(indices) if indices is not None else tuple(range(width))
-                if (len(columns) != self.count or len(set(columns)) != len(columns)
-                        or any(ch < 0 or ch >= width for ch in columns) or samples <= 0):
-                    raise ValueError(f"Unsafe acquisition channel mapping or empty epoch: {path}")
-                self.chunks.append(SignalChunk(path.resolve(), width, columns, samples))
-            names = list(catalog.subsession_names)
-            if catalog.source_type == "wildx_np":
-                hardware_map = channel_map_data(session_recordings(paths)[0], probe_assignments=probe_assignments)
+            if ordinary_intan == paths:
+                # The signal pane does not export auxiliary, ADC or digital
+                # streams. Retain Intan width and clock checks, reserving the
+                # full acquisition catalog for processing and richer formats.
+                self.count = widths[0]
+                columns = tuple(range(self.count))
+                self.chunks = [
+                    SignalChunk(
+                        path if preview_paths is not None else path.resolve(), self.count, columns,
+                        _validate_intan_recording(path, n_channels=self.count, dtype="int16"),
+                    )
+                    for path in paths
+                ]
+                names = [path.parent.name for path in paths]
+            else:
+                catalog = build_acquisition_catalog(paths, widths[0] if widths else 0, "int16", intan_header)
+                if len(set(catalog.source_types)) > 1:
+                    raise ValueError("Combined previews require a single acquisition format.")
+                self.count = _verified_width(catalog.amplifier_channels)
+                if widths and self.count != widths[0] and catalog.source_type != "openephys":
+                    raise ValueError("Verified metadata and the acquisition catalog disagree on the DAT channel count.")
+                rates.extend(float(rate) for rate in catalog.ephys_sampling_frequencies_by_subsession if rate is not None)
+                self.chunks = []
+                for path, samples, width, indices in zip(
+                    catalog.amplifier_paths, catalog.sample_counts, catalog.source_total_channels,
+                    catalog.ephys_channel_indices_by_subsession, strict=True,
+                ):
+                    columns = tuple(indices) if indices is not None else tuple(range(width))
+                    if (len(columns) != self.count or len(set(columns)) != len(columns)
+                            or any(ch < 0 or ch >= width for ch in columns) or samples <= 0):
+                        raise ValueError(f"Unsafe acquisition channel mapping or empty epoch: {path}")
+                    self.chunks.append(SignalChunk(path.resolve(), width, columns, samples))
+                names = list(catalog.subsession_names)
+                if catalog.source_type == "wildx_np":
+                    self.np_recordings = session_recordings(paths)
+                    hardware_map = channel_map_data(self.np_recordings[0], probe_assignments=probe_assignments)
         else:
             if session_width is not None:
                 widths.append(session_width)
@@ -910,7 +1223,7 @@ class DatRecording(LfpRecording):
             view_session = {**session, "epochs": []}
         self._configure_recording(
             view_session, xml_path, chanmap, hardware_map=hardware_map,
-            load_events=aligned, use_saved_epochs=not paths,
+            load_events=aligned, use_saved_epochs=not paths, defer_events=defer_events,
         )
         if self.session_path is None:
             self.notes.append("No matching session.mat. CellExplorer session-copy actions are unavailable.")
@@ -934,18 +1247,19 @@ class DatRecording(LfpRecording):
 def open_basepath_recording(
     basepath: Path, *, xml_path: Path | None = None, chanmap: Path | None = None, order: list[str] | None = None,
     exclusions: list[str] | None = None, order_is_default: bool = False,
-    probe_assignments: list[dict] | None = None,
+    probe_assignments: list[dict] | None = None, preview_paths: list[Path] | None = None,
+    defer_events: bool = False,
 ) -> LfpRecording:
     basepath = basepath.resolve(strict=True)
     try:
         return DatRecording(basepath, xml_path=xml_path, chanmap=chanmap, order=order,
                             exclusions=exclusions, order_is_default=order_is_default,
-                            probe_assignments=probe_assignments)
+                            probe_assignments=probe_assignments, preview_paths=preview_paths, defer_events=defer_events)
     except _NoDatRecording:
         lfp = basepath / f"{basepath.name}.lfp"
         if not lfp.is_file() or not lfp.with_suffix(".session.mat").is_file():
             raise
-        recording = LfpRecording(lfp, chanmap, xml_path=xml_path)
+        recording = LfpRecording(lfp, chanmap, xml_path=xml_path, defer_events=defer_events)
         if recording.general.get("name", basepath.name) != basepath.name:
             raise ValueError("The saved LFP session metadata belongs to a different recording.")
         return recording

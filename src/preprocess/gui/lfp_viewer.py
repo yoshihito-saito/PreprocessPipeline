@@ -4,24 +4,24 @@ import math
 import zlib
 from collections import defaultdict
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
-from matplotlib import colormaps
-from matplotlib.colors import to_hex
-from PySide6.QtCore import QBuffer, QElapsedTimer, QIODevice, QPointF, QRectF, QSignalBlocker, QTimer, Qt, Signal
-from PySide6.QtGui import QColor, QFont, QImage, QKeySequence, QMouseEvent, QPainter, QPainterPath, QPen, QPixmap, QShortcut
+from PySide6.QtCore import QByteArray, QBuffer, QDataStream, QElapsedTimer, QFileSystemWatcher, QIODevice, QPointF, QRectF, QSignalBlocker, QTimer, Qt, Signal
+from PySide6.QtGui import QColor, QFont, QImage, QKeySequence, QMouseEvent, QPainter, QPainterPath, QPen, QPixmap, QPolygonF, QShortcut
 from scipy import signal
-from scipy.io import loadmat
 from scipy.io.matlab import MatReadError
 from scipy.spatial import cKDTree
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QFrame, QGridLayout, QGroupBox,
-    QHBoxLayout, QLabel, QListWidget, QListWidgetItem, QMenu, QMessageBox,
+    QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMenu, QMessageBox,
     QPushButton, QScrollArea, QScrollBar, QSizePolicy, QSpinBox, QTabWidget, QToolButton, QToolTip, QVBoxLayout, QWidget,
     QWidgetAction,
 )
 
+from .background import start_background_read
+from .signal_palette import COLOR_MAP_NAMES, palette_colors
 from .lfp_recording import (
     EVENT_COLORS, ROLES, DisplayFilterBoundaryError, EventLane, LfpRecording, _interval_rows, save_session_copy,
 )
@@ -34,29 +34,25 @@ MUTED = "#a9adb5"
 GRID = "#34363b"
 SELECTION = "#273b52"
 SELECTION_EDGE = "#8eb9eb"
-BAD = "#ff818d"
+BAD = "#89919c"
+DEFAULT_SPACING = 10.0
+MAX_SPACING_RATIO = 9.6
 TAG_RING = "#d8dae0"
 HIDDEN = "#728090"
 GUTTER = 82
-FOOTER = 44
+FOOTER = 57
 ROLE_LABELS = {
     "Ripple": "Ripple", "RippleNoise": "Ripple noise", "Theta": "Theta",
     "SharpWave": "Sharp wave", "SlowWave": "Delta / slow wave", "DentateSpike": "Dentate hilus",
     "DentateMolecular": "Dentate molecular", "Bad": "Bad",
 }
-PALETTES = (
-    "summer", "white", "Greys", "Purples", "Blues", "Greens", "Oranges", "Reds",
-    "viridis", "plasma", "inferno", "magma", "spring", "autumn", "winter", "cool",
-    "Wistia", "rainbow", "RdGy", "PiYG", "PRGn", "BrBG", "PuOr", "RdBu",
-)
-# A diverging lookup table with a quiet zero, blue negative values and pale yellow positives.
-BITMAP_RGB = np.column_stack([
-    np.interp(np.arange(256), [0, 127, 255], values)
-    for values in ([54, 23, 255], [143, 30, 225], [235, 39, 143])
-]).astype(np.uint8)
+PALETTES = COLOR_MAP_NAMES
+@lru_cache(maxsize=len(PALETTES))
+def _bitmap_palette(name: str) -> np.ndarray:
+    return np.asarray([list(bytes.fromhex(color[1:])) for color in palette_colors(name, 256)], dtype=np.uint8)
 
 
-def _rgba(color: str, alpha: int) -> QColor:
+def _rgba(color: str | QColor, alpha: int) -> QColor:
     shade = QColor(color)
     shade.setAlpha(alpha)
     return shade
@@ -72,7 +68,7 @@ class _WaveformView:
     span: float
     channels: set[int] | None
     scroll: int
-    spacing: int
+    spacing: float
     event: tuple[int, float, int] | None
 
 
@@ -83,6 +79,20 @@ class _CanvasClick:
     timestamp: int
     previous: set[int]
     selection: set[int]
+
+
+@dataclass(frozen=True)
+class _SignalWindow:
+    times: np.ndarray
+    low: np.ndarray
+    high: np.ndarray
+    peak: np.ndarray
+    masked: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray, float]]
+
+    def trace(self, column: int) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
+        if column in self.masked:
+            return self.masked[column]
+        return self.times, self.low[:, column], self.high[:, column], self.peak[column]
 
 
 class SignalCanvas(QWidget):
@@ -101,9 +111,47 @@ class SignalCanvas(QWidget):
         self.cached = None
         self.render_key: tuple | None = None
         self.rendered: QPixmap | None = None
+        self._requested_window = None
+        self._failed_window = None
+        self._window_read = None
+        self._window_timer = QTimer(self)
+        self._window_timer.setInterval(8)
+        self._window_timer.timeout.connect(self._finish_window_read)
+        self._window_age = QElapsedTimer()
+        self.waveform_painted = False
+
+    def _mask_intervals(self, first: int, stop: int, lanes: tuple[EventLane, ...]):
+        rate = self.viewer.recording.rate
+
+        def sample_at_or_after(time: float) -> int:
+            sample = math.ceil(time * rate)
+            if (sample - 1) / rate >= time:
+                return sample - 1
+            return sample + int(sample / rate < time)
+
+        masks = []
+        for lane in lanes:
+            intervals, _ = lane.in_window(first / rate, stop / rate)
+            bounds = []
+            for start, end in intervals:
+                lo, hi = max(first, sample_at_or_after(start)), min(stop, sample_at_or_after(end))
+                if start < end and lo <= hi:
+                    bounds.append((lo, hi))
+            if bounds:
+                masks.append((lane.artifact_channels, tuple(bounds)))
+        return tuple(masks)
+
+    def _rows(self, channels: list[int], r: QRectF):
+        spacing = self.viewer.spacing
+        for index in range(len(channels)):
+            yield QRectF(r.left(), r.top() + index * spacing, r.width(), spacing)
+
+    def _row_at(self, y: float, channels: list[int]) -> int | None:
+        return next((index for index, row in enumerate(self._rows(channels, self.plot_rect()))
+                     if row.top() <= y < row.bottom()), None)
 
     def plot_rect(self) -> QRectF:
-        return QRectF(GUTTER, 10, max(1, self.width() - GUTTER - 12), self.viewer.signal_height())
+        return QRectF(GUTTER, 23, max(1, self.width() - GUTTER - 12), self.viewer.signal_height())
 
     def _time(self, x: float) -> float:
         r = self.plot_rect()
@@ -114,108 +162,238 @@ class SignalCanvas(QWidget):
         r = self.plot_rect()
         return r.left() + (time - self.viewer.start) * r.width() / self.viewer.span
 
-    def _window_data(self, channels: list[int], pixels: int):
+    def _request_window(self, channels: list[int], pixels: int, trace_masks: tuple[EventLane, ...]) -> None:
         view = self.viewer
         fs = view.recording.rate
         first = max(0, math.floor(view.start * fs))
         stop = min(view.sample_count, math.ceil((view.start + view.span) * fs))
-        requested = view.bandpass_enabled.isChecked()
-        boundary_issue = view.recording.display_filter_boundary_error() if requested else None
-        key = first, stop, tuple(channels), pixels, view.bandpass_revision, boundary_issue
-        if key == self.cache_key:
-            return self.cached
-        try:
-            if not view.source_available(force=True):
-                return None
-            if requested and not boundary_issue:
-                view.bandpass_short_epoch = False
-                try:
-                    window = view.recording.read_samples(
-                        first, stop, channels, transform=view.filter_epoch_window, padding=view.bandpass_padding,
-                    )
-                except DisplayFilterBoundaryError as exc:
-                    boundary_issue = str(exc)
-                else:
-                    boundary_issue = view.recording.display_filter_boundary_error()
-                if boundary_issue:
-                    window = view.recording.read_samples(first, stop, channels)
+        masks = self._mask_intervals(first, stop, trace_masks)
+        key = first, stop, tuple(channels), pixels, masks, view.bandpass_revision
+        self._requested_window = key
+        if key == self._failed_window or self._window_read is not None or (key == self.cache_key and not self._window_age.hasExpired(1000)):
+            return
+        recording, stamp = view.recording, view._source_stamp
+        sos = view.bandpass_sos if view.bandpass_enabled.isChecked() else None
+        padding, edge = view.bandpass_padding, view.bandpass_edge
+        verify_only = key == self.cache_key and sos is None
+        self._window_read = key, start_background_read(
+            lambda: SignalCanvas._read_window(recording, stamp, first, stop, channels, pixels, sos, padding, edge,
+                                             masks=masks, verify_only=verify_only)
+        )
+        self._window_timer.start()
+
+    def _finish_window_read(self) -> None:
+        key, future = self._window_read
+        if not future.done():
+            return
+        self._window_read = None
+        self._window_timer.stop()
+        if key == self._requested_window:
+            try:
+                result = future.result()
+            except _DisplayFilterError as exc:
+                self.cache_key = self.cached = None
+                self._failed_window = key
+                self.viewer.set_bandpass_window_status(str(exc))
+            except Exception as exc:
+                self.cache_key = self.cached = None
+                self.viewer.source_unavailable()
+                self.viewer.feedback.setToolTip(str(exc))
             else:
-                window = view.recording.read_samples(first, stop, channels)
-            if not view.source_available(force=True):
-                return None
-        except _DisplayFilterError as exc:
-            view.set_bandpass_window_status(str(exc))
+                self._window_age.start()
+                self._failed_window = None
+                if result is None:  # The sample window and the rendered layer are still valid.
+                    return
+                self.cache_key = key
+                self.cached, detail = result
+                self.viewer.set_bandpass_window_status(detail)
+        self.render_key = None
+        self.update()
+
+    @staticmethod
+    def _read_window(recording, stamp, first, stop, channels, pixels, sos, padding, edge, *, masks=(), verify_only=False):
+        expected = dict(zip(recording.source_paths, stamp, strict=True))
+        touched = set()
+        offset = 0
+        for chunk in recording.chunks:
+            if first < offset + chunk.samples and stop > offset:
+                touched.add(chunk.path)
+            offset += chunk.samples
+            if offset >= stop:
+                break
+
+        def verify_source() -> None:
+            if any(LfpViewer._file_stamp(path) != expected[path] for path in touched):
+                raise OSError("Recording changed while reading the signal preview.")
+
+        verify_source()
+        if verify_only:
             return None
-        except (OSError, ValueError):
-            view.source_unavailable()
-            return None
+        short_epoch = False
+
+        def transform(values):
+            nonlocal short_epoch
+            short_epoch |= len(values) - 1 < edge
+            return LfpViewer.filter_epoch_window(values, sos, edge)
+
+        boundary_issue = recording.display_filter_boundary_error() if sos is not None else None
+        if sos is not None and not boundary_issue:
+            try:
+                window = recording.read_samples(first, stop, channels, transform=transform, padding=padding)
+            except DisplayFilterBoundaryError as exc:
+                boundary_issue = str(exc)
+            else:
+                boundary_issue = recording.display_filter_boundary_error()
+        if sos is None or boundary_issue:
+            window = recording.read_samples(first, stop, channels)
+        verify_source()
         if not window.size:
-            return None
-        if requested:
-            view.set_bandpass_window_status(
-                f"Unavailable · showing unfiltered data. {boundary_issue}" if boundary_issue else
-                "On · reduced padding for a short epoch" if view.bandpass_short_epoch else ""
-            )
+            return None, ""
         step = max(1, math.ceil(len(window) / pixels))
         ix = np.arange(0, len(window), step)
+        boundaries = np.asarray(recording.signal_boundaries(), dtype=int)
+        cuts = boundaries[(first < boundaries) & (boundaries < stop)] - first
+        if cuts.size:
+            ix = np.union1d(ix, cuts)
+        stride = max(1, len(window) // max(2, pixels))
+        low, high, peak = SignalCanvas._summarize(window, ix, window[::stride])
+        masked = {}
+        for column, channel in enumerate(channels):
+            intervals = [(start - first, end - first) for scope, bounds in masks if channel in scope
+                         for start, end in bounds]
+            if not intervals:
+                continue
+            visible = np.ones(len(window), dtype=bool)
+            for start, end in intervals:
+                visible[start:end] = False
+            # Split only this channel's bins so its visible edge samples stay in
+            # the envelope without changing the sample grid of unmasked channels.
+            edges = np.asarray([edge for interval in intervals for edge in interval if 0 < edge < len(window)], dtype=int)
+            channel_ix = np.union1d(ix, edges)
+            values = window[:, column:column + 1].astype(np.float32, copy=True)
+            values[~visible] = np.nan
+            representative = values[visible]
+            thin = max(1, len(representative) // max(2, pixels))
+            bottom, top, norm = SignalCanvas._summarize(values, channel_ix, representative[::thin])
+            masked[column] = ((first + channel_ix) / recording.rate, bottom[:, 0], top[:, 0], norm[0])
+        detail = (f"Unavailable · showing unfiltered data. {boundary_issue}" if boundary_issue else
+                  "On · reduced padding for a short epoch" if short_epoch else "")
+        return _SignalWindow((first + ix) / recording.rate, low, high, peak, masked), detail
+
+    @staticmethod
+    def _summarize(window, ix, representative):
         low = np.minimum.reduceat(window, ix, axis=0).astype(np.float32)
         high = np.maximum.reduceat(window, ix, axis=0).astype(np.float32)
-        frame = np.arange(0, len(window), max(1, len(window) // 768))
-        baseline = np.median(window[frame], axis=0)
+        representative = representative.astype(np.float32, copy=False)
+        present = np.isfinite(representative)
+        if representative.size and present.all():
+            baseline = np.median(representative, axis=0)
+            peak = np.percentile(np.abs(representative - baseline), 98, axis=0)
+        else:
+            columns = present.any(axis=0)
+            baseline = np.zeros(window.shape[1], dtype=np.float32)
+            peak = np.ones(window.shape[1], dtype=np.float32)
+            if columns.any():
+                valid = np.where(present[:, columns], representative[:, columns], np.nan)
+                baseline[columns] = np.nanmedian(valid, axis=0)
+                peak[columns] = np.nanpercentile(np.abs(valid - baseline[columns]), 98, axis=0)
+        peak[peak == 0] = 1
         low -= baseline
         high -= baseline
-        self.cache_key = first, stop, tuple(channels), pixels, view.bandpass_revision, boundary_issue
-        self.cached = (first + ix) / fs, low, high
-        return self.cached
+        return low, high, peak
 
-    def _draw_signals(self, p: QPainter, r: QRectF, channels: list[int]) -> None:
+    def _draw_signals(self, p: QPainter, r: QRectF, channels: list[int], artifact_lanes=()) -> None:
         view = self.viewer
-        for row, channel in enumerate(channels):
-            top = r.top() + row * view.spacing
-            row_rect = QRectF(r.left(), top, r.width(), view.spacing)
-            if row % 2:
-                p.fillRect(row_rect, QColor("#1e1f23"))
+        bad_channels = view.bad_channels
+        data = self.cached if self.cache_key == self._requested_window else None
+        scale = view.scale_control.value()
+        label_font = p.font()
+        label_font.setPixelSize(max(1, min(p.fontMetrics().height(), int(view.spacing))))
+        p.save()
+        p.setFont(label_font)
+        rows = list(self._rows(channels, r))
+        for row, channel in zip(rows, channels, strict=True):
+            top, height = row.top(), row.height()
+            baseline = row.center().y()
             if channel in view.selected:
-                p.fillRect(QRectF(0, top, self.width() - 10, view.spacing), QColor(SELECTION))
-                p.fillRect(QRectF(0, top, 2, view.spacing), QColor(SELECTION_EDGE))
-            p.setPen(QColor(GRID))
-            p.drawLine(QPointF(r.left(), top + view.spacing / 2), QPointF(r.right(), top + view.spacing / 2))
-            p.setPen(QColor(TEXT if channel in view.selected else MUTED))
+                p.fillRect(QRectF(0, top, self.width() - 10, height), QColor(SELECTION))
+                p.fillRect(QRectF(0, top, 2, height), QColor(SELECTION_EDGE))
+            p.setPen(QColor("#2d333d"))
+            p.drawLine(QPointF(r.left(), baseline), QPointF(r.right(), baseline))
+            p.setPen(QColor(BAD if channel in bad_channels else "#b8c7da"))
             detail = view.recording.regions.get(channel, "")
-            prefix = "× " if channel in view.bad_channels else ""
+            prefix = "× " if channel in bad_channels else ""
             text = f"{prefix}{channel}  {detail}" if detail else f"{prefix}{channel}"
-            text = p.fontMetrics().elidedText(text, Qt.TextElideMode.ElideRight, GUTTER - 12)
-            p.drawText(QRectF(6, top, GUTTER - 10, view.spacing),
+            width = GUTTER - 10
+            text = p.fontMetrics().elidedText(text, Qt.TextElideMode.ElideRight, width)
+            p.drawText(QRectF(6, top, width, height),
                        Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, text)
-        data = self._window_data(channels, min(1500, max(1, int(r.width()))))
+        p.restore()
         if data is None:
             return
-        times, low, high = data
-        xs = r.left() + (times - view.start) * r.width() / view.span
-        amp = view.amplitude
         if view.bitmap:
-            values = np.where(np.abs(low) >= np.abs(high), low, high)
-            colors = BITMAP_RGB[np.rint(np.clip(values.T / amp, -1, 1) * 127 + 127).astype(np.uint8)]
+            xs = r.left() + (data.times - view.start) * r.width() / view.span
+            values = np.where(np.abs(data.low) >= np.abs(data.high), data.low, data.high)
+            values = np.where(np.isfinite(values), values, 0)
+            indices = np.rint((np.clip(values.T * scale / data.peak[:, None], -1, 1) + 1) * 127.5).astype(np.uint8)
+            colors = np.empty((*indices.shape, 3), dtype=np.uint8)
+            for row, channel in enumerate(channels):
+                if channel in bad_channels:
+                    colors[row] = indices[row, :, None]
+                else:
+                    colors[row] = _bitmap_palette(view.channel_palettes.get(channel, view.color_map.currentText()))[indices[row]]
             colors = np.ascontiguousarray(colors)
             bitmap = QImage(colors.data, colors.shape[1], colors.shape[0], colors.strides[0],
                             QImage.Format.Format_RGB888)
             p.drawImage(QRectF(xs[0], r.top(), max(1, r.right() - xs[0]), len(channels) * view.spacing),
                         bitmap)
         else:
-            dy = amp / (view.spacing * 0.46)
-            for row, channel in enumerate(channels):
-                y = r.top() + (row + 0.5) * view.spacing
-                upper = y - np.clip(high[:, row], -amp, amp) / dy
-                lower = y - np.clip(low[:, row], -amp, amp) / dy
-                line = QPainterPath(QPointF(float(xs[0]), float(upper[0])))
-                # The vertical extent preserves brief peaks at wide time windows.
-                for x, hi, lo in zip(xs, upper, lower):
-                    line.lineTo(float(x), float(hi))
-                    if hi != lo:
-                        line.lineTo(float(x), float(lo))
-                color = view.channel_color(channel)
-                p.setPen(QPen(QColor(color), 1.6 if channel in view.selected else 1.0))
-                p.drawPath(line)
+            for lane in artifact_lanes:
+                self._draw_artifact_rows(p, r, channels, lane)
+            # QDataStream encodes a polygon as a count and double-precision
+            # QPointF coordinates. Build it in bulk instead of appending Qt points.
+            boundaries = np.asarray(view.recording.signal_boundaries()) / view.recording.rate
+            boundary_times = boundaries[(data.times[0] < boundaries) & (boundaries <= data.times[-1])]
+            p.save()
+            # Trace excursions can overlap adjacent rows, but stay out of the labels and lanes.
+            p.setClipRect(r)
+            p.setPen(QPen(QColor(MUTED), 1, Qt.PenStyle.DotLine))
+            for time in boundary_times:
+                x = self._x(float(time))
+                p.drawLine(QPointF(x, r.top()), QPointF(x, r.bottom()))
+            for index, (row, channel) in enumerate(zip(rows, channels, strict=True)):
+                times, low, high, peak = data.trace(index)
+                xs = r.left() + (times - view.start) * r.width() / view.span
+                vertices = np.empty((2 * len(xs), 2), dtype=">f8")
+                vertices[:, 0] = np.repeat(xs, 2)
+                baseline = row.center().y()
+                gain = DEFAULT_SPACING * 0.35 * scale / peak
+                vertices[0::2, 1] = baseline - high * gain
+                vertices[1::2, 1] = baseline - low * gain
+                breaks = np.zeros(len(xs), dtype=bool)
+                breaks[np.searchsorted(times, boundary_times)] = True
+                for scope, bounds in self.cache_key[-2]:
+                    if channel in scope:
+                        # Even a sub-sample mask splits the polyline.
+                        seams = [lo / view.recording.rate for lo, hi in bounds
+                                 if lo == hi and times[0] < lo / view.recording.rate <= times[-1]]
+                        breaks[np.searchsorted(times, seams)] = True
+                valid = np.isfinite(low) & np.isfinite(high)
+                starts = np.flatnonzero(valid & (breaks | ~np.r_[False, valid[:-1]]))
+                ends = np.flatnonzero(valid & (np.r_[breaks[1:], True] | ~np.r_[valid[1:], False])) + 1
+                selected = channel in view.selected
+                p.setPen(QPen(QColor(view.channel_color(channel)), 1.6 if selected else 1.0))
+                for start, stop in zip(starts, ends, strict=True):
+                    points = vertices[2 * start:2 * stop]
+                    encoded = QByteArray(len(points).to_bytes(4, "big") + points.tobytes())
+                    stream = QDataStream(encoded)
+                    polygon = QPolygonF()
+                    stream >> polygon
+                    if len(points) == 2 and points[0, 1] == points[1, 1]:
+                        p.drawPoint(QPointF(*points[0]))
+                        continue
+                    p.drawPolyline(polygon)
+            p.restore()
 
     def paintEvent(self, _event) -> None:  # noqa: N802
         p = QPainter(self)
@@ -224,39 +402,55 @@ class SignalCanvas(QWidget):
         r = self.plot_rect()
         view = self.viewer
         channels = view.display_channels()
-        if not view.source_available():
+        enabled = view.enabled_lanes()
+        trace_masks = view.trace_masks(enabled)
+        if view._source_invalid or view.selection_unconfirmed:
             p.drawText(r, Qt.AlignmentFlag.AlignCenter.value | Qt.TextFlag.TextWordWrap.value,
                        "Recording changed or unavailable. Reload the Basepath preview.")
             return
         if channels and view.bandpass_error:
             p.drawText(r, Qt.AlignmentFlag.AlignCenter.value | Qt.TextFlag.TextWordWrap.value, view.bandpass_error)
         elif channels:
-            boundary_issue = view.recording.display_filter_boundary_error() if view.bandpass_enabled.isChecked() else None
-            key = (self.size(), r, view.start, view.span, view.spacing, view.amplitude, view.bitmap,
+            self._request_window(channels, min(1500, max(1, int(r.width()))), trace_masks)
+            key = (self.size(), r, view.start, view.span, view.spacing, view.scale_control.value(), view.bitmap,
                    tuple(channels), frozenset(view.selected), tuple(view.tags["Bad"]), view.bandpass_revision,
                    tuple(view.recording.regions.get(ch) for ch in channels),
-                   tuple(view.channel_color(ch) for ch in channels), boundary_issue)
+                   tuple(view.channel_color(ch) for ch in channels), tuple(id(lane) for lane in trace_masks))
             if key != self.render_key:
                 self.render_key = key
                 self.rendered = QPixmap(self.size())
                 self.rendered.fill(Qt.GlobalColor.transparent)
                 with QPainter(self.rendered) as signals:
-                    self._draw_signals(signals, r, channels)
+                    self._draw_signals(signals, r, channels, trace_masks)
             p.drawPixmap(0, 0, self.rendered)
+            if self.cache_key == self._requested_window and self.cached is not None:
+                self.waveform_painted = True
+                view.start_saved_events()
+            if self.cache_key != self._requested_window and self._failed_window != self._requested_window:
+                p.setPen(QColor(MUTED))
+                p.drawText(r, Qt.AlignmentFlag.AlignCenter, "Loading waveform…")
         else:
             p.drawText(r, Qt.AlignmentFlag.AlignCenter, "All channels hidden. Use Show all to restore them.")
         lanes_top = r.bottom() + 4
         p.save()
         p.setClipRect(r)
-        enabled = view.enabled_lanes()
         if view.overlay.isChecked():
             for _, lane in enabled:
-                self._draw_lane_marks(p, lane, r.top(), r.height(), overlay=True)
+                if not lane.artifact:
+                    self._draw_lane_marks(p, lane, r.top(), r.height(), overlay=True)
+                elif view.bitmap and lane.artifact_channels is not None:
+                    self._draw_artifact_rows(p, r, channels, lane)
         if view.current_event is not None:
             index, time, _ = view.current_event
             x = self._x(time)
-            p.setPen(QPen(QColor(view.recording.lanes[index].color), 1.4, Qt.PenStyle.DashLine))
-            p.drawLine(QPointF(x, r.top()), QPointF(x, r.bottom()))
+            lane = view.recording.lanes[index]
+            p.setPen(QPen(QColor(lane.color), 1.4, Qt.PenStyle.DashLine))
+            if not lane.artifact:
+                p.drawLine(QPointF(x, r.top()), QPointF(x, r.bottom()))
+            elif lane.artifact_channels is not None:
+                for row, channel in zip(self._rows(channels, r), channels, strict=True):
+                    if channel in lane.artifact_channels:
+                        p.drawLine(QPointF(x, row.top()), QPointF(x, row.bottom()))
         if self.drag is not None and self.drag_end is not None:
             area, _, _ = self._drag_area(self.drag, self.drag_end)
             if area is not None:
@@ -270,10 +464,16 @@ class SignalCanvas(QWidget):
         p.restore()
         for row, (_, lane) in enumerate(enabled):
             top = lanes_top + row * 19
-            p.fillRect(QRectF(0, top, self.width(), 18), QColor(PANEL))
+            active = lane is view._keyboard_lane
+            p.fillRect(QRectF(0, top, self.width(), 18), QColor(SELECTION if active else PANEL))
+            if active:
+                p.fillRect(QRectF(0, top, 2, 18), QColor(SELECTION_EDGE))
             p.fillRect(QRectF(6, top + 6, 3, 6), QColor(lane.color))
             p.setPen(QColor(MUTED))
-            label = p.fontMetrics().elidedText(lane.name, Qt.TextElideMode.ElideRight, GUTTER - 16)
+            text = lane.name.split(" · ", 1)[-1] if lane.artifact else lane.name
+            if text == "Scope unknown":
+                text = "Unknown"
+            label = p.fontMetrics().elidedText(text, Qt.TextElideMode.ElideRight, GUTTER - 16)
             p.drawText(QRectF(13, top, GUTTER - 16, 18), Qt.AlignmentFlag.AlignVCenter, label)
             p.save()
             p.setClipRect(QRectF(r.left(), top, r.width(), 18))
@@ -282,14 +482,20 @@ class SignalCanvas(QWidget):
         bottom = lanes_top + len(enabled) * 19 + 4
         p.setPen(QColor(GRID))
         p.drawLine(QPointF(r.left(), bottom), QPointF(r.right(), bottom))
-        for i in range(5):
-            x = r.left() + i * r.width() / 4
-            t = view.start + i * view.span / 4
-            p.setPen(QColor(MUTED))
-            p.drawLine(QPointF(x, bottom), QPointF(x, bottom + 5))
-            label = f"{t:.3f} s"
-            width = p.fontMetrics().horizontalAdvance(label)
-            p.drawText(QPointF(min(max(x - width / 2, r.left()), r.right() - width), bottom + 20), label)
+        self._draw_time_axis(p, r, bottom, above=False)
+        self._draw_time_axis(p, r, r.top(), above=True)
+
+    def _draw_time_axis(self, painter, rect, y, *, above):
+        view = self.viewer
+        painter.setPen(QColor(MUTED))
+        for index in range(5):
+            fraction = index / 4
+            x = rect.left() + fraction * rect.width()
+            painter.drawLine(QPointF(x, y), QPointF(x, y + (-5 if above else 5)))
+            label = f"{view.start + fraction * view.span:.3f} s"
+            width = painter.fontMetrics().horizontalAdvance(label)
+            label_x = min(max(x - width / 2, rect.left()), rect.right() - width)
+            painter.drawText(QPointF(label_x, y + (-8 if above else 20)), label)
 
     def _draw_lane_marks(self, p: QPainter, lane, y: float, height: float, *, overlay=False) -> None:
         view = self.viewer
@@ -305,6 +511,14 @@ class SignalCanvas(QWidget):
             x = self._x(peak)
             p.drawLine(QPointF(x, y), QPointF(x, y + height))
 
+    def _draw_artifact_rows(self, p: QPainter, r: QRectF, channels: list[int], lane: EventLane) -> None:
+        p.save()
+        p.setClipRect(r, Qt.ClipOperation.IntersectClip)
+        for row, channel in zip(self._rows(channels, r), channels, strict=True):
+            if channel in lane.artifact_channels:
+                self._draw_lane_marks(p, lane, row.top(), row.height(), overlay=True)
+        p.restore()
+
     def mousePressEvent(self, event) -> None:  # noqa: N802
         if event.button() == Qt.MouseButton.LeftButton:
             self.setFocus(Qt.FocusReason.MouseFocusReason)
@@ -315,10 +529,18 @@ class SignalCanvas(QWidget):
 
     def mouseMoveEvent(self, event) -> None:  # noqa: N802
         self.cursor = event.position()
+        index = self._event_lane_at(self.cursor.y())
+        lane = self.viewer.recording.lanes[index] if index is not None else None
+        self.setToolTip(lane.name if lane is not None else "")
         self.viewer.update_cursor_time()
         if self.drag is not None and self.plot_rect().contains(self.drag):
             self.drag_end = event.position()
         self.update()
+
+    def _event_lane_at(self, y: float) -> int | None:
+        row = math.floor((y - self.plot_rect().bottom() - 4) / 19)
+        enabled = self.viewer.enabled_lanes()
+        return enabled[row][0] if 0 <= row < len(enabled) else None
 
     def _drag_area(self, start: QPointF, stop: QPointF) -> tuple[QRectF | None, bool, bool]:
         r = self.plot_rect()
@@ -331,6 +553,19 @@ class SignalCanvas(QWidget):
         return QRectF(left, top, right - left, bottom - top), horizontal, vertical
 
     def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.RightButton and 0 <= event.position().x() < GUTTER:
+            channels = self.viewer.display_channels()
+            row = self._row_at(event.position().y(), channels)
+            if row is not None:
+                channel = channels[row]
+                if self.viewer.can_edit_manual_bad(channel) and channel not in self.viewer.bad_channels:
+                    menu = QMenu(self)
+                    menu.aboutToHide.connect(menu.deleteLater)
+                    menu.addAction(f"Mark channel {channel} as Bad",
+                                   lambda: self.viewer.manualBadRequested.emit(channel, True))
+                    menu.popup(event.globalPosition().toPoint())
+                event.accept()
+            return
         if event.button() != Qt.MouseButton.LeftButton or self.drag is None:
             return
         start, self.drag = self.drag, None
@@ -341,26 +576,30 @@ class SignalCanvas(QWidget):
             r = self.plot_rect()
             channels = self.viewer.display_channels()
             if vertical:
-                first = math.floor((area.top() - r.top()) / self.viewer.spacing)
-                last = math.ceil((area.bottom() - r.top()) / self.viewer.spacing)
-                selected_rows = set(channels[first:last])
+                selected_rows = {ch for row, ch in zip(self._rows(channels, r), channels, strict=True)
+                                 if row.top() < area.bottom() and area.top() < row.bottom()}
             else:
                 selected_rows = None
             times = (self._time(area.left()), self._time(area.right())) if horizontal else None
             self.viewer.zoom_waveform_selection(times, selected_rows)
         else:
-            row = int((start.y() - self.plot_rect().top()) // self.viewer.spacing)
             channels = self.viewer.display_channels()
-            if 0 <= row < len(channels):
+            row = self._row_at(start.y(), channels)
+            if row is not None:
+                self.viewer.select_event_lane(None)
                 self.viewer.select_canvas_channel(self, channels[row], start, self.press_time, event, from_probe=False)
             else:
-                lane_row = int((start.y() - self.plot_rect().bottom() - 4) // 19)
-                enabled = self.viewer.enabled_lanes()
-                if 0 <= lane_row < len(enabled):
-                    self.viewer.jump_to_nearest(enabled[lane_row][0], self._time(start.x()))
+                self.viewer.select_event_lane(self._event_lane_at(start.y()))
         self.update()
 
     def mouseDoubleClickEvent(self, event) -> None:  # noqa: N802
+        index = self._event_lane_at(event.position().y())
+        if event.button() == Qt.MouseButton.LeftButton and index is not None:
+            self.drag = self.drag_end = None
+            self.viewer.select_event_lane(index, toggle=False)
+            self.viewer.jump_to_nearest(index, self._time(event.position().x()))
+            event.accept()
+            return
         if event.button() == Qt.MouseButton.LeftButton and self.plot_rect().contains(event.position()):
             self.drag = None
             self.drag_end = None
@@ -378,7 +617,7 @@ class SignalCanvas(QWidget):
         if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
             self.viewer.zoom_time(1.25 ** steps, self._time(event.position().x()))
         elif event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
-            self.viewer.scale_spacing(1.15 ** steps)
+            self.viewer.scale_spacing(1.1 ** steps)
         elif steps:
             self.viewer.channel_scroll.setValue(self.viewer.channel_scroll.value() - int(np.sign(steps)) * 3)
         event.accept()
@@ -473,6 +712,14 @@ class ChannelGroupsCanvas(QWidget):
             if self.cell_rect(channel).contains(point):
                 return channel
         return None
+
+    def mouseDoubleClickEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton:
+            channel = self._hit(event.position())
+            if channel is None:
+                self.viewer.clear_channel_crop()
+            else:
+                self.viewer.toggle_selected_manual_bad(channel)
 
     def mousePressEvent(self, event) -> None:  # noqa: N802
         if event.button() == Qt.MouseButton.LeftButton:
@@ -831,10 +1078,12 @@ class ProbeCanvas(QWidget):
             self._overlap_timer.stop()
             self._overlap_request = None
             self.drag_start = self.drag_end = None
-            previous = self.viewer.selection_before_double_click(self, event)
-            self.viewer.clear_probe_crop()
-            self.viewer.restore_canvas_selection(previous)
-            self.update()
+            self.viewer.clear_canvas_click()
+            channel, choices, ambiguous = self._contact_at(event.position())
+            if channel is not None:
+                self.viewer.toggle_selected_manual_bad(channel)
+            elif not choices and not ambiguous:
+                self.viewer.clear_channel_crop()
             event.accept()
 
     def mouseMoveEvent(self, event) -> None:  # noqa: N802
@@ -957,6 +1206,7 @@ class EpochOverview(QWidget):
 
 class LfpViewer(QWidget):
     tagsChanged = Signal()
+    manualBadRequested = Signal(int, bool)
 
     def __init__(
         self, recording: LfpRecording, parent: QWidget | None = None, *,
@@ -967,12 +1217,26 @@ class LfpViewer(QWidget):
         self._detected_lane_indices: dict[str, int] = {}
         self._event_target_chosen = False
         self._initial_swr_selected = False
+        self._saved_events_read = None
+        self._artifact_stamps = recording.artifact_stamps
+        self._artifact_refresh_pending = True
+        self._artifact_watcher = QFileSystemWatcher(self)
+        self._artifact_watcher.directoryChanged.connect(self._queue_artifact_refresh)
+        self._artifact_watcher.fileChanged.connect(self._queue_artifact_refresh)
+        self._saved_events_timer = QTimer(self)
+        self._saved_events_timer.setInterval(40)
+        self._saved_events_timer.timeout.connect(self._finish_saved_events)
         self.sample_count = recording.sample_count
-        self._source_stamp = tuple(self._file_stamp(path) for path in recording.source_paths)
+        self._source_stamp = getattr(recording, "signal_source_stamp", None)
+        if self._source_stamp is None:
+            self._source_stamp = tuple(self._file_stamp(path) for path in recording.source_paths)
         self._source_timer = QElapsedTimer()
         self._source_timer.start()
         self._source_invalid = False
+        self.selection_unconfirmed = False
+        self.require_verified_paint = False
         self.metadata_stale = False
+        self.can_request_manual_bad = False
         self.tags = {role: list(channels) for role, channels in self.recording.source_tags.items()}
         self.tags["Bad"] = sorted(set(manual_bad or ()).intersection(range(recording.count)))
         self.pipeline_manual_bad = set(self.tags["Bad"])
@@ -989,30 +1253,34 @@ class LfpViewer(QWidget):
         self.probe_crop: set[int] | None = None
         self.waveform_crop: set[int] | None = None
         self._waveform_restore: _WaveformView | None = None
-        self._spacing_before_row_zoom: int | None = None
+        self._spacing_before_row_zoom: float | None = None
         self._canvas_click: _CanvasClick | None = None
         self.active_probe: int | None = None
         self.contacts_by_channel = {c.channel: c for c in self.recording.contacts}
         self.group_channels = self._channel_groups()
+        self.waveform_channel_order = (
+            tuple(channel for members in self.group_channels.values() for channel in members)
+            if self.contacts_by_channel else tuple(range(self.recording.count))
+        )
         self.probe_by_channel = {
             ch: group[0] for group, channels in self.group_channels.items() for ch in channels
         }
         self.trace_colors: dict[int, str] = {}
+        self.channel_palettes: dict[int, str] = {}
         self.palette_overrides: dict[tuple[str, object], str] = {}
         self._palette_keys: list[object] = []
         self.bandpass_sos: np.ndarray | None = None
         self.bandpass_revision = 0
         self.bandpass_padding = self.bandpass_edge = 0
         self.bandpass_error = ""
-        self.bandpass_short_epoch = False
         self.start = 0.0
         self.max_span = min(self.recording.duration, 60.0, 150_000 / self.recording.rate)
         self.default_span = min(self.max_span, 2.0)
         self.span = self.default_span
-        self.spacing = 31
-        self.amplitude = 350.0
+        self.spacing = DEFAULT_SPACING
         self.bitmap = False
         self.current_event: tuple[int, float, int] | None = None
+        self._keyboard_lane: EventLane | None = None
         self.setObjectName("signalWorkspace")
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -1021,6 +1289,7 @@ class LfpViewer(QWidget):
         self._build_toolbar(layout)
         self.epoch_bar = EpochOverview(self)
         layout.addWidget(self.epoch_bar)
+        self._build_time_controls(layout)
         layout.addWidget(self.bandpass_status)
         center = QFrame()
         center.setObjectName("signalSurface")
@@ -1036,7 +1305,6 @@ class LfpViewer(QWidget):
         layout.addWidget(center, 1)
         self.probe_panel = self._build_probe()
         self.tags_panel = self._build_tags_panel()
-        self._build_time_controls(layout)
 
         bottom = QHBoxLayout()
         self.timeline = QScrollBar(Qt.Orientation.Horizontal)
@@ -1044,23 +1312,10 @@ class LfpViewer(QWidget):
         self.timeline.setRange(0, 100_000)
         self.timeline.valueChanged.connect(self._seek_timeline)
         bottom.addWidget(self.timeline, 1)
-        info = QLabel(f"{self.recording.count} ch  ·  {self.recording.rate:g} Hz  ·  {self.recording.duration:.3f} s")
-        edges = self.recording.filter_edges
-        epochs = len(edges) - 1 if edges is not None else len(self.recording.chunks)
-        if epochs > 1:
-            info.setText(f"{epochs} epochs  ·  {info.text()}")
-        info.setObjectName("hintLabel")
-        bottom.addWidget(info)
         layout.addLayout(bottom)
-        self.feedback = QLabel()
-        self.feedback.setObjectName("hintLabel")
-        self.feedback.setWordWrap(True)
         if self.recording.notes:
             self.feedback.setText(self.recording.notes[0])
             self.feedback.setToolTip("\n".join(self.recording.notes))
-        else:
-            self.feedback.setText("Click a trace or contact to select it. Ctrl+click selects multiple channels.")
-        layout.addWidget(self.feedback)
         self.setTabOrder(self.start_control, self.span_control)
         self._bind_shortcuts()
         self._color_mode_changed()
@@ -1072,7 +1327,7 @@ class LfpViewer(QWidget):
         return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
 
     def source_available(self, *, force: bool = False) -> bool:
-        if self._source_invalid:
+        if self._source_invalid or self.selection_unconfirmed:
             return False
         if not force and not self._source_timer.hasExpired(1000):
             return True
@@ -1088,9 +1343,22 @@ class LfpViewer(QWidget):
 
     def source_unavailable(self) -> None:
         self._source_invalid = True
+        self.canvas.waveform_painted = False
+        self.canvas.update()
         self.feedback.setText("Recording changed or unavailable. Reload the Basepath preview.")
         self.save_button.setEnabled(False)
         self.save_button.setToolTip("Reopen the recording before saving assignments.")
+
+    def set_selection_unconfirmed(self, unconfirmed: bool) -> None:
+        if self.selection_unconfirmed == unconfirmed:
+            return
+        self.selection_unconfirmed = unconfirmed
+        if unconfirmed:
+            self.require_verified_paint = True
+            self.canvas.waveform_painted = False
+            self.canvas._requested_window = self.canvas.cache_key = self.canvas.cached = None
+            self.canvas.render_key = None
+        self.refresh_state()
 
     def _button(self, text: str, callback) -> QPushButton:
         button = QPushButton(text)
@@ -1118,20 +1386,24 @@ class LfpViewer(QWidget):
         toolbar.addWidget(QLabel("Scale"))
         self.scale_control = QDoubleSpinBox()
         self.scale_control.setDecimals(3)
-        self.scale_control.setRange(350.0 / 65_536.0, 350.0)
+        self.scale_control.setRange(0.05, 20.0)
         self.scale_control.setValue(1.0)
         self.scale_control.setSingleStep(0.1)
         self.scale_control.setAccessibleName("Trace scale multiplier")
+        self.scale_control.setToolTip("Trace gain. Waveforms may overlap at higher gain or tighter spacing.")
         self.scale_control.setKeyboardTracking(False)
         self.scale_control.valueChanged.connect(self._set_gain_scale)
         toolbar.addWidget(self.scale_control)
         toolbar.addWidget(QLabel("Spacing"))
-        self.spacing_control = QSpinBox()
-        self.spacing_control.setRange(14, 96)
-        self.spacing_control.setValue(self.spacing)
-        self.spacing_control.setSuffix(" px")
-        self.spacing_control.setAccessibleName("Channel spacing in pixels")
-        self.spacing_control.valueChanged.connect(self._set_spacing)
+        self.spacing_control = QDoubleSpinBox()
+        self.spacing_control.setDecimals(4)
+        self.spacing_control.setRange(0.0001, MAX_SPACING_RATIO)
+        self.spacing_control.setSingleStep(0.1)
+        self.spacing_control.setValue(1.0)
+        self.spacing_control.setSuffix("×")
+        self.spacing_control.setAccessibleName("Channel spacing multiplier")
+        self.spacing_control.setToolTip("Channel center spacing. 1× is 10 pixels.")
+        self.spacing_control.valueChanged.connect(self._set_spacing_ratio)
         toolbar.addWidget(self.spacing_control)
         toolbar.addStretch(1)
         toolbar.addWidget(self.controls_button)
@@ -1231,16 +1503,16 @@ class LfpViewer(QWidget):
             self.bandpass_status.setText(f"Bandpass · {detail}" if detail else "Bandpass on · display only")
         self.bandpass_status.setVisible(enabled)
 
-    def filter_epoch_window(self, values: np.ndarray) -> np.ndarray:
-        if self.bandpass_sos is None or len(values) < 2:
+    @staticmethod
+    def filter_epoch_window(values: np.ndarray, sos: np.ndarray, max_edge: int) -> np.ndarray:
+        if len(values) < 2:
             raise _DisplayFilterError("This window has an epoch too short to filter. Pan or turn Bandpass off.")
         output = np.empty(values.shape, dtype=np.float32)
-        edge = min(self.bandpass_edge, len(values) - 1)
-        self.bandpass_short_epoch |= edge < self.bandpass_edge
+        edge = min(max_edge, len(values) - 1)
         try:
             for first in range(0, values.shape[1], 12):
                 stop = min(first + 12, values.shape[1])
-                filtered = signal.sosfiltfilt(self.bandpass_sos, values[:, first:stop], axis=0, padlen=edge)
+                filtered = signal.sosfiltfilt(sos, values[:, first:stop], axis=0, padlen=edge)
                 if not np.isfinite(filtered).all() or np.max(np.abs(filtered)) > np.finfo(np.float32).max:
                     raise _DisplayFilterError("The filter produced non-finite values. Adjust the cutoffs.")
                 output[:, first:stop] = filtered
@@ -1266,6 +1538,7 @@ class LfpViewer(QWidget):
         self.mode.addItems(["Pan 25%", "Jump to event"])
         self.mode.setAccessibleName("Navigation mode")
         nav_row.addWidget(self.mode, 1)
+        self.mode.activated.connect(lambda _index: self.select_event_lane(None))
         box.addLayout(nav_row)
         self.event_target = QComboBox()
         self.event_target.setAccessibleName("Event type to navigate")
@@ -1311,6 +1584,10 @@ class LfpViewer(QWidget):
         view_actions.addWidget(self.show_all_button)
         box.addLayout(view_actions)
         box.addWidget(self._button("Save screenshot…", self.save_screenshot))
+        self.feedback = QLabel()
+        self.feedback.setObjectName("hintLabel")
+        self.feedback.setWordWrap(True)
+        box.addWidget(self.feedback)
         hint = QLabel("Drag to zoom time or channels. Double-click restores the prior view.\n"
                       "Ctrl+wheel zooms time · Shift+wheel changes spacing")
         hint.setWordWrap(True)
@@ -1336,10 +1613,7 @@ class LfpViewer(QWidget):
         self.probe_selector.currentIndexChanged.connect(self._probe_filter_changed)
         map_header.addWidget(self.probe_selector)
         box.addLayout(map_header)
-        self.map_status = QLabel()
-        self.map_status.setObjectName("hintLabel")
-        self.map_status.setWordWrap(True)
-        box.addWidget(self.map_status)
+        self.map_status = label
         self.probe = ProbeCanvas(self)
         self.channel_groups = ChannelGroupsCanvas(self)
         self.group_scroll = QScrollArea()
@@ -1366,6 +1640,7 @@ class LfpViewer(QWidget):
         self.channel_tabs.currentChanged.connect(self._channel_numbers_tab_changed)
         box.addWidget(self.channel_tabs, 1)
         legend = QLabel("0-based · Ctrl/Shift-click to select")
+        self.channel_scope_label = legend
         geometry_hint = QLabel("Wheel to zoom · right drag to pan · left drag to crop")
         geometry_hint.setObjectName("hintLabel")
         geometry_hint.setWordWrap(True)
@@ -1375,11 +1650,11 @@ class LfpViewer(QWidget):
         )
         legend.setObjectName("hintLabel")
         legend.setWordWrap(True)
-        geometry_hint.setToolTip("Right or middle drag pans. Fit restores the full map. "
-                                 "Ctrl-drag adds contacts to a geometry crop. Double-click clears the crop.")
+        geometry_hint.setToolTip("Right or middle drag pans. Double-click empty space to fit and clear the channel crop. "
+                                 "Double-click a selected contact to toggle manual Bad.")
         legend.setToolTip(
                           "Circle and diamond distinguish lower and higher Z at the same XY. "
-                          "Red outlines mark Bad. Pale outlines mark tagged channels.")
+                          "Gray contacts are Bad. Pale outlines mark tagged channels.")
         box.addWidget(legend)
         box.addWidget(geometry_hint)
         self.selection_label = QLabel()
@@ -1406,12 +1681,13 @@ class LfpViewer(QWidget):
         palette_form.setSpacing(4)
         self.color_map = QComboBox()
         self.color_map.addItems(PALETTES)
+        self.color_map.setCurrentText("summer")
         self.color_map.setAccessibleName("Waveform color map")
-        self.color_map.setToolTip("Colors the traces and contact dots. Bitmap uses signed amplitude colors.")
+        self.color_map.setToolTip("Palette for traces, contact dots, and bitmap amplitudes.")
         self.color_map.currentTextChanged.connect(self._refresh_colors)
         palette_form.addRow("Color map", self.color_map)
         self.color_mode = QComboBox()
-        self.color_mode.addItems(["all", "per group", "per region", "per probe"])
+        self.color_mode.addItems(["all", "per group", "per region", "per probe", "per shank"])
         self.color_mode.setAccessibleName("Waveform color mode")
         self.color_mode.currentTextChanged.connect(self._color_mode_changed)
         palette_form.addRow("Color mode", self.color_mode)
@@ -1433,6 +1709,11 @@ class LfpViewer(QWidget):
         partition_layout.addWidget(self.color_partition, 1)
         partition_layout.addWidget(self.partition_color_map, 1)
         color_layout.addWidget(self.partition_palette_row)
+        # Keep the QWidgetAction's size stable while its menu is open. Qt can
+        # otherwise compress the original rows when the partition row appears.
+        for combo in (self.color_map, self.color_mode, self.color_partition, self.partition_color_map):
+            combo.setMinimumHeight(max(28, combo.sizeHint().height()))
+        colors_panel.setMinimumSize(colors_panel.sizeHint())
         return panel
 
     def _build_tags_panel(self) -> QWidget:
@@ -1496,10 +1777,11 @@ class LfpViewer(QWidget):
         self._shortcuts = []
         for key, action in (
             ("Left", lambda: self.navigate(-1)), ("Right", lambda: self.navigate(1)),
-            ("Up", lambda: self.channel_scroll.setValue(self.channel_scroll.value() - 1)),
-            ("Down", lambda: self.channel_scroll.setValue(self.channel_scroll.value() + 1)),
+            ("Up", lambda: self._step_channel(-1)),
+            ("Down", lambda: self._step_channel(1)),
+            ("Ctrl+End", lambda: self.set_range(self.recording.duration - self.span, self.span)),
             ("Ctrl+I", lambda: self.scale_gain(1.25)), ("Ctrl+D", lambda: self.scale_gain(1 / 1.25)),
-            ("Ctrl+[", lambda: self.scale_spacing(1 / 1.2)), ("Ctrl+]", lambda: self.scale_spacing(1.2)),
+            ("Ctrl+[", lambda: self.scale_spacing(1 / 1.15)), ("Ctrl+]", lambda: self.scale_spacing(1.15)),
             ("Ctrl+S", self.save_screenshot),
         ):
             shortcut = QShortcut(QKeySequence(key), self)
@@ -1508,12 +1790,23 @@ class LfpViewer(QWidget):
             shortcut.activated.connect(action)
             self._shortcuts.append(shortcut)
 
+    def _step_channel(self, direction: int) -> None:
+        channels = self.available_channels()
+        if not channels:
+            return
+        selected = [index for index, channel in enumerate(channels) if channel in self.selected]
+        if selected:
+            target = (min(selected) if direction < 0 else max(selected)) + direction
+        else:
+            target = self.channel_scroll.value()
+        self.select_channel(channels[max(0, min(len(channels) - 1, target))])
+
     def update_shortcut_scope(self, focused: QWidget | None) -> None:
         active = (
             self.isVisible() and focused is not None
             and (focused in (self, self.probe_panel) or self.isAncestorOf(focused)
                  or self.probe_panel.isAncestorOf(focused) or self.tags_panel.isAncestorOf(focused))
-            and not isinstance(focused, (QComboBox, QDoubleSpinBox, QSpinBox, QListWidget))
+            and not isinstance(focused, (QComboBox, QDoubleSpinBox, QSpinBox, QLineEdit, QListWidget))
         )
         for shortcut in self._shortcuts:
             shortcut.setEnabled(active)
@@ -1523,7 +1816,7 @@ class LfpViewer(QWidget):
         self.canvas.update()
 
     def available_channels(self) -> list[int]:
-        return [ch for ch in range(self.recording.count) if self.channel_in_view(ch)]
+        return [ch for ch in self.waveform_channel_order if self.channel_in_view(ch)]
 
     def channel_in_view(self, channel: int) -> bool:
         return (
@@ -1545,7 +1838,7 @@ class LfpViewer(QWidget):
         self.selected.intersection_update(self.available_channels())
         self.channel_groups.update_groups()
         self.probe.update_geometry()
-        if self.color_mode.currentText() == "per probe":
+        if self.color_mode.currentText() in {"per probe", "per shank"}:
             self._color_mode_changed()
         self.refresh_state()
         self.channel_scroll.setValue(0)
@@ -1566,23 +1859,113 @@ class LfpViewer(QWidget):
         self.refresh_state()
         self.channel_scroll.setValue(0)
 
+    def clear_channel_crop(self) -> None:
+        self.probe_crop = self.waveform_crop = self._waveform_restore = None
+        if self._spacing_before_row_zoom is not None:
+            self.spacing = self._spacing_before_row_zoom
+            self._spacing_before_row_zoom = None
+        self.probe.fit_view()
+        self.refresh_state()
+        self.channel_scroll.setValue(0)
+
     def display_channels(self) -> list[int]:
         offset = self.channel_scroll.value()
-        size = max(1, self.signal_height() // self.spacing)
-        return self.available_channels()[offset:offset + size]
+        return self.available_channels()[offset:offset + self._channel_page_size()]
+
+    def _channel_page_size(self) -> int:
+        return max(1, math.floor(self.signal_height() / self.spacing + 1e-9))
 
     def signal_height(self) -> int:
         lanes = len(self.enabled_lanes())
         room = self.canvas.height() - FOOTER if hasattr(self, "canvas") else 450
         return max(self.spacing, room - lanes * 19)
 
-    def add_detected_events(self, path: Path, target: str, duration: float, *,
-                            payload: dict | None = None, focus: bool = True) -> None:
+    def start_saved_events(self) -> None:
+        recording = self.recording
+        if (not recording.event_timeline_verified or self._saved_events_read is not None
+                or self.metadata_stale or self._source_invalid or self.selection_unconfirmed):
+            return
+        if not self._artifact_watcher.directories():
+            self._artifact_watcher.addPath(str(recording.event_directory()))
+        session = recording.deferred_event_session
+        if session is not None:
+            self._saved_events_read = start_background_read(lambda: recording.read_deferred_events(session))
+        elif self._artifact_refresh_pending:
+            self._artifact_refresh_pending = False
+            stamps = self._artifact_stamps
+            self._saved_events_read = start_background_read(lambda: recording.read_artifact_updates(stamps))
+        else:
+            return
+        self._saved_events_timer.start()
+
+    def _queue_artifact_refresh(self, _path: str) -> None:
+        self._artifact_refresh_pending = True
+        self.start_saved_events()
+
+    def _finish_saved_events(self) -> None:
+        future = self._saved_events_read
+        if future is None or not future.done():
+            return
+        self._saved_events_timer.stop()
+        self._saved_events_read = None
+        if self.metadata_stale or self._source_invalid or self.selection_unconfirmed:
+            return
+        initial_read = self.recording.deferred_event_session is not None
+        self.recording.deferred_event_session = None
+        try:
+            if initial_read:
+                lanes, notes, self._artifact_stamps = future.result()
+                for lane in lanes:
+                    self._append_event_lane(lane, checked=lane.name == "SWR" or lane.artifact)
+            else:
+                self._artifact_stamps, updates, notes = future.result()
+                watched = set(self._artifact_watcher.files())
+                new_files = [str(path) for path, stamp in self._artifact_stamps.items()
+                             if stamp is not None and str(path) not in watched]
+                if new_files:
+                    self._artifact_watcher.addPaths(new_files)
+                if updates:
+                    checks = {
+                        (lane.source_path, lane.name): self.lane_checks.item(index).checkState()
+                        for index, lane in enumerate(self.recording.lanes) if lane.source_path in updates
+                    }
+                    self.remove_detected_events(set(), paths=set(updates))
+                    for lanes in updates.values():
+                        for lane in lanes:
+                            checked = checks.get((lane.source_path, lane.name), Qt.CheckState.Checked)
+                            self._append_event_lane(lane, checked=checked == Qt.CheckState.Checked)
+            self.recording.notes.extend(notes)
+            if notes:
+                self.feedback.setToolTip("\n".join(self.recording.notes))
+            self.update_channel_scroll()
+            self.canvas.update()
+        except Exception as exc:
+            if not initial_read:
+                paths = {lane.source_path for lane in self.recording.lanes if lane.artifact and lane.source_path}
+                self.remove_detected_events(set(), paths=paths)
+                self._artifact_stamps = {}
+            self.feedback.setText(str(exc))
+        self.start_saved_events()
+
+    def _append_event_lane(self, lane: EventLane, *, checked: bool) -> tuple[int, QListWidgetItem]:
+        index = len(self.recording.lanes)
+        self.recording.lanes.append(lane)
+        with QSignalBlocker(self.event_target), QSignalBlocker(self.lane_checks):
+            if not self.event_target.isEnabled():
+                self.event_target.clear()
+                self.event_target.setEnabled(True)
+            self.event_target.addItem(lane.name, index)
+            item = QListWidgetItem(lane.name)
+            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            item.setCheckState(Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked)
+            self.lane_checks.addItem(item)
+        return index, item
+
+    @staticmethod
+    def read_detected_event_lane(path: Path, target: str, duration: float, payload: dict) -> EventLane:
         from .lfp_detection import TARGETS
 
-        label, field, _, color = TARGETS[target]
-        if payload is None:
-            payload = loadmat(path, simplify_cells=True, variable_names=[field])[field]
+        _, _, _, color = TARGETS[target]
         stamps = _interval_rows(payload.get("timestamps", []))
         peaks = np.asarray(payload.get("peaks", []), dtype=float).reshape(-1)
         finite_peaks = peaks[np.isfinite(peaks)]
@@ -1598,33 +1981,29 @@ class LfpViewer(QWidget):
             paired = np.where(in_interval, peaks, np.nan)[order]
             extras = peaks[np.isfinite(peaks) & ~in_interval]
         name = {"Ripple": "SWR", "SlowWave": "Delta", "DentateSpike": "Dentate", "Theta": "Theta"}[target]
-        origin = path.resolve()
-        lane = EventLane(name, EVENT_COLORS[color], stamps[order], np.sort(finite_peaks),
-                         paired_peaks=paired, unpaired_peaks=extras, source_path=origin)
+        return EventLane(name, EVENT_COLORS[color], stamps[order], np.sort(finite_peaks),
+                         paired_peaks=paired, unpaired_peaks=extras, source_path=path.resolve())
+
+    def add_detected_event_lane(self, target: str, lane: EventLane, *, focus: bool = True) -> None:
+        from .lfp_detection import TARGETS
+
+        label = TARGETS[target][0]
         index = self._detected_lane_indices.get(target)
         if index is None:
             index = next((i for i, current in enumerate(self.recording.lanes)
-                          if current.source_path == origin), None)
+                          if current.source_path == lane.source_path), None)
         if index is None:
-            index = len(self.recording.lanes)
-            self.recording.lanes.append(lane)
-            with QSignalBlocker(self.event_target), QSignalBlocker(self.lane_checks):
-                if not self.event_target.isEnabled():
-                    self.event_target.clear()
-                    self.event_target.setEnabled(True)
-                self.event_target.addItem(name, index)
-                item = QListWidgetItem(name)
-                item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
-                item.setCheckState(Qt.CheckState.Checked)
-                self.lane_checks.addItem(item)
+            index, item = self._append_event_lane(lane, checked=True)
         else:
+            if self.recording.lanes[index] is self._keyboard_lane:
+                self.select_event_lane(None)
             self.recording.lanes[index] = lane
             item = self.lane_checks.item(index)
-            item.setText(name)
-            self.event_target.setItemText(index, name)
+            item.setText(lane.name)
+            self.event_target.setItemText(index, lane.name)
             item.setCheckState(Qt.CheckState.Checked)
         self._detected_lane_indices[target] = index
-        source_tip = f"{label} result\n{path}"
+        source_tip = f"{label} result\n{lane.source_path}"
         item.setToolTip(source_tip)
         self.event_target.setItemData(index, source_tip, Qt.ItemDataRole.ToolTipRole)
         initial_swr = target == "Ripple" and not self._initial_swr_selected
@@ -1645,6 +2024,8 @@ class LfpViewer(QWidget):
             indices.update(index for index, lane in enumerate(self.recording.lanes) if lane.source_path in paths)
         if not indices:
             return
+        if any(self.recording.lanes[index] is self._keyboard_lane for index in indices):
+            self.select_event_lane(None)
         with QSignalBlocker(self.event_target), QSignalBlocker(self.lane_checks):
             for index in sorted(indices, reverse=True):
                 del self.recording.lanes[index]
@@ -1668,15 +2049,29 @@ class LfpViewer(QWidget):
         checked = [(i, lane) for i, lane in enumerate(self.recording.lanes)
                    if self.lane_checks.item(i).checkState() == Qt.CheckState.Checked]
         target = self.event_target.currentData()
+        if self._keyboard_lane is not None:
+            target = next((i for i, lane in checked if lane is self._keyboard_lane), target)
         checked.sort(key=lambda entry: entry[0] != target)
         return sorted(checked[:limit], key=lambda entry: entry[0])
+
+    def trace_masks(self, enabled=None) -> tuple[EventLane, ...]:
+        if self.bitmap or not self.overlay.isChecked():
+            return ()
+        lanes = self.enabled_lanes() if enabled is None else enabled
+        return tuple(lane for _, lane in lanes if lane.artifact and lane.artifact_channels)
 
     def update_channel_scroll(self) -> None:
         if not hasattr(self, "channel_scroll"):
             return
-        page = max(1, self.signal_height() // self.spacing)
+        available = self.available_channels()
+        count = len(available)
+        with QSignalBlocker(self.spacing_control):
+            self.spacing_control.setValue(self.spacing / DEFAULT_SPACING)
+        page = self._channel_page_size()
+        # Keep the live top channel when a lane or resize changes the page size.
+        offset = min(self.channel_scroll.value(), count - 1)
+        self.channel_scroll.setRange(0, max(0, count - page, offset))
         self.channel_scroll.setPageStep(page)
-        self.channel_scroll.setRange(0, max(0, len(self.available_channels()) - page))
         checked = sum(
             self.lane_checks.item(i).checkState() == Qt.CheckState.Checked
             for i in range(self.lane_checks.count())
@@ -1730,7 +2125,7 @@ class LfpViewer(QWidget):
             self.set_range(times[0], times[1] - times[0])
         if channels is not None:
             self.waveform_crop = channels
-            spacing = min(self.spacing_control.maximum(), self.signal_height() // len(channels))
+            spacing = min(MAX_SPACING_RATIO * DEFAULT_SPACING, self.signal_height() / len(channels))
             if spacing > self.spacing:
                 if self._spacing_before_row_zoom is None:
                     self._spacing_before_row_zoom = self.spacing
@@ -1740,23 +2135,21 @@ class LfpViewer(QWidget):
             self.channel_scroll.setValue(0)
 
     def scale_gain(self, factor: float) -> None:
-        self.amplitude = min(65_536.0, max(1.0, self.amplitude / factor))
-        self.refresh_time()
+        self.scale_control.setValue(self.scale_control.value() * factor)
 
-    def _set_gain_scale(self, scale: float) -> None:
-        self.amplitude = min(65_536.0, max(1.0, 350.0 / scale))
-        self.refresh_time()
+    def _set_gain_scale(self, _scale: float) -> None:
+        self.canvas.update()
 
     def scale_spacing(self, factor: float) -> None:
-        self._set_spacing(max(14, min(96, round(self.spacing * factor))))
+        self.spacing_control.setValue(self.spacing_control.value() * factor)
 
-    def _set_spacing(self, spacing: int) -> None:
+    def _set_spacing_ratio(self, ratio: float) -> None:
         self._spacing_before_row_zoom = None
-        self.spacing = spacing
-        self.update_channel_scroll()
+        self.spacing = ratio * DEFAULT_SPACING
         self.refresh_time()
 
     def refresh_time(self) -> None:
+        self.update_channel_scroll()
         with QSignalBlocker(self.start_control), QSignalBlocker(self.span_control), QSignalBlocker(self.timeline):
             self.start_control.setValue(self.start)
             self.span_control.setValue(self.span)
@@ -1764,9 +2157,6 @@ class LfpViewer(QWidget):
             self.timeline.setEnabled(travel > 0)
             self.timeline.setValue(round(100_000 * self.start / travel) if travel > 0 else 0)
             self.timeline.setPageStep(max(1, round(100_000 * self.span / self.recording.duration)))
-        with QSignalBlocker(self.scale_control), QSignalBlocker(self.spacing_control):
-            self.scale_control.setValue(350.0 / self.amplitude)
-            self.spacing_control.setValue(self.spacing)
         self.update_cursor_time()
         self.epoch_bar.update()
         self.canvas.update()
@@ -1777,11 +2167,28 @@ class LfpViewer(QWidget):
         self.cursor_time_label.setText(time)
 
     def _lane_change(self, *_args) -> None:
+        if self._keyboard_lane is not None and not any(
+            lane is self._keyboard_lane for _, lane in self.enabled_lanes()
+        ):
+            self._keyboard_lane = None
+            self.current_event = None
         self.update_channel_scroll()
         self.canvas.update()
 
     def _event_target_activated(self, _index: int) -> None:
+        self.select_event_lane(None)
         self._event_target_chosen = True
+
+    def select_event_lane(self, index: int | None, *, toggle: bool = True) -> None:
+        lane = self.recording.lanes[index] if index is not None else None
+        if toggle and lane is self._keyboard_lane:
+            lane = None
+        if lane is self._keyboard_lane:
+            return
+        self._keyboard_lane = lane
+        self._clear_current_event()
+        if lane is not None:
+            self.feedback.setText(f"{lane.name} · Left/Right to navigate")
 
     def _clear_current_event(self, *_args) -> None:
         self.current_event = None
@@ -1816,20 +2223,21 @@ class LfpViewer(QWidget):
             self._jump_to(index, stamps, int(np.argmin(np.abs(stamps - time))))
 
     def navigate(self, direction: int) -> None:
-        if self.mode.currentIndex() == 0:
+        index = next((index for index, lane in self.enabled_lanes() if lane is self._keyboard_lane), None)
+        if index is None and self.mode.currentIndex() == 0:
             self.set_range(self.start + direction * self.span / 4, self.span)
             return
-        index = self.event_target.currentData()
+        if index is None:
+            index = self.event_target.currentData()
         if index is None:
             self.feedback.setText("No saved event lanes.")
             return
         stamps = self._event_times(index)
-        if self.current_event is not None and self.current_event[0] == index:
-            ix = self.current_event[2] + direction
-        else:
-            origin = self.start + self.span / 2
-            ix = np.searchsorted(stamps, origin, side="right" if direction < 0 else "left")
-            ix -= int(direction < 0)
+        origin = (self.current_event[1] if self.current_event is not None and self.current_event[0] == index
+                  else self.start + self.span / 2)
+        # An interval midpoint and its saved peak can differ by float rounding.
+        edge = origin + direction * 4 * math.ulp(origin)
+        ix = np.searchsorted(stamps, edge, side="left" if direction < 0 else "right") - int(direction < 0)
         if 0 <= ix < len(stamps):
             self._jump_to(index, stamps, int(ix))
         else:
@@ -1852,6 +2260,15 @@ class LfpViewer(QWidget):
                     return -contact.y, contact.x, contact.z if math.isfinite(contact.z) else 0, ch
 
                 members.sort(key=physical_order)
+
+            def shank_order(group: tuple[int, int]) -> tuple[int, float, int]:
+                probe, shank = group
+                left_edge = min((self.contacts_by_channel[ch].x for ch in groups[group]
+                                 if ch in self.contacts_by_channel), default=math.inf)
+                return probe, left_edge, shank
+
+            # ProbeCanvas lays out probes by ID and projects physical X left to right.
+            return {group: groups[group] for group in sorted(groups, key=shank_order)}
         elif self.recording.xml_groups:
             for i, members in enumerate(self.recording.xml_groups, 1):
                 groups[None, i].extend(members)
@@ -1868,13 +2285,16 @@ class LfpViewer(QWidget):
     def _color_partitions(self) -> dict[object, list[int]]:
         groups = self.group_channels
         mode = self.color_mode.currentText()
+        if mode == "per shank":
+            if self.recording.normalized_chanmap is None:
+                return {None: list(self.waveform_channel_order)}
+            return dict(groups)
         if mode == "per group":
             return dict(groups)
-        channels = [channel for members in groups.values() for channel in members]
         if mode == "all":
-            return {None: channels}
+            return {None: list(self.waveform_channel_order)}
         partitions = defaultdict(list)
-        for channel in channels:
+        for channel in self.waveform_channel_order:
             key = (self.recording.regions.get(channel, "Unassigned") if mode == "per region"
                    else self.probe_by_channel[channel])
             partitions[key].append(channel)
@@ -1887,13 +2307,15 @@ class LfpViewer(QWidget):
         self._palette_keys = list(self._color_partitions())
         if mode == "per probe" and self.active_probe is not None:
             self._palette_keys = [self.active_probe]
+        elif mode == "per shank" and self.active_probe is not None:
+            self._palette_keys = [key for key in self._palette_keys if key is not None and key[0] == self.active_probe]
         self._palette_regions = tuple(self.recording.regions.items())
         with QSignalBlocker(self.color_partition):
             self.color_partition.clear()
             if mode != "all":
                 for key in self._palette_keys:
-                    if mode == "per group":
-                        name = self.group_name(key)
+                    if mode in {"per group", "per shank"}:
+                        name = self.group_name(key) if key is not None else "Unassigned shank"
                     elif mode == "per probe":
                         name = f"Probe {key}" if key is not None else "Unassigned probe"
                     else:
@@ -1902,7 +2324,7 @@ class LfpViewer(QWidget):
                 if previous_index >= 0 and previous_key in self._palette_keys:
                     self.color_partition.setCurrentIndex(self._palette_keys.index(previous_key))
         self.color_partition.setEnabled(len(self._palette_keys) > 1)
-        self.partition_palette_row.setVisible(mode != "all")
+        self.partition_palette_row.setEnabled(mode != "all")
         self._sync_partition_palette()
         self._refresh_colors()
 
@@ -1930,17 +2352,20 @@ class LfpViewer(QWidget):
         mode = self.color_mode.currentText()
         base = self.color_map.currentText()
         self.trace_colors = {}
+        self.channel_palettes = {}
         for key, channels in self._color_partitions().items():
             name = self.palette_overrides.get((mode, key), base)
-            colors = ([TEXT] * len(channels) if name == "white" else [
-                to_hex(color) for color in colormaps[name](np.linspace(0.0, 1.0, len(channels)))
-            ])
+            colors = palette_colors(name, len(channels))
             self.trace_colors.update(zip(channels, colors, strict=True))
+            self.channel_palettes.update(dict.fromkeys(channels, name))
+        self.canvas.render_key = None
         self.canvas.update()
         self.channel_groups.update()
         self.probe.update()
 
     def channel_color(self, channel: int) -> str:
+        if channel in self.bad_channels:
+            return BAD
         return self.trace_colors.get(channel, TEXT)
 
     def draw_contact(
@@ -2009,6 +2434,15 @@ class LfpViewer(QWidget):
     @property
     def bad_channels(self) -> set[int]:
         return self.recording.protected | set(self.tags["Bad"])
+
+    def can_edit_manual_bad(self, channel: int) -> bool:
+        return (self.can_request_manual_bad and not self.metadata_stale and not self._source_invalid
+                and not self.selection_unconfirmed
+                and self.recording.pipeline_channel_ids is not None and channel not in self.recording.protected)
+
+    def toggle_selected_manual_bad(self, channel: int | None) -> None:
+        if channel is not None and channel in self.selected and self.can_edit_manual_bad(channel):
+            self.manualBadRequested.emit(channel, channel not in self.pipeline_manual_bad)
 
     def eligible_for_role(self, role: str) -> set[int]:
         if self.metadata_stale:
@@ -2127,6 +2561,12 @@ class LfpViewer(QWidget):
         self._probe_filter_changed(0)
 
     def refresh_state(self) -> None:
+        scope = self.recording.count
+        if self.active_probe is not None:
+            scope = sum(probe == self.active_probe for probe in self.probe_by_channel.values())
+        shown = len(self.available_channels())
+        self.channel_scope_label.setText(f"{shown} of {scope} channels in waveforms"
+                                         if shown != scope else "0-based · Ctrl/Shift-click to select")
         selected = sorted(self.selected)
         if len(selected) == 1:
             ch = selected[0]
@@ -2146,7 +2586,8 @@ class LfpViewer(QWidget):
         self.show_all_button.setEnabled(bool(self.hidden or self.probe_crop is not None
                                              or self.waveform_crop is not None or self.active_probe is not None))
         visible_selection = self._visible_selection()
-        available = not self.metadata_stale and not self._source_invalid and not self.tag_destination_blocked
+        available = not (self.metadata_stale or self._source_invalid or self.selection_unconfirmed
+                         or self.tag_destination_blocked)
         for role, button in self.role_buttons.items():
             assigned = visible_selection.intersection(self.tags[role])
             button.setEnabled(available and len(visible_selection) == 1 and
@@ -2164,18 +2605,22 @@ class LfpViewer(QWidget):
             self.role_values[role].setText(", ".join(map(str, self.tags[role])) or "—")
         name = (self.recording.map_path.name if self.recording.map_path is not None else
                 "Recorded probe geometry" if self.recording.map_layout is not None else "No chanMap loaded")
-        self.map_status.setText(f"{name}  ·  {len(self.recording.protected)} protected")
-        self.map_status.setToolTip(
+        region_source = ("Current anatomical assignments" if self.recording.anatomical_overrides is not None else
+                         self.recording.anatomical_map_path or self.recording.session_path)
+        anatomy_detail = self.recording.anatomical_map_issue or self.recording.anatomical_csv_issue
+        self.map_status.setToolTip("\n".join(filter(None, (
+            name, f"Anatomical labels: {region_source or 'None'}", anatomy_detail,
             f"Session Bad: {len(self.recording.source_bad)}\n"
             f"XML skipped: {len(self.recording.xml_skipped)}\n"
             f"Outside XML spike groups: {len(self.recording.xml_omitted)}\n"
-            f"Map disconnected: {len(self.recording.map_bad)}\nManual Bad: {len(self.tags['Bad'])}"
-        )
+            f"Map disconnected: {len(self.recording.map_bad)}\nManual Bad: {len(self.tags['Bad'])}",
+        ))))
         conflicts = self.recording.assignment_conflicts(self.tags)
         self.conflict_label.setVisible(bool(conflicts))
         self.conflict_label.setToolTip("\n".join(conflicts))
         can_copy = self.recording.session_path is not None
-        restriction = ("Metadata changed. Reload to apply new channel settings." if self.metadata_stale else
+        restriction = ("Reconfirm the recording to use these assignments." if self.selection_unconfirmed else
+                       "Metadata changed. Reload to apply new channel settings." if self.metadata_stale else
                        self.recording.channel_mapping_issue)
         self.save_button.setEnabled(can_copy and not restriction and not conflicts and not self._source_invalid
                                     and not self.tag_destination_blocked and not self.manual_bad_issue)
@@ -2295,6 +2740,10 @@ class LfpViewer(QWidget):
             self.mark_tags_saved()
 
     def save_screenshot(self) -> None:
+        if self.display_channels() and (self.canvas.cached is None or
+                                        self.canvas.cache_key != self.canvas._requested_window):
+            QMessageBox.information(self, "Save screenshot", "Wait for the current waveform to finish loading.")
+            return
         filename, _ = QFileDialog.getSaveFileName(
             self, "Save Signal Viewer screenshot", str(Path.home() / f"{self.recording.basename}.signal.png"),
             "PNG image (*.png)", options=QFileDialog.Option.DontConfirmOverwrite,
@@ -2318,10 +2767,21 @@ class LfpViewer(QWidget):
             QMessageBox.warning(self, "Save screenshot", str(exc))
 
     def release(self) -> None:
+        watched_paths = self._artifact_watcher.directories() + self._artifact_watcher.files()
+        if watched_paths:
+            self._artifact_watcher.removePaths(watched_paths)
+        self._saved_events_timer.stop()
+        if self._saved_events_read is not None:
+            self._saved_events_read.cancel()
+            self._saved_events_read = None
         for shortcut in self._shortcuts:
             shortcut.setEnabled(False)
         self.canvas.cache_key = self.canvas.render_key = None
         self.canvas.cached = self.canvas.rendered = None
+        self.canvas._window_timer.stop()
+        if self.canvas._window_read is not None:
+            self.canvas._window_read[1].cancel()
+            self.canvas._window_read = None
         self.probe_panel.deleteLater()
         self.tags_panel.deleteLater()
         self.deleteLater()

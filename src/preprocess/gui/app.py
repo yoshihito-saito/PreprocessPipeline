@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import csv
+from copy import deepcopy
 import hashlib
+import argparse
 import json
 import os
 import re
@@ -18,10 +20,13 @@ from typing import TYPE_CHECKING, Any, Callable
 
 import numpy as np
 from scipy.io import loadmat
+from scipy.io.matlab import MatReadError
+
+from .background import start_background_read
 
 from PySide6.QtCore import (
     QEventLoop, QFileSystemWatcher, QPointF, QProcess, QProcessEnvironment,
-    QRectF, QSignalBlocker, Qt, QTimer, QUrl, Signal,
+    QRectF, QSignalBlocker, QStandardPaths, Qt, QTimer, QUrl, Signal,
 )
 from PySide6.QtGui import QColor, QDesktopServices, QPainter, QPalette, QPen, QTextCharFormat, QTextCursor
 from PySide6.QtWidgets import (
@@ -41,6 +46,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QInputDialog,
     QLabel,
+    QProgressDialog,
     QLineEdit,
     QListWidget,
     QMainWindow,
@@ -54,6 +60,7 @@ from PySide6.QtWidgets import (
     QSpinBox,
     QSplitter,
     QStackedWidget,
+    QTabBar,
     QTabWidget,
     QTableWidget,
     QTableWidgetItem,
@@ -106,7 +113,7 @@ from src.worker_defaults import default_worker_count, normalize_worker_count
 from src.execution.backends import SlurmCapabilities, detect_slurm_capabilities
 from src.execution.controller import create_run, resolve_backend
 from src.execution.models import BackendName, RequestedBackend, StageName, StageStatus
-from src.execution.store import RunStore, read_json
+from src.execution.store import RunStore, atomic_write_text, read_json
 
 from .config_model import (
     SORTING_OUTPUT_PATTERNS,
@@ -121,20 +128,24 @@ from .config_model import (
     parse_int_list,
     postprocess_output_folder_for_sorting,
     resolve_existing_session_settings,
+    verify_config_output,
+    verify_recorded_source,
     load_local_session_resume,
     prepare_session_sorter_config,
 )
 from .anatomical_map import (
+    ANATOMICAL_SOURCE_FILES,
     AnatomicalChannelGroup,
     AnatomicalMapError,
+    anatomical_csv_layout,
     channel_groups_from_chanmap_data,
     is_atlaxis_anatomical_csv,
     load_anatomical_map_csv,
     parse_anatomical_map_csv,
     parse_atlaxis_anatomical_csv,
-    save_anatomical_map_csv,
+    save_bound_anatomical_csv,
 )
-from .preflight import CheckResult, run_preflight
+from .preflight import CheckResult, postprocess_binary_identity, run_preflight
 from .run_pipeline import ERROR_PREFIX, RESULT_PREFIX
 
 if TYPE_CHECKING:
@@ -284,8 +295,18 @@ def _settings_as_parameter_defaults(settings: PipelineGuiSettings) -> PipelineGu
     defaults.local_root = ""
     defaults.source_basepath = ""
     defaults.existing_session_dir = ""
+    defaults.xml_path = ""
     defaults.chanmap_path = ""
+    defaults.multi_day_enabled = False
+    defaults.multi_day_name = ""
+    defaults.multi_day_session_paths = []
+    defaults.multi_day_selected_subepoch_paths = []
+    defaults.multi_day_subepoch_order = []
+    defaults.subsession_order = []
+    defaults.subsession_exclusions = []
+    defaults.subsession_order_is_default = False
     defaults.preprocess.reject_channels = []
+    defaults.preprocess.probe_assignments = []
     defaults.preprocess.matlab_path = ""
     defaults.execution.matlab_path = ""
     defaults.execution.workspace = ""
@@ -293,6 +314,46 @@ def _settings_as_parameter_defaults(settings: PipelineGuiSettings) -> PipelineGu
     defaults.postprocess.sorting_phy_folder = ""
     defaults.postprocess.sorting_search_root = ""
     defaults.postprocess.dat_path = ""
+    defaults.postprocess.cell_explorer_sorting_folders = []
+    return defaults
+
+
+def _last_settings_path() -> Path:
+    folder = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppLocalDataLocation)
+    return Path(folder) / "preprocess-pipeline-last-settings.json"
+
+
+def _is_common_sorter_path(text: str) -> bool:
+    """Only the repository's sorter assets are known to be reusable defaults."""
+    if not text:
+        return True
+    candidate = Path(text).expanduser()
+    if not candidate.is_absolute():
+        candidate = REPO_ROOT / candidate
+    sorter_root = REPO_ROOT / "sorter"
+    return (Path(os.path.abspath(candidate)).is_relative_to(sorter_root)
+            and candidate.resolve().is_relative_to(sorter_root.resolve()))
+
+
+def _last_session_independent_settings(settings: PipelineGuiSettings) -> PipelineGuiSettings:
+    defaults = _settings_as_parameter_defaults(settings)
+    default_path, default_config = SORTER_DEFAULTS.get(defaults.preprocess.sorter, ("", ""))
+    if not _is_common_sorter_path(defaults.preprocess.sorter_path):
+        defaults.preprocess.sorter_path = default_path
+    if not _is_common_sorter_path(defaults.preprocess.sorter_config_path):
+        defaults.preprocess.sorter_config_path = default_config
+    defaults.preprocess.sw_channels = []
+    defaults.preprocess.theta_channels = []
+    defaults.preprocess.remove_ttl_artifacts = False
+    defaults.preprocess.artifact_ttl_group_mode = "none"
+    defaults.preprocess.artifact_ttl_channel = 0
+    defaults.preprocess.overwrite = False
+    defaults.postprocess.overwrite = False
+    defaults.behavior.camera_adc_channel = 0
+    defaults.behavior.camera_sync_selection = "auto"
+    defaults.behavior.calibration_pixel_distance = 0.0
+    defaults.behavior.dlc_batch_path = ""
+    defaults.behavior.overwrite = False
     return defaults
 
 
@@ -1655,6 +1716,8 @@ class BrainRegionEditorDialog(QDialog):
         channel_regions: dict[int, str],
         default_save_path: Path,
         parent: QWidget | None = None,
+        *,
+        save_regions: Callable[[Path, dict[int, str]], Path],
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("Edit anatomical map")
@@ -1683,6 +1746,7 @@ class BrainRegionEditorDialog(QDialog):
         )
         self.groups = groups
         self.default_save_path = default_save_path
+        self._save_regions = save_regions
         self.viewer = BrainRegionProbeWidget(groups, channel_regions)
         self.region_list = QListWidget()
         self.status = QLabel(f"Default save: {default_save_path}")
@@ -1714,7 +1778,7 @@ class BrainRegionEditorDialog(QDialog):
         side.addWidget(save_as)
         side.addWidget(self.status)
         dialog_buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Apply | QDialogButtonBox.StandardButton.Cancel)
-        dialog_buttons.button(QDialogButtonBox.StandardButton.Apply).clicked.connect(self.accept)
+        dialog_buttons.button(QDialogButtonBox.StandardButton.Apply).clicked.connect(self._apply)
         dialog_buttons.rejected.connect(self.reject)
         side.addWidget(dialog_buttons)
         layout.addLayout(side)
@@ -1755,14 +1819,21 @@ class BrainRegionEditorDialog(QDialog):
             str(self.default_save_path),
             "CSV files (*.csv);;All files (*)",
         )
-        if not path:
-            return
+        if path:
+            self._write_regions(Path(path))
+
+    def _apply(self) -> None:
+        if self._write_regions(self.default_save_path):
+            self.accept()
+
+    def _write_regions(self, path: Path) -> bool:
         try:
-            saved = save_anatomical_map_csv(path, self.groups, self.viewer.channel_regions)
-        except (AnatomicalMapError, OSError) as exc:
+            saved = self._save_regions(path, self.channel_regions)
+        except (OSError, KeyError, TypeError, ValueError, SyntaxError, RuntimeError, MatReadError) as exc:
             QMessageBox.critical(self, "Anatomical map", str(exc))
-            return
+            return False
         self.status.setText(f"Saved anatomical map: {saved}")
+        return True
 
     def _show_help(self) -> None:
         QMessageBox.information(
@@ -1774,6 +1845,7 @@ class BrainRegionEditorDialog(QDialog):
                     "Ctrl+click to add or remove individual channels.",
                     "Drag an empty area to select a block of channels.",
                     "Assign Region writes the label to all selected channels.",
+                    "Clear Region keeps those channels blank when the saved map is reopened.",
                     "Save anatomical map as CSV writes the pyNeuroscope-compatible anatomical_map.csv.",
                     "Displayed channel numbers are 0-based; saved CellExplorer channels are 1-based.",
                 ]
@@ -2284,12 +2356,14 @@ class SubsessionOrderTable(QTableWidget):
         paths: list[Path],
         parent: QWidget | None = None,
         *,
-        excluded: list[str] | None = None,
+        excluded: list[str] | list[Path] | None = None,
+        resolved: bool = False,
     ) -> None:
         super().__init__(parent)
-        self._basepath = Path(basepath).expanduser().resolve()
-        self._paths = [Path(path).expanduser().resolve() for path in paths]
-        self._excluded = {_resolve_subsession_entry(path, self._basepath) for path in (excluded or ())}
+        self._basepath = basepath if resolved else basepath.expanduser().resolve()
+        self._paths = list(paths) if resolved else [path.expanduser().resolve() for path in paths]
+        self._excluded = ({Path(path) for path in (excluded or ())} if resolved else
+                          {_resolve_subsession_entry(str(path), self._basepath) for path in (excluded or ())})
         self.setColumnCount(4)
         self.setHorizontalHeaderLabels(["Use", "Order", "Subsession", "Discovered path"])
         self.setWordWrap(False)
@@ -2328,7 +2402,7 @@ class SubsessionOrderTable(QTableWidget):
         try:
             relative = path.relative_to(self._basepath)
         except ValueError:
-            return path.parent.name if path.is_file() else path.name
+            return path.parent.name if path.suffix == ".dat" else path.name
         if not relative.parts:
             return path.name
         return relative.parts[0]
@@ -2805,13 +2879,18 @@ class CellExploreFolderTable(QTableWidget):
         return selected
 
 
+class _RecordingSelectionChanged(ValueError):
+    """The accepted input must be confirmed again before it can be used."""
+
+
 class MainWindow(QMainWindow):
-    def __init__(self) -> None:
+    def __init__(self, *, startup_config: Path | None = None) -> None:
         super().__init__()
         self.setWindowTitle("PreprocessPipeline GUI")
         self.resize(1500, 900)
         self._process: QProcess | None = None
         self._process_config_path: Path | None = None
+        self._process_selection = None
         self._process_result: dict[str, Any] | None = None
         self._process_error: dict[str, Any] | None = None
         self._process_tail = ""
@@ -2836,8 +2915,10 @@ class MainWindow(QMainWindow):
         self._accepted_basepath = ""
         self._saved_probe_assignments: list[dict] = []
         self._resume_paths: tuple[str, str, Path, Path | None] | None = None
+        self._explicit_config_output = False
         self._active_run_dir: Path | None = None
         self._active_run_session_dir: Path | None = None
+        self._monitor_context = None
         self._slurm_capabilities: SlurmCapabilities | None = None
         self._persistent_log_offsets: dict[Path, int] = {}
         self._persistent_log_announced: set[Path] = set()
@@ -2890,7 +2971,7 @@ class MainWindow(QMainWindow):
         self._cell_explorer_sorting_folders: list[str] = []
         self._channel_regions: dict[int, str] = {}
         self._region_chanmap = None
-        self._channel_regions_context: tuple[str, str] | None = None
+        self._channel_regions_context: tuple[str, str, str] | None = None
         self._behavior_dlc_files: list[Any] = []
         self._behavior_frame_canvases: dict[str, BehaviorFrameCanvas] = {}
         self._behavior_pixel_distances_by_folder: dict[str, float] = {}
@@ -2903,7 +2984,26 @@ class MainWindow(QMainWindow):
         self._refresh_timer = QTimer(self)
         self._refresh_timer.setSingleShot(True)
         self._refresh_timer.setInterval(150)
-        self._refresh_timer.timeout.connect(self._refresh_preview)
+        self._closing = False
+        self._preview_np_recordings = None
+        self._refresh_timer.timeout.connect(lambda: self._refresh_preview(background=True))
+        self._preview_read_timer = QTimer(self)
+        self._preview_read_timer.setInterval(40)
+        self._preview_read_timer.timeout.connect(self._finish_preview_read)
+        self._preview_read = None
+        self._auto_basepath_metadata = False
+        self._selection_preview_state = "ready"
+        self._confirmed_preview = None
+        self._confirmed_input = None
+        self._remember_basepath_confirmation = None
+        self._browse_parent_read = None
+        self._verified_source = None
+        self._verified_input_stamps = ()
+        self._recording_reconfirmation_required = False
+        self._preview_np_markers: dict[Path, bool] = {}
+        self._preview_session_paths: tuple[str, str, str] | None = None
+        self._basepath_dialog_open = False
+        self._refresh_after_basepath_dialog = False
         self._channel_files = QFileSystemWatcher(self)
         self._channel_files.fileChanged.connect(self._channel_file_changed)
         self._run_monitor_timer = QTimer(self)
@@ -2912,10 +3012,37 @@ class MainWindow(QMainWindow):
         self._apply_dark_theme()
         self._build_ui()
         self._set_running(False)
-        self._apply_config_settings(_load_default_settings(), DEFAULT_CONFIG_PATH)
-        self._refresh_preview()
+        self._load_startup_settings(startup_config)
         self._run_monitor_timer.start()
         QTimer.singleShot(0, self._refresh_slurm_capabilities)
+
+    def _load_startup_settings(self, startup_config: Path | None) -> None:
+        explicit = startup_config or (
+            DEFAULT_CONFIG_PATH if os.environ.get("PREPROCESS_GUI_DEFAULT_CONFIG") else None
+        )
+        last = _last_settings_path()
+        if explicit is None and last.is_file():
+            try:
+                settings = _last_session_independent_settings(PipelineGuiSettings.load(last))
+                self._apply_config_settings(settings, last)
+                return
+            except (OSError, AttributeError, IndexError, KeyError, OverflowError, TypeError, ValueError) as exc:
+                self._append_warning_log(f"Could not restore last settings: {exc}\n")
+        config = explicit or DEFAULT_CONFIG_PATH
+        try:
+            settings = PipelineGuiSettings.load(config) if explicit else _load_default_settings()
+            output = self._prepare_config_settings(settings)
+            self._apply_config_settings(settings, config, output=output)
+        except Exception as exc:
+            self._append_warning_log(f"Could not load startup settings: {exc}\n")
+            self._apply_settings(PipelineGuiSettings())
+
+    def _save_last_settings(self) -> None:
+        try:
+            settings = _last_session_independent_settings(self._collect_settings(resolve_recording=False))
+            atomic_write_text(_last_settings_path(), settings.to_json())
+        except (OSError, TypeError, ValueError) as exc:
+            self._append_warning_log(f"Could not save last settings: {exc}\n")
 
     def _apply_dark_theme(self) -> None:
         font = self.font()
@@ -2965,9 +3092,11 @@ class MainWindow(QMainWindow):
             QLabel#sectionTitle, QLabel#miniHead {
                 font-weight: 650;
                 font-size: 13px;
+                color: #ffffff;
             }
             QLabel#miniHead {
                 padding: 8px 10px;
+                background: #343942;
             }
             QLabel#emptyTitle {
                 font-weight: 650;
@@ -2979,15 +3108,29 @@ class MainWindow(QMainWindow):
             }
             QGroupBox {
                 margin-top: 13px;
-                padding: 7px;
+                padding: 6px;
+                border: 1px solid #515761;
                 color: #eeeeee;
                 font-weight: 600;
             }
             QGroupBox::title {
                 subcontrol-origin: margin;
                 left: 9px;
-                padding: 0 3px;
-                color: #eeeeee;
+                background: #343942;
+                color: #ffffff;
+                padding: 0 6px;
+                border-radius: 3px;
+            }
+            QToolButton#sectionDisclosure {
+                background: #343942;
+                border-color: #515761;
+                color: #ffffff;
+            }
+            QToolButton#sectionDisclosure:hover {
+                background: #424a56;
+            }
+            QToolButton#sectionDisclosure:checked {
+                background: #345879;
             }
             QLineEdit, QPlainTextEdit, QComboBox, QSpinBox, QDoubleSpinBox, QListWidget {
                 background: #262626;
@@ -3200,7 +3343,7 @@ class MainWindow(QMainWindow):
         root = QWidget()
         root.setObjectName("rootWidget")
         layout = QVBoxLayout(root)
-        layout.setContentsMargins(10, 10, 10, 10)
+        layout.setContentsMargins(4, 10, 4, 10)
         layout.setSpacing(0)
 
         self.main_splitter = QSplitter(Qt.Orientation.Horizontal)
@@ -3219,7 +3362,7 @@ class MainWindow(QMainWindow):
         self.main_splitter.addWidget(settings)
         self.main_splitter.addWidget(self._build_center_panel())
         self.main_splitter.addWidget(self._build_right_panel())
-        sidebar.addWidget(self._build_run_bar())
+        sidebar.addWidget(self._build_storage_bar())
         QApplication.instance().focusChanged.connect(self._sync_viewer_shortcuts)
         self.main_splitter.setStretchFactor(0, 0)
         self.main_splitter.setStretchFactor(1, 1)
@@ -3271,6 +3414,10 @@ class MainWindow(QMainWindow):
         browse_local.clicked.connect(self._browse_local_root)
 
         layout.addRow("Basepath", self._field_with_button(self.basepath, browse_basepath))
+        self.basepath_selection = QLabel()
+        self.basepath_selection.setWordWrap(True)
+        self.basepath_selection.hide()
+        layout.addRow(self.basepath_selection)
         layout.addRow("Multi-day", self._field_with_button(self.multi_day_sessions, self.multi_day_button))
         layout.addRow("Local work", self._field_with_button(self.local_root, browse_local))
         self.multi_day_details = QWidget()
@@ -3295,15 +3442,13 @@ class MainWindow(QMainWindow):
         self.anatomy_edit_action.triggered.connect(self._edit_anatomical_map)
 
         settings_menu = self.menuBar().addMenu("Settings")
-        settings_menu.addAction("Load config…").triggered.connect(self._load_config)
+        settings_menu.addAction("Load settings…").triggered.connect(self._load_config)
         settings_menu.addAction("Save config…").triggered.connect(self._save_config)
 
-        self.basepath.textChanged.connect(self._schedule_refresh)
         self.basepath.editingFinished.connect(self._reload_basepath_metadata)
         self.local_root.textChanged.connect(self._schedule_refresh)
         self.local_root.textEdited.connect(self._clear_move_storage_override)
         self.multi_day_name.textChanged.connect(self._schedule_refresh)
-        self.basepath.textChanged.connect(self._reset_behavior_discovery_state)
         self.local_root.textChanged.connect(self._reset_behavior_discovery_state)
         self.multi_day_name.textEdited.connect(self._mark_multi_day_name_edited)
         return panel
@@ -3323,7 +3468,7 @@ class MainWindow(QMainWindow):
         return self.tabs.currentWidget() is self.behavior_page
 
     def _postprocess_active(self) -> bool:
-        return self.tabs.currentWidget() is self.ephys_page and self.ephys_tabs.currentWidget() is self.postprocess_page
+        return self.tabs.currentWidget() is self.ephys_page and self.ephys_tabs.currentIndex() == 1
 
     def _build_execution_backend(self) -> QWidget:
         backend_box = QGroupBox("Execution backend")
@@ -3445,6 +3590,8 @@ class MainWindow(QMainWindow):
     @staticmethod
     def _add_disclosure(layout: QVBoxLayout, title: str, content: QWidget) -> QToolButton:
         button = QToolButton()
+        button.setObjectName("sectionDisclosure")
+        button.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         button.setText(title)
         button.setCheckable(True)
         button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
@@ -3456,19 +3603,6 @@ class MainWindow(QMainWindow):
         content.hide()
         layout.addWidget(button)
         layout.addWidget(content)
-        return button
-
-    def _add_stage_resources(self, page: QWidget, stages: tuple[StageName, ...]) -> QToolButton:
-        content = QWidget()
-        layout = QVBoxLayout(content)
-        layout.setContentsMargins(0, 0, 0, 0)
-        for stage in stages:
-            layout.addWidget(self._build_stage_resource_group(stage, gpu_count=int(stage == StageName.SORTING)))
-        # Insert above the page's trailing expanding spacer.
-        page_layout = page.layout()
-        stretch = page_layout.takeAt(page_layout.count() - 1)
-        button = self._add_disclosure(page_layout, "Slurm resources", content)
-        page_layout.addItem(stretch)
         return button
 
     def _build_stage_resource_group(self, stage: StageName, *, gpu_count: int) -> QGroupBox:
@@ -3525,65 +3659,61 @@ class MainWindow(QMainWindow):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(8)
 
-        self.manual_sorting_folder = QLineEdit()
-        self.manual_sorting_folder.setPlaceholderText("Automatic from postprocess target")
-
-        self.ephys_tabs = QTabWidget()
+        self.ephys_tabs = QTabBar()
+        self.ephys_tabs.setExpanding(False)
+        self.ephys_tabs.setDrawBase(False)
+        self.ephys_tabs.addTab("Preprocess")
+        self.ephys_tabs.addTab("Postprocess")
         self._resource_widgets: dict[str, dict[str, QWidget]] = {}
-        preprocess = self._build_preprocess_tab()
-        postprocess = self._build_postprocess_tab()
-        self.preprocess_resources_toggle = self._add_stage_resources(
-            preprocess, (StageName.PREPROCESS, StageName.SORTING)
-        )
-        self.postprocess_resources_toggle = self._add_stage_resources(postprocess, (StageName.POSTPROCESS,))
-        self.preprocess_page = self._scroll_area(preprocess)
-        self.postprocess_page = self._scroll_area(postprocess)
-        self.ephys_tabs.addTab(self.preprocess_page, "Preprocess")
-        self.ephys_tabs.addTab(self.postprocess_page, "Postprocess")
-        self.ephys_tabs.currentChanged.connect(lambda _index: self._schedule_refresh())
+        self.preprocess_page = self._build_preprocess_tab()
+        self.postprocess_page = self._build_postprocess_tab()
 
-        manual_box = QWidget()
-        manual_layout = QVBoxLayout(manual_box)
-        manual_layout.setContentsMargins(0, 0, 0, 0)
+        resources = QGroupBox("Slurm resources")
+        resources_layout = QVBoxLayout(resources)
+        stage_boxes = {}
+        for stage in (StageName.PREPROCESS, StageName.SORTING, StageName.POSTPROCESS):
+            box = self._build_stage_resource_group(stage, gpu_count=int(stage == StageName.SORTING))
+            stage_boxes[stage] = box
+            resources_layout.addWidget(box)
 
-        phy_box = QGroupBox("Phy")
-        phy_layout = QVBoxLayout(phy_box)
-        phy_layout.addWidget(self._hint_label("Open one sorting result for manual editing."))
-        phy_layout.addWidget(self.manual_sorting_folder)
-        phy_actions = QHBoxLayout()
+        manual_box = QGroupBox("Manual Curation")
+        manual_layout = QFormLayout(manual_box)
         self.run_phy = QPushButton("Open Phy")
-        self.run_phy.clicked.connect(self._run_phy)
-        browse_manual_sorting = QPushButton("Choose result…")
-        browse_manual_sorting.clicked.connect(self._browse_manual_sorting_folder)
-        phy_actions.addWidget(browse_manual_sorting, 1)
-        phy_actions.addWidget(self.run_phy, 1)
-        phy_layout.addLayout(phy_actions)
-        manual_layout.addWidget(phy_box)
-
-        cell_explorer_box = QGroupBox("CellExplorer")
-        cell_explorer_layout = QVBoxLayout(cell_explorer_box)
-        cell_explorer_layout.addWidget(self._hint_label("Compute and view metrics for one or more sorting results."))
-        self.cell_explorer_folders_summary = QLineEdit()
-        self.cell_explorer_folders_summary.setReadOnly(True)
-        self.cell_explorer_folders_summary.setPlaceholderText("No results registered")
-        cell_explorer_layout.addWidget(self.cell_explorer_folders_summary)
-        select_cell_explorer_folders = QPushButton("Select results…")
-        select_cell_explorer_folders.clicked.connect(self._select_cell_explorer_folders)
-        cell_explorer_layout.addWidget(self._hint_label(
-            "Select an AsterSort run, probe_<ID> or all folder directly."
-        ))
-        cell_explorer_layout.addWidget(select_cell_explorer_folders)
+        self.run_phy.clicked.connect(self._open_phy)
+        manual_layout.addRow("Phy", self.run_phy)
         self.launch_cell_explorer = QPushButton("Run CellExplorer")
-        self.launch_cell_explorer.clicked.connect(self._launch_cell_explorer)
-        cell_explorer_layout.addWidget(self.launch_cell_explorer)
-        manual_layout.addWidget(cell_explorer_box)
+        self.launch_cell_explorer.clicked.connect(self._select_cell_explorer_folders)
+        manual_layout.addRow("CellExplorer", self.launch_cell_explorer)
 
-        layout.addWidget(self.ephys_tabs, 1)
-        self.execution_backend_toggle = self._add_disclosure(
-            layout, "Execution backend", self._build_execution_backend()
-        )
-        self._add_disclosure(layout, "Manual Curation", manual_box)
-        return panel
+        layout.addWidget(self.preprocess_page)
+        layout.addWidget(self.postprocess_page)
+        layout.addWidget(self._build_execution_backend())
+        layout.addWidget(resources)
+        layout.addStretch(1)
+        settings_scroll = self._scroll_area(panel)
+
+        def update_active_page(index: int) -> None:
+            postprocess = index == 1
+            self.preprocess_page.setVisible(not postprocess)
+            self.postprocess_page.setVisible(postprocess)
+            for stage, box in stage_boxes.items():
+                box.setVisible((stage == StageName.POSTPROCESS) == postprocess)
+            settings_scroll.verticalScrollBar().setValue(0)
+            self._schedule_refresh()
+
+        self.ephys_tabs.currentChanged.connect(update_active_page)
+
+        workspace = QWidget()
+        workspace.setObjectName("settingsPage")
+        workspace_layout = QVBoxLayout(workspace)
+        workspace_layout.setContentsMargins(0, 0, 0, 0)
+        workspace_layout.setSpacing(6)
+        workspace_layout.addWidget(self.ephys_tabs)
+        workspace_layout.addWidget(settings_scroll, 1)
+        workspace_layout.addWidget(self._build_run_scope())
+        workspace_layout.addWidget(manual_box)
+        update_active_page(0)
+        return workspace
 
     def _build_lfp_analysis_page(self) -> QWidget:
         from .lfp_analysis import LfpAnalysisControls
@@ -3641,6 +3771,7 @@ class MainWindow(QMainWindow):
         panel = QWidget()
         panel.setObjectName("settingsPage")
         layout = QVBoxLayout(panel)
+        layout.setContentsMargins(4, 9, 4, 9)
         layout.setSpacing(8)
 
         options = QGroupBox("Preprocess options")
@@ -3684,9 +3815,10 @@ class MainWindow(QMainWindow):
         self.digital_inputs = QCheckBox("digital inputs")
         self.analog_inputs = QCheckBox("analog inputs")
         self.save_raw = QCheckBox("save raw dat")
-        self.save_concatenated_dat = QCheckBox("Save concatenated electrophysiology DAT")
+        self.save_concatenated_dat = QCheckBox("Save concatenated DAT")
         self.save_concatenated_dat.setToolTip(
-            "Off uses original segments for LFP and AsterSort. Disable Run sorter and save raw dat first."
+            "Save a concatenated electrophysiology DAT. Off uses original segments for LFP and AsterSort. "
+            "Disable Run sorter and save raw dat first."
         )
         input_form.addRow(self.save_concatenated_dat)
         input_form.addRow(self.save_raw)
@@ -3777,7 +3909,7 @@ class MainWindow(QMainWindow):
         self.highamp_after = self._double_spin(0.0, 1000.0, 2.0)
         self.highamp_mode = NoWheelComboBox()
         self.highamp_mode.addItems(["linear", "cubic", "0"])
-        self.highamp_merge_intervals = QCheckBox("Merge overlapping artifact windows")
+        self.highamp_merge_intervals = QCheckBox("Merge overlapping windows")
         high_form.addRow(self.remove_highamp_artifacts)
         high_form.addRow("High amp group mode", self.highamp_group)
         high_form.addRow("High amp sigma", self.highamp_sigma)
@@ -3892,7 +4024,6 @@ class MainWindow(QMainWindow):
         layout.addWidget(ttl)
         layout.addWidget(highamp)
         layout.addWidget(sorter)
-        layout.addStretch(1)
         return panel
 
     def _build_behavior_tab(self) -> QWidget:
@@ -3994,6 +4125,7 @@ class MainWindow(QMainWindow):
         panel = QWidget()
         panel.setObjectName("settingsPage")
         layout = QVBoxLayout(panel)
+        layout.setContentsMargins(4, 9, 4, 9)
 
         options = QGroupBox("Postprocess options")
         options_form = self._form_layout(options)
@@ -4126,7 +4258,6 @@ class MainWindow(QMainWindow):
         layout.addWidget(recording)
         layout.addWidget(curation)
         layout.addWidget(noise)
-        layout.addStretch(1)
         return panel
 
     def _build_center_panel(self) -> QWidget:
@@ -4170,11 +4301,6 @@ class MainWindow(QMainWindow):
         empty_text.setObjectName("hintLabel")
         empty_text.setAlignment(Qt.AlignmentFlag.AlignCenter)
         empty_layout.addWidget(empty_text, alignment=Qt.AlignmentFlag.AlignHCenter)
-        choose_basepath = QPushButton("Choose Basepath…")
-        self.choose_basepath_button = choose_basepath
-        choose_basepath.setObjectName("primaryButton")
-        choose_basepath.clicked.connect(self._browse_basepath)
-        empty_layout.addWidget(choose_basepath, alignment=Qt.AlignmentFlag.AlignHCenter)
         self.signal_stack.addWidget(self._empty_signal)
         self.monitor_stack.addWidget(self._signal_page)
 
@@ -4317,7 +4443,7 @@ class MainWindow(QMainWindow):
         inspector.setSizes([510, 215])
         return inspector
 
-    def _build_run_bar(self) -> QWidget:
+    def _build_storage_bar(self) -> QWidget:
         options = QWidget()
         layout = QVBoxLayout(options)
         layout.setContentsMargins(10, 8, 10, 8)
@@ -4349,25 +4475,34 @@ class MainWindow(QMainWindow):
         option_action.setDefaultWidget(options)
         storage_menu.addAction(option_action)
         storage.setMenu(storage_menu)
-        self.run_scope_button = QToolButton()
-        self.run_scope_button.setText("Run…")
-        self.run_scope_button.setProperty("hasPopup", True)
-        self.run_scope_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
-        self.run_scope_menu = QMenu(self.run_scope_button)
-        self.run_all = self.run_scope_menu.addAction("Run all")
-        self.run_pre = self.run_scope_menu.addAction("Preprocess only")
-        self.run_post = self.run_scope_menu.addAction("Postprocess only")
-        self.run_all.triggered.connect(lambda: self._start_run("all"))
-        self.run_pre.triggered.connect(lambda: self._start_run("preprocess"))
-        self.run_post.triggered.connect(lambda: self._start_run("postprocess"))
-        self.run_scope_button.setMenu(self.run_scope_menu)
         panel = QWidget()
         footer = QHBoxLayout(panel)
         footer.setContentsMargins(0, 3, 0, 0)
-        footer.addWidget(self.run_scope_button, 1)
+        load_settings = QPushButton("Load settings…")
+        load_settings.clicked.connect(self._load_config)
+        footer.addWidget(load_settings, 1)
         footer.addWidget(storage)
         self._update_move_storage_destination()
         return panel
+
+    def _build_run_scope(self) -> QToolButton:
+        self.run_scope_button = QToolButton()
+        self.run_scope_button.setText("Run…")
+        self.run_scope_button.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.run_scope_button.setProperty("hasPopup", True)
+        self.run_scope_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.run_scope_menu = QMenu(self.run_scope_button)
+        self.run_scope_menu.aboutToShow.connect(
+            lambda: self.run_scope_menu.setMinimumWidth(self.run_scope_button.width())
+        )
+        self.run_pre = self.run_scope_menu.addAction("Run preprocess")
+        self.run_post = self.run_scope_menu.addAction("Run postprocess")
+        self.run_all = self.run_scope_menu.addAction("Run all")
+        self.run_pre.triggered.connect(lambda: self._start_run("preprocess"))
+        self.run_post.triggered.connect(lambda: self._start_run("postprocess"))
+        self.run_all.triggered.connect(lambda: self._start_run("all"))
+        self.run_scope_button.setMenu(self.run_scope_menu)
+        return self.run_scope_button
 
     def _double_spin(self, minimum: float, maximum: float, value: float) -> QDoubleSpinBox:
         box = NoWheelDoubleSpinBox()
@@ -4417,10 +4552,15 @@ class MainWindow(QMainWindow):
     def _sync_np_controls(self, settings: PipelineGuiSettings, basepath: Path) -> None:
         key = (basepath.resolve(), tuple(settings.subsession_order), tuple(settings.subsession_exclusions))
         if key != self._np_controls_key:
-            recordings = session_recordings(discover_subsessions(
-                basepath, sort_files=True, alt_sort=None, ignore_folders=[],
-                subsession_order=settings.subsession_order, subsession_exclusions=settings.subsession_exclusions,
-                subsession_order_is_default=settings.subsession_order_is_default))
+            viewer = self._primary_recording_viewer
+            recordings = self._preview_np_recordings
+            if recordings is None and viewer is not None and self._preview_session_paths is not None:
+                recordings = getattr(viewer.recording, "np_recordings", None)
+            if recordings is None:
+                recordings = session_recordings(discover_subsessions(
+                    basepath, sort_files=True, alt_sort=None, ignore_folders=[],
+                    subsession_order=settings.subsession_order, subsession_exclusions=settings.subsession_exclusions,
+                    subsession_order_is_default=settings.subsession_order_is_default))
             if not recordings:
                 raise ValueError(f"No data-bearing NP segments found under {basepath}")
             first = recordings[0]
@@ -4460,22 +4600,31 @@ class MainWindow(QMainWindow):
         except ValueError:
             return
         self._sync_anatomical_context(settings)
+        basepath = settings.preprocess_source_path or settings.basepath_path
+        if basepath is not None and self._preview_has_np_marker(basepath):
+            try:
+                self._sync_np_controls(settings, basepath)
+            except Exception as exc:
+                self._selection_preview_state = "failed"
+                self._show_recording_error(str(exc))
+            return
         viewer = self._viewer_for_settings(settings)
-        if viewer is not None and viewer.recording.nonidentity_channels:
+        if viewer is not None and (viewer.recording.nonidentity_channels or self._preview_session_paths is not None):
             recording = viewer.recording
-            if recording.pipeline_channel_ids is not None and self._viewer_metadata_matches(settings, viewer):
+            if recording.pipeline_channel_ids is not None and (
+                self._preview_session_paths is not None or self._viewer_metadata_matches(settings, viewer)
+            ):
                 self._xml_skipped_channels = recording.pipeline_bad_from_viewer(
                     recording.xml_skipped | recording.xml_omitted
                 )
                 self._map_bad_channels = recording.pipeline_bad_from_viewer(recording.map_bad)
                 self._update_bad_channel_field()
-            return
-        basepath = settings.preprocess_source_path or settings.basepath_path
-        if basepath is not None and has_wildx_np_marker(basepath):
-            try:
-                self._sync_np_controls(settings, basepath)
-            except Exception as exc:
-                self._show_recording_error(str(exc))
+            if recording.channel_mapping_issue:
+                self.recording_info.setText(recording.channel_mapping_issue)
+            else:
+                self.recording_info.setText(
+                    f"{recording.count} channels · {recording.rate:g} Hz · {len(recording.protected)} protected"
+                )
             return
         self._np_controls_key = None
         self.xml_path.setPlaceholderText("Auto: basepath/basename.xml, or Load XML")
@@ -4569,9 +4718,9 @@ class MainWindow(QMainWindow):
             widget.valueChanged.connect(self._schedule_refresh)
 
     def _schedule_refresh(self) -> None:
-        if self._refresh_suspended:
+        if self._refresh_suspended or self._closing:
             return
-        self._refresh_timer.start()
+        self._refresh_timer.start(150)
 
     def _load_chanmap_preview(self, path: Path) -> None:
         if not path.exists():
@@ -4646,7 +4795,7 @@ class MainWindow(QMainWindow):
         try:
             explicit = self._preview_chanmap_path(settings)
             if (basepath is not None and not (self._postprocess_active())
-                    and has_wildx_np_marker(basepath)):
+                    and self._preview_has_np_marker(basepath)):
                 self._watch_channel_files()
                 data = self._current_chanmap_data(settings)
                 if data is None:
@@ -4726,7 +4875,7 @@ class MainWindow(QMainWindow):
                     self.recording_info.setText(f"{recording.count} channels · verified Open Ephys channel map")
                 return data
         use_np = (not (self._postprocess_active())
-                  and basepath is not None and has_wildx_np_marker(basepath))
+                  and basepath is not None and self._preview_has_np_marker(basepath))
         if use_np:
             recordings = session_recordings(discover_subsessions(
                 basepath, sort_files=True, alt_sort=None, ignore_folders=[],
@@ -4757,9 +4906,21 @@ class MainWindow(QMainWindow):
     def _anatomical_map_input(self) -> tuple[list[AnatomicalChannelGroup], dict[str, Any] | None]:
         try:
             settings = self._collect_settings()
-            viewer = self._viewer_for_settings(settings)
-            if viewer is not None and not self._viewer_metadata_matches(settings, viewer):
-                raise AnatomicalMapError("Reload the recording before editing anatomy for changed channel metadata.")
+            viewer = self._lfp_viewer
+            if viewer is not None:
+                recording = viewer.recording
+                source = settings.preprocess_source_path or settings.basepath_path
+                if (self.basepath.isModified() or settings.basepath != self._accepted_basepath
+                        or self._selection_preview_state != "ready"
+                        or viewer.selection_unconfirmed or viewer.metadata_stale or viewer._source_invalid
+                        or not recording.metadata_current()):
+                    raise AnatomicalMapError("Reload the recording before editing anatomy for changed channel metadata.")
+                if recording.anatomical_map_issue:
+                    raise AnatomicalMapError(recording.anatomical_map_issue)
+                if source is None or recording.anatomical_origin != source.resolve():
+                    raise AnatomicalMapError("The displayed recording cannot be tied to the selected original Basepath.")
+                self._sync_anatomical_context(settings)
+                return recording.anatomical_groups(), recording.normalized_chanmap
             self._sync_anatomical_context(settings)
             data = self._current_chanmap_data(settings)
             if data is None:
@@ -4780,12 +4941,13 @@ class MainWindow(QMainWindow):
     def _sync_anatomical_context(self, settings: PipelineGuiSettings) -> None:
         xml_path = settings.resolved_xml_path()
         basepath = settings.preprocess_source_path or settings.basepath_path
-        if basepath is not None and has_wildx_np_marker(basepath):
+        if basepath is not None and self._preview_has_np_marker(basepath):
             source_context = f"wildx_np:{basepath.resolve()}"
         else:
             source_context = str(xml_path.resolve()) if xml_path is not None else ""
         context = (
             str(settings.local_output_dir or settings.basepath_path or ""),
+            str(basepath.resolve()) if basepath is not None else "",
             source_context,
         )
         if self._channel_regions_context is not None and context != self._channel_regions_context:
@@ -4803,14 +4965,32 @@ class MainWindow(QMainWindow):
         return REPO_ROOT / ANATOMICAL_MAP_FILENAME
 
     def _persist_anatomical_map_to_default(self) -> Path | None:
-        groups, _ = self._anatomical_map_input()
+        from ..channel_layout import channel_map_geometry
+
+        groups, data = self._anatomical_map_input()
         if not groups or not self._channel_regions:
             return None
-        return save_anatomical_map_csv(self._default_anatomical_map_path(), groups, self._channel_regions)
+        if self._region_chanmap is None or channel_map_geometry(data) != channel_map_geometry(self._region_chanmap):
+            raise AnatomicalMapError("Reload anatomical labels for the current probe geometry before saving.")
+        settings = self._collect_settings()
+        source = settings.preprocess_source_path or settings.basepath_path
+        return self._save_recording_anatomy(self._default_anatomical_map_path(), source, data, groups, self._channel_regions)
+
+    def _save_recording_anatomy(self, path, source, data, groups, regions) -> Path:
+        from ..channel_layout import channel_map_geometry_sha256
+
+        settings = self._collect_settings()
+        if source is None or source != (settings.preprocess_source_path or settings.basepath_path):
+            raise AnatomicalMapError("The selected recording changed. Restore it before saving these edits.")
+        _, current = self._anatomical_map_input()
+        layout = channel_map_geometry_sha256(data)
+        if current is None or channel_map_geometry_sha256(current) != layout:
+            raise AnatomicalMapError("The physical channel map changed. Restore it before saving these edits.")
+        return save_bound_anatomical_csv(path, source, layout, groups, regions)
 
     def _aster_sort_anatomy(self, settings: PipelineGuiSettings) -> dict[int, str] | None:
         """Freeze GUI labels by one-based session channel without rewriting the source map."""
-        from ..channel_layout import assert_channel_map_geometry, channel_map_geometry
+        from ..channel_layout import assert_channel_map_geometry, channel_map_geometry, channel_map_geometry_sha256
 
         self._sync_anatomical_context(settings)
         base = settings.local_output_dir
@@ -4854,6 +5034,10 @@ class MainWindow(QMainWindow):
         groups = channel_groups_from_chanmap_data(saved, anatomical_groups_0based=[
             (group.ravel().astype(int) - 1).tolist() for group in cells.ravel()
         ])
+        source = settings.preprocess_source_path or settings.basepath_path
+        if source is None:
+            raise AnatomicalMapError("Select the original recording before opening its anatomical CSV.")
+        groups, _ = anatomical_csv_layout(csv_path, source, channel_map_geometry_sha256(saved), groups)
         return load_anatomical_map_csv(csv_path, groups)
 
     def _persist_cell_explorer_chan_coords(self) -> Path | None:
@@ -4915,16 +5099,28 @@ class MainWindow(QMainWindow):
                     group = groups[labels.index(selected)]
                 imported = parse_atlaxis_anatomical_csv(text, group, data)
                 selected_channels = {channel.channel for channel in group.channels}
+                prior = self._channel_regions
+                if self._lfp_viewer is not None:
+                    prior = {ch + 1: label for ch, label in self._lfp_viewer.recording.regions.items()}
                 regions = {
-                    channel: label for channel, label in self._channel_regions.items()
+                    channel: label for channel, label in prior.items()
                     if channel not in selected_channels
                 }
                 regions.update(imported)
                 log_message = f"Imported Atlaxis regions into anatomical group {group.group_id}: {path}\n"
             else:
-                regions = parse_anatomical_map_csv(text, groups)
+                from ..channel_layout import channel_map_geometry_sha256
+
+                settings = self._collect_settings()
+                source = settings.preprocess_source_path or settings.basepath_path
+                if source is None:
+                    raise AnatomicalMapError("Select the original recording before importing a positional CSV.")
+                csv_groups, receipt = anatomical_csv_layout(Path(path), source, channel_map_geometry_sha256(data), groups)
+                session_regions = self._lfp_viewer.recording.session_regions if self._lfp_viewer is not None else {}
+                regions = ({} if receipt is not None else {ch + 1: label for ch, label in session_regions.items()})
+                regions.update(parse_anatomical_map_csv(text, csv_groups))
                 log_message = f"Loaded anatomical map: {path}\n"
-        except (AnatomicalMapError, OSError, UnicodeError, ValueError, KeyError) as exc:
+        except (OSError, UnicodeError, ValueError, KeyError, TypeError, SyntaxError, RuntimeError, MatReadError) as exc:
             QMessageBox.critical(self, "Anatomical map", str(exc))
             return
         self._channel_regions = regions
@@ -4946,38 +5142,62 @@ class MainWindow(QMainWindow):
             )
             return
         default = self._default_anatomical_map_path()
+        settings = self._collect_settings()
+        original = settings.preprocess_source_path or settings.basepath_path
         regions = self._channel_regions
-        if not regions and default.exists():
+        viewer = self._lfp_viewer
+        if viewer is not None:
+            recording = viewer.recording
+            regions = {channel + 1: label for channel, label in recording.regions.items()}
+        elif not regions and default.exists():
             try:
-                regions = load_anatomical_map_csv(default, groups)
-            except (AnatomicalMapError, OSError, UnicodeError) as exc:
+                from ..channel_layout import channel_map_geometry_sha256
+
+                if original is None:
+                    raise AnatomicalMapError("Select the original recording before opening the saved CSV.")
+                csv_groups, _ = anatomical_csv_layout(default, original, channel_map_geometry_sha256(data), groups)
+                regions = load_anatomical_map_csv(default, csv_groups)
+            except (OSError, UnicodeError, ValueError, KeyError, TypeError, SyntaxError, RuntimeError, MatReadError) as exc:
                 QMessageBox.critical(self, "Anatomical map", str(exc))
                 return
-        dialog = BrainRegionEditorDialog(groups, regions, default, self)
+        def save(path, values):
+            return self._save_recording_anatomy(path, original, data, groups, values)
+
+        dialog = BrainRegionEditorDialog(groups, regions, default, self, save_regions=save)
+        if viewer is not None:
+            source = recording.anatomical_map_path or recording.session_path
+            if recording.anatomical_overrides is not None:
+                source = "Current anatomical assignments"
+            detail = f"Displayed labels: {source}\n" if source is not None else ""
+            if recording.anatomical_csv_issue:
+                detail += f"{recording.anatomical_csv_issue}\n"
+            dialog.status.setText(f"{detail}Default save: {default}")
         if dialog.exec() != QDialog.DialogCode.Accepted:
-            return
-        try:
-            saved = save_anatomical_map_csv(default, groups, dialog.channel_regions)
-        except (AnatomicalMapError, OSError) as exc:
-            QMessageBox.critical(self, "Anatomical map", str(exc))
             return
         self._channel_regions = dialog.channel_regions
         self._region_chanmap = data
         self._refresh_signal_regions()
-        self._append_log(f"Saved anatomical map for CellExplorer: {saved}\n")
+        self._append_log(f"Saved anatomical map for CellExplorer: {default}\n")
 
     def _refresh_signal_regions(self) -> None:
-        viewer = self._primary_recording_viewer
-        if viewer is None or self.basepath.text().strip() != self._accepted_basepath:
+        from ..channel_layout import channel_map_geometry_sha256
+
+        if self.basepath.text().strip() != self._accepted_basepath:
             return
-        count = viewer.recording.count
-        viewer.recording.regions = viewer.recording.session_regions | {
-            channel - 1: label for channel, label in self._channel_regions.items() if 1 <= channel <= count
-        }
-        viewer.refresh_state()
+        layout = channel_map_geometry_sha256(self._region_chanmap) if self._region_chanmap is not None else None
+        source = self._channel_regions_context[1] if self._channel_regions_context else ""
+        for viewer in self._opened_recording_viewers():
+            recording = viewer.recording
+            verified = (layout is not None and layout == recording.map_layout and not recording.anatomical_map_issue
+                        and Path(source) == recording.anatomical_origin
+                        and not (viewer.selection_unconfirmed or viewer.metadata_stale or viewer._source_invalid))
+            regions = {channel - 1: label for channel, label in self._channel_regions.items()} if verified else None
+            if regions != recording.anatomical_overrides:
+                recording.set_anatomical_overrides(regions)
+                viewer.refresh_state()
 
     def _create_file_dialog(
-        self, title: str, start: str, file_filter: str = ""
+        self, title: str, start: str, file_filter: str = "", *, directory_is_known: bool = False,
     ) -> QFileDialog:
         dialog = QFileDialog(self)
         # Configure options before setting the initial path. Custom folder
@@ -4990,15 +5210,15 @@ class MainWindow(QMainWindow):
         if file_filter:
             dialog.setNameFilter(file_filter)
         initial_path = Path(start).expanduser() if start else Path.cwd()
-        if initial_path.is_dir():
+        if directory_is_known or initial_path.is_dir():
             dialog.setDirectory(str(initial_path))
         else:
             dialog.setDirectory(str(initial_path.parent))
             dialog.selectFile(initial_path.name)
         return dialog
 
-    def _select_directory(self, title: str, start: str) -> str:
-        dialog = self._create_file_dialog(title, start)
+    def _select_directory(self, title: str, start: str, *, directory_is_known: bool = False) -> str:
+        dialog = self._create_file_dialog(title, start, directory_is_known=directory_is_known)
         dialog.setFileMode(QFileDialog.FileMode.Directory)
         dialog.setOption(QFileDialog.Option.ShowDirsOnly, True)
         return dialog.selectedFiles()[0] if dialog.exec() else ""
@@ -5035,15 +5255,19 @@ class MainWindow(QMainWindow):
         if for_analysis and self._show_analysis_lfp and self.tabs.currentWidget() is self.lfp_analysis_page:
             return self._analysis_recording_viewer
         viewer = self._primary_recording_viewer
-        return viewer if viewer is not None and viewer.recording.basepath == root.resolve() else None
+        return viewer if viewer is not None and root.resolve() in (
+            viewer.recording.basepath, getattr(viewer.recording, "segmented_preview_output", None),
+        ) else None
 
     def _viewer_metadata_matches(self, settings: PipelineGuiSettings, viewer: LfpViewer) -> bool:
+        if viewer.metadata_stale or viewer.selection_unconfirmed or viewer._source_invalid:
+            return False
         recording = viewer.recording
         try:
             current = recording.metadata_current()
         except OSError:
             return False
-        if viewer.metadata_stale or not current:
+        if not current:
             return False
         if recording.map_path is None and recording.map_layout is not None:
             return True
@@ -5052,17 +5276,22 @@ class MainWindow(QMainWindow):
         return (xml == recording.xml_path.resolve()
                 and (chanmap.resolve() if chanmap is not None else None) == recording.map_path)
 
-    def _refresh_recording_preview(self, settings: PipelineGuiSettings) -> bool:
+    def _preview_has_np_marker(self, path: Path) -> bool:
+        if path in self._preview_np_markers:
+            return self._preview_np_markers[path]
+        return has_wildx_np_marker(path)
+
+    @staticmethod
+    def _read_recording_preview(settings, previous_key, markers, confirmed_paths, confirmed_source_paths=None):
         from scipy.io.matlab import MatReadError
 
+        from ..segments import read_segments
+        from ..session_lineage import source_stamp
         from .lfp_recording import open_basepath_recording
         from .lfp_viewer import LfpViewer
-
-        if self.basepath.hasFocus() and self.basepath.isModified():
-            return False
-        basepath = self._recording_root(settings)
+        basepath = MainWindow._recording_root(settings)
         xml = settings.resolved_xml_path()
-        chanmap = self._preprocess_chanmap_path(settings)
+        chanmap = MainWindow._preprocess_chanmap_path(settings)
         def stamp(path: Path | None) -> tuple | None:
             if path is None:
                 return None
@@ -5073,40 +5302,62 @@ class MainWindow(QMainWindow):
             return str(path.resolve()), stat.st_size, stat.st_mtime_ns
 
         source = settings.preprocess_source_path
+        local_output = settings.local_output_dir
+        adjacent_labels = basepath / ANATOMICAL_MAP_FILENAME if basepath is not None else None
+        local_labels = local_output / ANATOMICAL_MAP_FILENAME if local_output is not None else None
+        local_label_stamp = stamp(local_labels) if local_labels != adjacent_labels else None
+        local_anatomy = ()
+        if local_label_stamp is not None and len(local_label_stamp) > 1 and local_output is not None:
+            local_anatomy = tuple(stamp(local_output / name) for name in (
+                "chanMap.mat", f"{local_output.name}.chanMap.mat", f"{local_output.name}.xml",
+                f"{local_output.name}.session.mat", "anatomical_map.layout.json", *ANATOMICAL_SOURCE_FILES,
+            ))
         key = (
             str(basepath), stamp(xml), stamp(chanmap), tuple(settings.subsession_order), tuple(settings.subsession_exclusions),
             settings.subsession_order_is_default, stamp(source) if settings.subsession_order else None,
             settings.multi_day_enabled, json.dumps(settings.preprocess.probe_assignments, sort_keys=True),
+            settings.existing_session_dir, settings.preprocess.save_concatenated_dat,
+            stamp(adjacent_labels), stamp(adjacent_labels.with_suffix(".layout.json")) if adjacent_labels else None,
+            local_label_stamp, local_anatomy,
         )
-        if key == self._recording_preview_key:
-            return self._primary_recording_viewer is None or not self._primary_recording_viewer.metadata_stale
-        if key == self._declined_preview_key:
-            return False
-        if not self._approve_recording_change():
-            self._declined_preview_key = key
-            for viewer in self._opened_recording_viewers():
-                viewer.mark_metadata_stale()
-            self._sync_workspace_panels()
-            return False
-        self._recording_preview_key = key
         if basepath is None or settings.multi_day_enabled:
-            self.signal_empty_text.setText(
-                "Multi-day signal preview is unavailable. Select one Basepath to preview its recording."
-                if settings.multi_day_enabled else
-                "The original Basepath is required to verify the selected subsessions."
-                if settings.subsession_order or settings.subsession_exclusions else
-                "Select Basepath in Settings to preview a DAT recording."
-            )
-            self._sync_workspace_panels()
-            return True
+            return (*key, ()), None, ""
         try:
-            if has_wildx_np_marker(basepath):
+            if previous_key is not None and key == previous_key[:-1]:
+                try:
+                    MainWindow._check_acquisition_stamps(previous_key[-1])
+                except _RecordingSelectionChanged:
+                    pass
+                else:
+                    if previous_key[-1]:
+                        return previous_key, None, ""
+            output = Path(settings.existing_session_dir) if settings.existing_session_dir else None
+            segment_info = None
+            receipt_stamps = ()
+            if (output is not None and not settings.preprocess.save_concatenated_dat
+                    and not (output / f"{output.name}.dat").exists()
+                    and not (output / f"{output.name}.lfp").exists()):
+                if source is None or source.resolve() == output.resolve():
+                    raise ValueError("The original Basepath is required for segmented Resume.")
+                output = output.resolve()
+                receipts = tuple(output / f"{output.name}{suffix}"
+                                 for suffix in (".session.mat", ".MergePoints.events.mat", ".dat", ".lfp"))
+                receipt_stamps = tuple((path, source_stamp(path)) for path in receipts)
+                segment_info = read_segments(output, require_omitted=True)
+                MainWindow._check_acquisition_stamps(receipt_stamps)
+                basepath = source
+                if confirmed_source_paths is not None:
+                    confirmed_paths = confirmed_source_paths
+                if xml is None:
+                    candidate = source / f"{source.name}.xml"
+                    if candidate.is_file():
+                        xml = candidate
+            if markers.get(basepath, False):
                 xml = None
                 chanmap = None
             order = settings.subsession_order
-            if settings.subsession_order_is_default and not settings.custom_subsession_selection and (
-                source is None or source.resolve() != basepath.resolve()
-            ):
+            same_source = source is not None and source.resolve() == basepath.resolve()
+            if settings.subsession_order_is_default and not settings.custom_subsession_selection and not same_source:
                 if source is not None and source.is_dir():
                     discover_subsessions(
                         source, sort_files=True, alt_sort=None, ignore_folders=[], subsession_order=order,
@@ -5116,7 +5367,64 @@ class MainWindow(QMainWindow):
             recording = open_basepath_recording(
                 basepath, xml_path=xml, chanmap=chanmap, order=order, exclusions=settings.subsession_exclusions,
                 order_is_default=settings.subsession_order_is_default, probe_assignments=settings.preprocess.probe_assignments,
+                preview_paths=confirmed_paths, defer_events=True,
             )
+            expected_origin = source or basepath
+            if recording.basepath != expected_origin.resolve():
+                recording.bind_anatomical_origin(expected_origin)
+            if local_anatomy and local_output != recording.basepath:
+                recording.load_anatomical_map(local_output, separate=True, source=source or basepath)
+            recording.signal_source_stamp = tuple(LfpViewer._file_stamp(path) for path in recording.source_paths)
+            if segment_info is not None:
+                actual = [(chunk.path.resolve(), chunk.samples, chunk.width, chunk.columns)
+                          for chunk in recording.chunks]
+                expected = [(Path(row["path"]).resolve(), row["stop"] - row["start"], row["width"],
+                             tuple(row["columns"])) for row in segment_info["segments"]]
+                if (actual != expected or recording.rate != segment_info["rate"]
+                        or any(stamp[3] != row["mtime_ns"]
+                               for stamp, row in zip(recording.signal_source_stamp, segment_info["segments"], strict=True))):
+                    raise ValueError("The selected acquisition order, frames or columns disagree with segmented Resume.")
+                recording.segmented_preview_output = output
+            stamps = receipt_stamps + tuple(
+                (path, list(stamp)) for path, stamp in zip(
+                    recording.source_paths, recording.signal_source_stamp, strict=True,
+                )
+            )
+            return (*key, stamps), recording, ""
+        except (OSError, KeyError, TypeError, ValueError, SyntaxError, NotImplementedError, MatReadError) as exc:
+            return (*key, ()), None, str(exc)
+
+    def _refresh_recording_preview(self, settings, key, recording, error) -> bool:
+        from .lfp_viewer import LfpViewer
+
+        if recording is None and not error and key == self._recording_preview_key and self._primary_recording_viewer is not None:
+            viewer = self._primary_recording_viewer
+            viewer.set_selection_unconfirmed(False)
+            return not viewer.metadata_stale and not viewer._source_invalid
+        if key == self._declined_preview_key:
+            return False
+        if not self._approve_recording_change():
+            self._declined_preview_key = key
+            for viewer in self._opened_recording_viewers():
+                viewer.set_selection_unconfirmed(True)
+            self._sync_workspace_panels()
+            return False
+        self._recording_preview_key = key
+        if self._recording_root(settings) is None or settings.multi_day_enabled:
+            self.signal_empty_text.setText(
+                "Multi-day signal preview is unavailable. Select one Basepath to preview its recording."
+                if settings.multi_day_enabled else
+                "The original Basepath is required to verify the selected subsessions."
+                if settings.subsession_order or settings.subsession_exclusions else
+                "Select Basepath in Settings to preview a DAT recording."
+            )
+            self._sync_workspace_panels()
+            return True
+        if recording is None:
+            self.signal_empty_text.setText(error)
+            self._sync_workspace_panels()
+            return True
+        try:
             current_manual_bad = self._manual_bad_basepath == settings.basepath
             manual = sorted(self._manual_reject_channels) if current_manual_bad else []
             pipeline_ids = recording.pipeline_channel_ids
@@ -5142,7 +5450,12 @@ class MainWindow(QMainWindow):
                     self._manual_bad_signal_columns = signal_columns
             manual = recording.viewer_bad_from_pipeline(manual)
             viewer = LfpViewer(recording, self.signal_stack, manual_bad=manual)
-        except (OSError, KeyError, TypeError, ValueError, SyntaxError, NotImplementedError, MatReadError) as exc:
+            prior = dict(self._verified_input_stamps)
+            viewer.require_verified_paint = any(
+                path in prior and prior[path] != list(stamp)
+                for path, stamp in zip(recording.source_paths, recording.signal_source_stamp, strict=True)
+            )
+        except (OSError, KeyError, TypeError, ValueError) as exc:
             self.signal_empty_text.setText(str(exc))
             self._sync_workspace_panels()
             return True
@@ -5156,52 +5469,90 @@ class MainWindow(QMainWindow):
         self.probe_stack.addWidget(viewer.probe_panel)
         self.lfp_tag_stack.addWidget(viewer.tags_panel)
         viewer.tagsChanged.connect(self._on_recording_tags_changed)
+        viewer.can_request_manual_bad = viewer is self._primary_recording_viewer
+        if viewer.can_request_manual_bad:
+            viewer.manualBadRequested.connect(lambda channel, bad: self._set_viewer_bad_channel(viewer, channel, bad))
 
-    def _sync_analysis_preview(self, settings: PipelineGuiSettings) -> None:
+    def _set_viewer_bad_channel(self, viewer: LfpViewer, channel: int, bad: bool) -> None:
+        if (viewer is not self._primary_recording_viewer or viewer is not self._lfp_viewer
+                or not viewer.can_edit_manual_bad(channel)):
+            return
+        try:
+            settings = self._collect_settings()
+            if viewer is not self._viewer_for_settings(settings) or not self._viewer_metadata_matches(settings, viewer):
+                viewer.feedback.setText("Reload the recording before changing Bad channels.")
+                return
+        except (OSError, ValueError) as exc:
+            viewer.feedback.setText(f"Cannot change Bad channel: {exc}")
+            return
+        manual = set(settings.preprocess.reject_channels)
+        pipeline_channels = viewer.recording.pipeline_bad_from_viewer({channel})
+        self._manual_reject_channels = manual | pipeline_channels if bad else manual - pipeline_channels
+        self._manual_bad_basepath = settings.basepath
+        self._manual_bad_ids = viewer.recording.pipeline_channel_ids
+        self._manual_bad_signal_columns = viewer.recording.chunks[0].columns
+        viewer.set_manual_bad(viewer.recording.viewer_bad_from_pipeline(sorted(self._manual_reject_channels)))
+        self._update_bad_channel_field()
+        self._refresh_lfp_analysis_options()
+        self._schedule_refresh()
+
+    @staticmethod
+    def _read_analysis_preview(settings, root, known_keys):
         from scipy.io.matlab import MatReadError
 
+        from .lfp_analysis import LfpAnalysisControls
         from .lfp_detection import source_files
         from .lfp_recording import LfpRecording
         from .lfp_viewer import LfpViewer
 
-        if self.tabs.currentWidget() is not self.lfp_analysis_page:
-            return
-        primary = self._primary_recording_viewer
-        if settings.custom_subsession_selection or (settings.subsession_order and primary is None):
-            self._show_analysis_lfp = False
-            return
+        if settings.custom_subsession_selection:
+            return None, None, ""
         try:
-            path = self.lfp_analysis.saved_lfp(settings)
+            path = LfpAnalysisControls.resolve_saved_lfp(settings, root)
             key = (path, {name: stamp for name, stamp in source_files(path).items()
                           if not name.endswith((".SleepState.states.mat", ".EMGFromLFP.LFP.mat"))})
         except (OSError, ValueError):
-            self._show_analysis_lfp = False
+            return None, None, ""
+        if key in known_keys:
+            return key, None, ""
+        try:
+            recording = LfpRecording(path, defer_events=True)
+            recording.bind_anatomical_origin(settings.preprocess_source_path or settings.basepath_path)
+            if recording.general.get("name", recording.basename) != settings.basename:
+                raise ValueError("The saved LFP session metadata belongs to a different recording.")
+            recording.signal_source_stamp = tuple(LfpViewer._file_stamp(path) for path in recording.source_paths)
+            return key, recording, ""
+        except (OSError, KeyError, TypeError, ValueError, NotImplementedError, MatReadError) as exc:
+            return key, None, str(exc)
+
+    def _sync_analysis_preview(self, settings, prepared) -> None:
+        from .lfp_viewer import LfpViewer
+
+        self._show_analysis_lfp = False
+        if prepared is None or self.tabs.currentWidget() is not self.lfp_analysis_page:
+            return
+        key, recording, error = prepared
+        primary = self._primary_recording_viewer
+        if key is None or (settings.subsession_order and primary is None):
             return
         if key == self._analysis_preview_key:
             self._show_analysis_lfp = self._analysis_recording_viewer is not None
             return
-        if key in (self._declined_analysis_key, self._primary_analysis_match_key):
-            self._show_analysis_lfp = False
-            return
-        self._show_analysis_lfp = False
-        if primary is not None and primary.recording.source_kind == "LFP" and primary.recording.path == path:
-            return
-        try:
-            recording = LfpRecording(path)
-            if recording.general.get("name", recording.basename) != settings.basename:
-                raise ValueError("The saved LFP session metadata belongs to a different recording.")
-            if primary is not None and primary.recording.session_path == recording.session_path:
-                try:
-                    self.lfp_analysis._validate_timeline(primary, recording)
-                except ValueError:
-                    pass
-                else:
-                    self._primary_analysis_match_key = key
-                    return
-        except (OSError, KeyError, TypeError, ValueError, NotImplementedError, MatReadError) as exc:
+        if error:
             self._declined_analysis_key = key
-            self.lfp_analysis.show_status("Saved LFP preview unavailable.", str(exc))
+            self.lfp_analysis.show_status("Saved LFP preview unavailable.", error)
+        if recording is None:
             return
+        if primary is not None and primary.recording.source_kind == "LFP" and primary.recording.path == recording.path:
+            return
+        if primary is not None and primary.recording.session_path == recording.session_path:
+            try:
+                self.lfp_analysis._validate_timeline(primary, recording)
+            except ValueError:
+                pass
+            else:
+                self._primary_analysis_match_key = key
+                return
         previous = self._analysis_recording_viewer
         if previous is not None:
             if not previous.approve_discard():
@@ -5232,7 +5583,9 @@ class MainWindow(QMainWindow):
 
     def _reload_recording_preview(self) -> None:
         if self._approve_recording_change():
-            self._refresh_preview()
+            self._confirmed_preview = None
+            self._show_loading_recording()
+            self._refresh_preview(background=True)
 
     def _on_recording_tags_changed(self) -> None:
         try:
@@ -5267,13 +5620,13 @@ class MainWindow(QMainWindow):
             viewer.probe_panel if viewer is not None and not behavior_active else self._pipeline_probe
         )
         self._probe_column.setVisible(not behavior_active)
-        self.run_scope_button.setVisible(self.tabs.currentWidget() is self.ephys_page)
         self.anatomy_load_action.setEnabled(not behavior_active)
         self.anatomy_edit_action.setEnabled(not behavior_active)
         self.lfp_tag_stack.setCurrentWidget(viewer.tags_panel if viewer is not None else self._no_lfp_tags)
         self.reject_channels.setEnabled(
             viewer is None or analysis
-            or (not viewer.metadata_stale and viewer.recording.pipeline_channel_ids is not None)
+            or (not viewer.metadata_stale and not viewer.selection_unconfirmed and not viewer._source_invalid
+                and viewer.recording.pipeline_channel_ids is not None)
         )
         self.lfp_recording_label.setText(
             f"{viewer.recording.basename} · {viewer.recording.source_kind}" if viewer is not None else ""
@@ -5305,32 +5658,201 @@ class MainWindow(QMainWindow):
         self._show_analysis_lfp = False
 
     def _browse_basepath(self) -> None:
+        if self._basepath_dialog_open:
+            return
+        self._basepath_dialog_open = True
+        try:
+            self._choose_basepath()
+        finally:
+            self._finish_basepath_dialog()
+
+    def _finish_basepath_dialog(self) -> None:
+        self._basepath_dialog_open = False
+        if self._refresh_after_basepath_dialog:
+            self._refresh_after_basepath_dialog = False
+            self._schedule_refresh()
+
+    @staticmethod
+    def _basepath_history_path() -> Path:
+        return _last_settings_path().with_name("last-basepath-parent.txt")
+
+    def _basepath_start_directory(self) -> Path:
+        try:
+            saved = self._basepath_history_path().read_text(encoding="utf-8").strip()
+        except (OSError, ValueError):
+            return Path.home()
+        parent = Path(saved)
+        if not parent.is_absolute() or "\x00" in saved:
+            return Path.home()
+        # Probe a mapped drive outside the GUI thread. One stalled probe is enough.
+        if self._browse_parent_read is not None and not self._browse_parent_read.done():
+            return Path.home()
+        check = start_background_read(parent.is_dir)
+        self._browse_parent_read = check
+        loop = QEventLoop()
+        poll = QTimer()
+        poll.setInterval(15)
+        poll.timeout.connect(lambda: loop.quit() if check.done() else None)
+        deadline = QTimer()
+        deadline.setSingleShot(True)
+        deadline.timeout.connect(loop.quit)
+        poll.start()
+        deadline.start(300)
+        if not check.done():
+            loop.exec()
+        poll.stop()
+        deadline.stop()
+        try:
+            if check.done() and check.result():
+                return parent
+        except (OSError, ValueError):
+            pass
+        check.cancel()
+        return Path.home()
+
+    def _remember_confirmed_basepath(self, path: str) -> None:
+        self._remember_basepath_confirmation = None
+        try:
+            atomic_write_text(self._basepath_history_path(), str(Path(path).expanduser().parent))
+        except OSError as exc:
+            self._append_warning_log(f"Could not save Browse location: {exc}\n")
+
+    def _choose_basepath(self) -> None:
         title = ("Select a Basepath and return to a single session" if self._multi_day_session_paths
                  else "Select Basepath")
-        path = self._select_directory(title, self.basepath.text() or str(Path.cwd()))
+        path = self._select_directory(title, str(self._basepath_start_directory()), directory_is_known=True)
         if not path:
             return
-        chosen = Path(path).expanduser()
         previous = self._accepted_basepath
-        same_basepath = (not self._multi_day_session_paths and bool(previous)
-                         and chosen.resolve() == Path(previous).expanduser().resolve())
-        source = None
-        if same_basepath:
-            try:
-                source = self._collect_settings().preprocess_source_path
-            except (OSError, ValueError):
-                pass
-        selection = self._confirm_subsession_order(
-            source or chosen, self._subsession_order if same_basepath else [],
-            self._subsession_exclusions if same_basepath else [],
+        multi_day = bool(self._multi_day_session_paths)
+        resume = self._resume_paths
+        behavior_only = self._behavior_active()
+
+        def find_source():
+            chosen = Path(path).expanduser().resolve()
+            same = not multi_day and bool(previous) and chosen == Path(previous).expanduser().resolve()
+            if same and resume and resume[:2] == (previous, local_root):
+                return resume[3] or chosen, same, (str(resume[2]), str(resume[3] or ""))
+            settings = PipelineGuiSettings(basepath=path, local_root=local_root)
+            if not behavior_only:
+                resolve_existing_session_settings(settings)
+            return (settings.preprocess_source_path or chosen, same,
+                    (settings.existing_session_dir, settings.source_basepath))
+
+        local_root = self.local_root.text()
+        confirmed = self._confirm_subsession_order(
+            Path(path), self._subsession_order, self._subsession_exclusions, find_source=find_source,
         )
-        if selection is not None:
-            self._reload_basepath_metadata(path, selection=selection)
+        if confirmed is not None:
+            selection, source, paths, same_basepath, resolution, stamps = confirmed
+            self._reload_basepath_metadata(path, selection=selection, same_basepath=same_basepath)
+            self._set_confirmed_preview(path, selection, source, paths, resolution, stamps, remember_basepath=True)
+
+    @staticmethod
+    def _acquisition_stamps(paths):
+        from ..io import _resolve_openephys_stream_info
+        from ..session_lineage import source_stamp
+
+        stamps = []
+        for path in paths:
+            files = (path,)
+            if path.is_dir():
+                files = (path / "structure.oebin", _resolve_openephys_stream_info(path).continuous_dat)
+            for file in files:
+                stamp = source_stamp(file)
+                if stamp is None:
+                    raise FileNotFoundError(f"Acquisition file disappeared: {file}")
+                stamps.append((file, stamp))
+        return tuple(stamps)
+
+    @staticmethod
+    def _check_acquisition_stamps(stamps) -> None:
+        from ..session_lineage import source_stamp
+
+        checked = {}
+        for file, expected in stamps:
+            if file not in checked:
+                checked[file] = source_stamp(file)
+            if checked[file] != expected:
+                raise _RecordingSelectionChanged(f"A selected acquisition file changed: {file}")
+
+    def _verify_run_source(self, settings) -> None:
+        if self._source_binding(settings) != self._verified_source:
+            raise ValueError("The selected recording, source reference or epoch order changed.")
+        if self._explicit_config_output and self._resume_paths and settings.existing_session_dir:
+            binding = self._source_binding(settings)
+            verify_config_output(settings)
+            if self._source_binding(settings) != binding:
+                raise ValueError("The saved output now references a different original recording.")
+        elif self._resume_paths and settings.existing_session_dir and settings.source_basepath:
+            verify_recorded_source(Path(settings.existing_session_dir), settings.preprocess_source_path)
+        self._check_acquisition_stamps(self._verified_input_stamps)
+        viewer = self._primary_recording_viewer
+        if viewer is not None and (viewer._source_invalid or viewer.selection_unconfirmed):
+            raise ValueError("The displayed recording is no longer verified. Reopen its signal preview.")
+
+    @staticmethod
+    def _source_binding(settings):
+        source = settings.preprocess_source_path
+        return (settings.basepath, settings.existing_session_dir, source.resolve() if source is not None else None,
+                tuple(settings.subsession_order), tuple(settings.subsession_exclusions),
+                settings.subsession_order_is_default, tuple(settings.multi_day_session_paths),
+                tuple(settings.multi_day_selected_subepoch_paths))
+
+    def _invalidate_recording_selection(self, detail: str) -> None:
+        self._selection_preview_state = "failed"
+        self._recording_reconfirmation_required = True
+        self._confirmed_preview = self._confirmed_input = self._verified_source = None
+        self._active_run_dir = self._active_run_session_dir = None
+        self.force_stop.setEnabled(False)
+        self._refresh_timer.stop()
+        self._refresh_after_basepath_dialog = False
+        self._preview_read_timer.stop()
+        if self._preview_read is not None:
+            self._preview_read[1].cancel()
+            self._preview_read = None
+        viewers = self._opened_recording_viewers()
+        if any(viewer.has_unsaved_assignments() for viewer in viewers):
+            self.lfp_analysis.clear_event_binding()
+            for viewer in viewers:
+                viewer.set_selection_unconfirmed(True)
+        else:
+            self._remove_lfp_viewer()
+            self.basepath_selection.hide()
+        message = f"{detail} Reconfirm the recording with Browse or Check basepath order."
+        self.signal_empty_text.setText(message)
+        self._sync_workspace_panels()
+        self._show_recording_error(message)
+
+    def _set_confirmed_preview(
+        self, path, selection, source, paths, resolution, stamps, *, remember_basepath: bool = False,
+    ) -> None:
+        order, excluded, natural = selection
+        if (path, order, excluded, natural) != (
+            self._accepted_basepath, self._subsession_order, self._subsession_exclusions, self._subsession_order_is_default,
+        ):
+            return  # A rejected discard leaves both the viewer and its input unchanged.
+        confirmation = (path, tuple(order), tuple(excluded), natural, source, paths, resolution, stamps)
+        if remember_basepath and (paths or resolution[0]):
+            self._remember_basepath_confirmation = confirmation
+        if (self._refresh_timer.isActive() or confirmation != self._confirmed_input
+                or self._selection_preview_state == "failed"):
+            self._recording_reconfirmation_required = False
+            self._declined_preview_key = None
+            self._confirmed_preview = self._confirmed_input = confirmation
+            self._sync_basepath_selection()
+            self._show_loading_recording()
+            self._refresh_timer.stop()
+            QTimer.singleShot(0, lambda: self._refresh_preview(background=True))
+        elif (remember_basepath and self._remember_basepath_confirmation == confirmation
+              and self._selection_preview_state in ("ready", "postprocess-only")):
+            self._remember_confirmed_basepath(path)
 
     def _reload_basepath_metadata(
         self, chosen_path: str | None = None, *, selection: tuple[list[str], list[str], bool] | None = None,
+        same_basepath: bool | None = None,
     ) -> None:
-        if self._refresh_suspended:
+        if self._refresh_suspended or (self._basepath_dialog_open and chosen_path is None):
             return
         selected = (self.basepath.text() if chosen_path is None else chosen_path).strip()
         self.basepath.setModified(False)
@@ -5338,6 +5860,8 @@ class MainWindow(QMainWindow):
             chosen_path is not None or selected != self._accepted_basepath
         )
         if selected == self._accepted_basepath and not leaving_multi_day:
+            if self._selection_preview_state == "loading" and self._preview_read is None:
+                self._schedule_refresh()
             if selection is not None:
                 self._apply_subsession_selection(*selection)
             return
@@ -5345,9 +5869,10 @@ class MainWindow(QMainWindow):
             if chosen_path is None:
                 with QSignalBlocker(self.basepath):
                     self.basepath.setText(self._accepted_basepath)
+                if self._selection_preview_state == "loading" and self._preview_read is None:
+                    self._schedule_refresh()
             return
-        same_basepath = False
-        if selected and self._accepted_basepath:
+        if same_basepath is None and selected and self._accepted_basepath:
             try:
                 same_basepath = (
                     Path(selected).expanduser().resolve()
@@ -5356,13 +5881,17 @@ class MainWindow(QMainWindow):
             except OSError:
                 pass
         if leaving_multi_day or not same_basepath:
+            self._recording_reconfirmation_required = False
+            self._confirmed_input = None
             self._resume_paths = None
-            self._set_cell_explorer_sorting_folders([])
+            self._reset_recording_bound_controls(reset_sorter=bool(self._accepted_basepath or leaving_multi_day))
         if leaving_multi_day:
             self._set_multi_day_session_paths([], selected_subepoch_paths=[])
-        if chosen_path is not None:
-            self.basepath.setText(selected)
         self._accepted_basepath = selected
+        if chosen_path is not None:
+            with QSignalBlocker(self.basepath):
+                self.basepath.setText(selected)
+        self._reset_behavior_discovery_state()
         if not same_basepath:
             self._manual_bad_basepath = selected
             self._manual_bad_ids = None
@@ -5372,32 +5901,49 @@ class MainWindow(QMainWindow):
         if selection is not None:
             self._set_subsession_order(*selection)
         self._clear_move_storage_override()
-        behavior_only = self._behavior_active()
-        try:
-            self._refresh_suspended = True
-            try:
-                self._np_controls_key = None
-                self._saved_probe_assignments = []
-                self._xml_controls_key = None
-                self._xml_skipped_channels.clear()
-                self._map_bad_channels.clear()
-                self._update_bad_channel_field()
-                self.chanmap_path.clear()
-                self.xml_path.clear()
-                basepath_text = self.basepath.text().strip()
-                is_np = (not behavior_only and bool(basepath_text)
-                         and has_wildx_np_marker(Path(basepath_text).expanduser()))
-                if not behavior_only and not is_np:
-                    self._auto_load_existing_xml()
-            finally:
-                self._refresh_suspended = False
-            if not behavior_only and not is_np:
-                self._sync_xml_controls()
-                self._auto_load_existing_chanmap()
-            self._last_chanmap_preview_key = None
-            self._refresh_preview()
-        except Exception as exc:
-            self._show_recording_error(str(exc))
+        self._np_controls_key = None
+        self._saved_probe_assignments = []
+        self._xml_controls_key = None
+        self._xml_skipped_channels.clear()
+        self._map_bad_channels.clear()
+        with QSignalBlocker(self.reject_channels):
+            self.reject_channels.setText(", ".join(map(str, sorted(self._manual_reject_channels))))
+        self.chanmap_path.clear()
+        self.xml_path.clear()
+        self._last_chanmap_preview_key = None
+        self._auto_basepath_metadata = True
+        self._show_loading_recording()
+        self._schedule_refresh()
+
+    def _reset_recording_bound_controls(self, *, reset_sorter: bool = True) -> None:
+        self._set_cell_explorer_sorting_folders([])
+        self.sorting_phy_folder.clear()
+        self.sorting_search_root.clear()
+        self.post_dat_path.clear()
+        self.sw_channels.clear()
+        self.theta_channels.clear()
+        self.remove_ttl_artifacts.setChecked(False)
+        self.ttl_channel.setValue(0)
+        self.pre_overwrite.setChecked(False)
+        self.post_overwrite.setChecked(False)
+        self.behavior_overwrite.setChecked(False)
+        if reset_sorter:
+            path, config = self._current_sorter_defaults()
+            if not _is_common_sorter_path(self.sorter_path.text().strip()):
+                self.sorter_path.setText(path)
+            if not _is_common_sorter_path(self.sorter_config_path.text().strip()):
+                self.sorter_config_path.setText(config)
+
+    def _show_loading_recording(self) -> None:
+        self._selection_preview_state = "loading"
+        self._verified_source = None
+        self._active_run_dir = self._active_run_session_dir = None
+        self._reset_persistent_progress_logs()
+        self.force_stop.setEnabled(False)
+        self.chanmap_canvas.show_empty("Loading recording metadata…")
+        self.recording_info.setText("Loading recording metadata…")
+        self.signal_empty_text.setText("Loading recording preview…")
+        self._sync_workspace_panels()
 
     def _auto_load_existing_xml(self) -> None:
         basepath_text = self.basepath.text().strip()
@@ -5454,6 +6000,7 @@ class MainWindow(QMainWindow):
             if not first_unchanged:
                 self._set_subsession_order([])
         self._multi_day_session_paths = cleaned
+        self._sync_basepath_selection()
         self.multi_day_details.setVisible(bool(cleaned))
         if cleaned != previous and hasattr(self, "move_storage_dir"):
             self._clear_move_storage_override()
@@ -5517,6 +6064,23 @@ class MainWindow(QMainWindow):
         self._subsession_order = list(paths)
         self._subsession_exclusions = excluded
         self._subsession_order_is_default = bool(paths and not excluded and order_is_default)
+        self._sync_basepath_selection()
+
+    def _sync_basepath_selection(self) -> None:
+        excluded = set(self._subsession_exclusions)
+        selected = [path for path in self._subsession_order if path not in excluded]
+        names = [
+            Path(path).parts[0] if not Path(path).is_absolute() and len(Path(path).parts) > 1
+            else Path(path).name
+            for path in selected[:3]
+        ]
+        if len(selected) > len(names):
+            names.append("…")
+        self.basepath_selection.setText(
+            f"{len(selected)} of {len(self._subsession_order)} epochs selected · {', '.join(names)}"
+        )
+        self.basepath_selection.setToolTip("\n".join(selected))
+        self.basepath_selection.setVisible(bool(self._subsession_order) and not self._multi_day_session_paths)
 
     def _apply_subsession_selection(self, order: list[str], exclusions: list[str], order_is_default: bool) -> None:
         if (order, exclusions, order_is_default) == (
@@ -5525,6 +6089,7 @@ class MainWindow(QMainWindow):
             return
         if self._approve_recording_change():
             self._set_subsession_order(order, exclusions, order_is_default)
+            self._show_loading_recording()
             self._schedule_refresh()
             note = (f"{len(order) - len(exclusions)} recordings selected" if order
                     else "using the default subsession order")
@@ -5535,43 +6100,100 @@ class MainWindow(QMainWindow):
             self._view_multi_day_sessions()
             return
         try:
-            settings = self._collect_settings()
+            settings = self._collect_settings(resolve_recording=False)
         except (OSError, ValueError) as exc:
             QMessageBox.warning(self, "Subsession order", str(exc))
             return
-        basepath = settings.preprocess_source_path or settings.basepath_path
+        basepath = settings.basepath_path
         if basepath is None:
             QMessageBox.information(self, "Subsession order", "Select a Basepath first.")
             return
-        selection = self._confirm_subsession_order(basepath, self._subsession_order, self._subsession_exclusions)
-        if selection is not None:
-            self._apply_subsession_selection(*selection)
+        self._basepath_dialog_open = True
+        behavior_only = self._behavior_active()
+        try:
+            def find_source():
+                current = deepcopy(settings)
+                if not current.existing_session_dir and not behavior_only:
+                    resolve_existing_session_settings(current)
+                return (current.preprocess_source_path or basepath, True,
+                        (current.existing_session_dir, current.source_basepath))
+
+            confirmed = self._confirm_subsession_order(
+                basepath, self._subsession_order, self._subsession_exclusions, find_source=find_source,
+            )
+            if confirmed is not None:
+                selection, source, paths, _, resolution, stamps = confirmed
+                self._apply_subsession_selection(*selection)
+                self._set_confirmed_preview(self._accepted_basepath, selection, source, paths, resolution, stamps)
+        finally:
+            self._finish_basepath_dialog()
+
+    def _read_in_order_dialog(self, title, read):
+        future = start_background_read(read)
+        dialog = QProgressDialog(title, "Cancel", 0, 0, self)
+        dialog.setWindowTitle(title)
+        dialog.setMinimumDuration(0)
+        dialog.canceled.connect(dialog.reject)
+        timer = QTimer(dialog)
+
+        def finish() -> None:
+            if future.done():
+                dialog.accept()
+
+        timer.timeout.connect(finish)
+        timer.start(10)
+        accepted = dialog.exec()
+        timer.stop()
+        dialog.deleteLater()
+        if not accepted:
+            future.cancel()
+            return None
+        try:
+            return future.result()
+        except Exception as exc:
+            QMessageBox.warning(self, title, str(exc))
+            return None
 
     def _confirm_subsession_order(
-        self, basepath: Path, saved_order: list[str], exclusions: list[str],
-    ) -> tuple[list[str], list[str], bool] | None:
-        try:
-            discovered = discover_subsessions(basepath, sort_files=True, alt_sort=None, ignore_folders=[])
-        except (OSError, ValueError) as exc:
-            if self._behavior_active():
-                discovered = []
-            else:
-                QMessageBox.warning(self, "Cannot check subsession order", str(exc))
-                return None
+        self, basepath: Path, saved_order: list[str], exclusions: list[str], *, find_source=None,
+    ):
+        behavior_only = self._behavior_active()
 
-        paths = discovered
-        saved_issue = ""
-        if saved_order or exclusions:
+        def discover():
+            source, same, resolution = find_source() if find_source is not None else (basepath, True, ("", ""))
+            root = source.resolve()
+            accepted_order = saved_order if same else []
+            accepted_exclusions = exclusions if same else []
             try:
-                discover_subsessions(basepath, sort_files=True, alt_sort=None, ignore_folders=[],
-                                     subsession_order=saved_order, subsession_exclusions=exclusions)
-                paths = _apply_explicit_subsession_order(discovered, basepath=basepath, subsession_order=saved_order)
+                natural = [path.resolve() for path in discover_subsessions(
+                    root, sort_files=True, alt_sort=None, ignore_folders=[],
+                )]
+            except (OSError, ValueError):
+                if not behavior_only:
+                    raise
+                natural = []
+            if len(set(natural)) != len(natural):
+                raise ValueError("Discovered recordings contain duplicate source paths.")
+            stamps = {path: self._acquisition_stamps([path]) for path in natural}
+            if not (accepted_order or accepted_exclusions):
+                return root, natural, natural, [], "", same, resolution, stamps
+            try:
+                paths = _apply_explicit_subsession_order(natural, basepath=root, subsession_order=accepted_order)
+                excluded = [_resolve_subsession_entry(value, root) for value in accepted_exclusions]
+                if (len(set(excluded)) != len(excluded) or not set(excluded).issubset(paths)
+                        or len(excluded) == len(paths)):
+                    raise ValueError("Saved exclusions do not identify a valid subset of the discovered recordings.")
+                session_recordings([path for path in paths if path not in excluded])
+                return root, natural, paths, excluded, "", same, resolution, stamps
             except (OSError, ValueError) as exc:
-                if not discovered:
-                    QMessageBox.warning(self, "Cannot check subsession order", str(exc))
-                    return None
-                saved_issue = f"Saved selection could not be applied. Review the discovered files.\n{exc}"
-                saved_order, exclusions = [], []
+                if not natural:
+                    raise
+                return root, natural, natural, [], f"Saved selection could not be applied. Review the discovered files.\n{exc}", same, resolution, stamps
+
+        discovery = self._read_in_order_dialog("Finding subsessions", discover)
+        if discovery is None:
+            return None
+        basepath, discovered, paths, excluded_paths, saved_issue, same, resolution, stamps = discovery
 
         dialog = QDialog(self)
         dialog.setWindowTitle("Subsession concat order")
@@ -5605,7 +6227,7 @@ class MainWindow(QMainWindow):
             if paths else "No acquisition files were discovered. You can still select this Basepath."
         )
         layout.addWidget(self._hint_label(saved_issue or explanation))
-        table = SubsessionOrderTable(basepath, paths, dialog, excluded=exclusions)
+        table = SubsessionOrderTable(basepath, paths, dialog, excluded=excluded_paths, resolved=True)
         table.setAlternatingRowColors(True)
         layout.addWidget(table, 1)
         summary = QLabel()
@@ -5619,21 +6241,40 @@ class MainWindow(QMainWindow):
             summary.setText(f"{count} / {len(paths)} selected" if paths else "No subsessions to order")
             apply_button.setEnabled(bool(count) or not paths)
 
-        validated: tuple[list[str], list[str], bool] | None = None
+        validated = None
 
         def apply_order() -> None:
             nonlocal validated
             order = table.relative_paths()
             excluded = table.exclusions()
-            if paths:
+            current_paths = table.paths()
+            selected_paths = [path for path, label in zip(current_paths, order, strict=True) if label not in excluded]
+            selected_stamps = tuple(stamp for path in selected_paths for stamp in stamps[path])
+
+            def verify():
                 try:
-                    discover_subsessions(basepath, sort_files=True, alt_sort=None, ignore_folders=[],
-                                         subsession_order=order, subsession_exclusions=excluded)
-                except (OSError, ValueError) as exc:
-                    QMessageBox.warning(dialog, "Subsession selection", str(exc))
-                    return
-            natural_order = table.paths() == [path.resolve() for path in discovered]
-            validated = (order, excluded, bool(order and natural_order and not excluded))
+                    if find_source is not None and resolution[0]:
+                        current_source, _, current_resolution = find_source()
+                        if current_source.resolve() != basepath or current_resolution != resolution:
+                            return "The original recording referenced by the selected output changed."
+                    self._check_acquisition_stamps(selected_stamps)
+                except (OSError, ValueError, RuntimeError) as exc:
+                    return str(exc)
+                if any(path.name == "neuropixels_ap.dat" for path in selected_paths):
+                    session_recordings(selected_paths)
+                return ""
+
+            issue = self._read_in_order_dialog("Verifying selected recordings", verify)
+            if issue is None:
+                return
+            if issue:
+                self._invalidate_recording_selection(issue)
+                QMessageBox.warning(dialog, "Recording selection changed", self.signal_empty_text.text())
+                dialog.reject()
+                return
+            natural_order = current_paths == discovered
+            validated = ((order, excluded, bool(order and natural_order and not excluded)),
+                         basepath, selected_paths, same, resolution, selected_stamps)
             dialog.accept()
 
         table.selectionChangedByUser.connect(update_count)
@@ -5657,15 +6298,6 @@ class MainWindow(QMainWindow):
             seen.add(key)
             cleaned.append(key)
         self._cell_explorer_sorting_folders = cleaned
-        if not hasattr(self, "cell_explorer_folders_summary"):
-            return
-        self.cell_explorer_folders_summary.setToolTip("\n".join(cleaned))
-        if not cleaned:
-            self.cell_explorer_folders_summary.clear()
-        elif len(cleaned) == 1:
-            self.cell_explorer_folders_summary.setText(f"1 result: {Path(cleaned[0]).name}")
-        else:
-            self.cell_explorer_folders_summary.setText(f"{len(cleaned)} results registered")
 
     def _cell_explorer_candidate_rows(self, settings: PipelineGuiSettings) -> list[dict[str, str]]:
         rows: list[dict[str, str]] = []
@@ -5725,11 +6357,16 @@ class MainWindow(QMainWindow):
         return rows
 
     def _select_cell_explorer_folders(self) -> None:
-        settings = self._collect_settings()
-        rows = self._cell_explorer_candidate_rows(settings)
+        try:
+            settings = self._collect_settings()
+            rows = self._cell_explorer_candidate_rows(settings)
+        except Exception as exc:
+            QMessageBox.critical(self, "Cannot select CellExplorer results", str(exc))
+            return
         dialog = QDialog(self)
         dialog.setWindowTitle("CellExplorer sorting results")
-        dialog.resize(1100, 520)
+        available = self.screen().availableGeometry()
+        dialog.resize(min(1100, available.width() - 32), min(520, available.height() - 48))
         dialog.setStyleSheet(
             """
             QDialog {
@@ -5752,11 +6389,11 @@ class MainWindow(QMainWindow):
         )
         layout = QVBoxLayout(dialog)
         selection_hint = (
-            "Check the sorting results to include, then register them."
+            "Check the sorting results to process."
             if rows else "No sorting results were found automatically. Use Add folder to select results."
         )
         layout.addWidget(self._hint_label(
-            f"{selection_hint} Register one folder per sorting. "
+            f"{selection_hint} Select one folder per sorting. "
             "Select an AsterSort run or its probe export directly. For Phy, select the exact original or _spi result."
         ))
         table = CellExploreFolderTable(rows, self._cell_explorer_sorting_folders, dialog)
@@ -5770,13 +6407,17 @@ class MainWindow(QMainWindow):
             box.setChecked(name.lower() in self._aster_labels)
             choices[name.lower()] = box
             buttons.addWidget(box)
-        register_button = QPushButton("Register checked")
-        close_button = QPushButton("Close")
         buttons.addStretch(1)
-        buttons.addWidget(add_button)
-        buttons.addWidget(register_button)
-        buttons.addWidget(close_button)
         layout.addLayout(buttons)
+        actions = QHBoxLayout()
+        actions.addWidget(add_button)
+        actions.addStretch(1)
+        cancel_button = QPushButton("Cancel")
+        run_button = QPushButton("Run")
+        run_button.setDefault(True)
+        actions.addWidget(cancel_button)
+        actions.addWidget(run_button)
+        layout.addLayout(actions)
 
         def _add_folder() -> None:
             path = self._select_directory(
@@ -5786,19 +6427,21 @@ class MainWindow(QMainWindow):
             if path:
                 table.add_folder(Path(path), checked=True)
 
-        def _register() -> None:
-            self._aster_labels = [name for name, box in choices.items() if box.isChecked()]
-            self._set_cell_explorer_sorting_folders(table.selected_paths())
-            self._append_log(
-                "Registered CellExplorer results:\n"
-                + "".join(f"  - {path}\n" for path in self._cell_explorer_sorting_folders)
-            )
-            dialog.accept()
+        def update_run_button() -> None:
+            run_button.setEnabled(bool(table.selected_paths()))
 
+        table.itemChanged.connect(update_run_button)
+        update_run_button()
         add_button.clicked.connect(_add_folder)
-        register_button.clicked.connect(_register)
-        close_button.clicked.connect(dialog.reject)
-        dialog.exec()
+        run_button.clicked.connect(dialog.accept)
+        cancel_button.clicked.connect(dialog.reject)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        selected = table.selected_paths()
+        if selected:
+            self._aster_labels = [name for name, box in choices.items() if box.isChecked()]
+            self._set_cell_explorer_sorting_folders(selected)
+            self._launch_cell_explorer()
 
     def _view_multi_day_sessions(self) -> None:
         if self._multi_day_session_paths:
@@ -5921,11 +6564,14 @@ class MainWindow(QMainWindow):
             entering_multi_day = not self._multi_day_session_paths
             self._resume_paths = None
             self._clear_move_storage_override()
-            self._set_cell_explorer_sorting_folders([])
+            if entering_multi_day or basepath_changed or set(ordered_paths) != set(self._multi_day_session_paths):
+                self._reset_recording_bound_controls()
             self._set_multi_day_session_paths(ordered_paths, selected_subepoch_paths=selected_subepochs,
                                               active_sessions=active_sessions, subepoch_order=candidate_order)
             self.basepath.setText(first_active)
             self._accepted_basepath = self.basepath.text().strip()
+            if basepath_changed:
+                self._reset_behavior_discovery_state()
             if entering_multi_day or basepath_changed:
                 self._xml_controls_key = None
                 self.chanmap_path.clear()
@@ -5945,7 +6591,7 @@ class MainWindow(QMainWindow):
             return False
         self._resume_paths = None
         self._set_multi_day_session_paths([], selected_subepoch_paths=[])
-        self._set_cell_explorer_sorting_folders([])
+        self._reset_recording_bound_controls()
         self.chanmap_path.clear()
         self._xml_controls_key = None
         self._auto_load_existing_xml()
@@ -5977,21 +6623,13 @@ class MainWindow(QMainWindow):
         if not path:
             return
         session_dir = Path(path).expanduser().resolve()
-        try:
-            recovered = load_local_session_resume(session_dir)
-        except Exception as exc:
-            QMessageBox.critical(
-                self,
-                "Cannot resume local session",
-                str(exc),
-            )
+        recovered = self._read_in_order_dialog("Reading local session", lambda: load_local_session_resume(session_dir))
+        if recovered is None:
             return
 
         if not self._approve_recording_change():
             return
-        self._apply_settings(recovered.settings, preserve_missing_paths=True)
-        self._resume_paths = (self.basepath.text(), self.local_root.text(), session_dir,
-                              recovered.settings.preprocess_source_path or recovered.settings.basepath_path)
+        self._apply_settings(recovered.settings, preserve_missing_paths=True, resume_output=session_dir)
         self._clear_move_storage_override()
         if recovered.run_dir is not None:
             self._set_active_run(recovered.run_dir, session_dir=session_dir)
@@ -6010,7 +6648,6 @@ class MainWindow(QMainWindow):
                 detail = " from its completed Run record"
             else:
                 detail = f" from {recovered.metadata_source} (legacy session; no persistent Run)"
-        self._auto_load_existing_chanmap()
         self._append_log(
             f"Loaded local session {session_dir}{detail}. No job was started or retried.\n"
         )
@@ -6101,6 +6738,23 @@ class MainWindow(QMainWindow):
         except Exception:
             return None
 
+    def _run_selection_key(self):
+        return (self.basepath.text().strip(), self.local_root.text().strip(),
+                self.multi_day_name.text().strip(), tuple(self._multi_day_session_paths), self._resume_paths)
+
+    def _persistent_cancel_target(self) -> tuple[Path, Path] | None:
+        if (self.basepath.isModified() or self._basepath_dialog_open or self._recording_reconfirmation_required
+                or self._selection_preview_state == "loading"):
+            return None
+        run_dir, run_session = self._active_run_dir, self._active_run_session_dir
+        if run_dir is None or run_session is None:
+            return None
+        # Resolve again at the mutation boundary, regardless of the monitor's
+        # cached selection. A missing session identity never authorizes a stop.
+        if self._current_persistent_session_dir() != run_session or self._session_dir_for_run(run_dir) != run_session:
+            return None
+        return run_dir, run_session
+
     def _current_persistent_session_dir(self) -> Path | None:
         try:
             settings = self._collect_settings()
@@ -6161,16 +6815,18 @@ class MainWindow(QMainWindow):
             QTimer.singleShot(750, self._refresh_persistent_run_monitor)
 
     def _request_persistent_run_cancel(self) -> None:
-        if self._active_run_dir is None:
+        target = self._persistent_cancel_target()
+        if target is None:
             return
+        run_dir, session = target
         answer = QMessageBox.question(
             self,
             "Force stop",
-            "Stop the current Run and cancel all active Local/Slurm jobs? "
+            f"Stop {run_dir.name} for {session}? Cancel all active Local/Slurm jobs? "
             "Logs will be kept. Incomplete preprocessing binary files will be "
             "removed after worker termination is confirmed.",
         )
-        if answer != QMessageBox.StandardButton.Yes:
+        if answer != QMessageBox.StandardButton.Yes or self._persistent_cancel_target() != target:
             return
         if self._launch_persistent_controller(["--cancel"]):
             self.force_stop.setEnabled(False)
@@ -6188,7 +6844,8 @@ class MainWindow(QMainWindow):
         )
 
     def _request_persistent_stage_cancel(self) -> None:
-        if self._active_run_dir is None:
+        target = self._persistent_cancel_target()
+        if target is None:
             return
         try:
             state = RunStore(self._active_run_dir).derive_state()
@@ -6225,7 +6882,7 @@ class MainWindow(QMainWindow):
             "Cancel Stage",
             f"Cancel {selected} and all downstream Attempts? Logs and outputs will be kept.",
         )
-        if answer != QMessageBox.StandardButton.Yes:
+        if answer != QMessageBox.StandardButton.Yes or self._persistent_cancel_target() != target:
             return
         if self._launch_persistent_controller(["--cancel-stage", str(selected)]):
             self._append_log(f"Cancellation requested from Stage {selected}.\n")
@@ -6298,8 +6955,9 @@ class MainWindow(QMainWindow):
 
     def _discover_active_persistent_run(self) -> Path | None:
         try:
-            settings = self._collect_settings()
-            session_dir = settings.local_output_dir
+            context = self._monitor_context
+            session_dir = (context[1] if context is not None and context[0] == self._run_selection_key()
+                           else self._current_persistent_session_dir())
             if session_dir is None:
                 return None
             claim_path = Path(session_dir) / ".pipeline-active-run.json"
@@ -6636,7 +7294,13 @@ class MainWindow(QMainWindow):
             button.setEnabled(enabled)
 
     def _refresh_persistent_run_monitor(self) -> None:
-        current_session = self._current_persistent_session_dir()
+        if (self._closing or self._basepath_dialog_open or self.basepath.isModified()
+                or self._recording_reconfirmation_required or self._selection_preview_state == "loading"):
+            self.force_stop.setEnabled(False)
+            return
+        context = self._monitor_context
+        current_session = (context[1] if context is not None and context[0] == self._run_selection_key()
+                           else self._current_persistent_session_dir())
         if (
             self._active_run_dir is not None
             and current_session is not None
@@ -6784,13 +7448,13 @@ class MainWindow(QMainWindow):
         if path:
             self.sorting_phy_folder.setText(path)
 
-    def _browse_manual_sorting_folder(self) -> None:
+    def _open_phy(self) -> None:
         path = self._select_directory(
-            "Select sorting folder",
-            self.manual_sorting_folder.text() or self.local_root.text() or str(Path.cwd()),
+            "Open Phy sorting result",
+            self.sorting_phy_folder.text() or self.local_root.text() or str(Path.cwd()),
         )
         if path:
-            self.manual_sorting_folder.setText(path)
+            self._run_phy(Path(path).expanduser())
 
     def _browse_sorting_search_root(self) -> None:
         path = self._select_directory(
@@ -7417,7 +8081,7 @@ class MainWindow(QMainWindow):
 
     def _load_config(self) -> None:
         path = self._select_open_file(
-            "Load GUI config",
+            "Load settings",
             str(CONFIG_DIR),
             "JSON files (*.json);;All files (*)",
         )
@@ -7426,9 +8090,10 @@ class MainWindow(QMainWindow):
         try:
             config_path = Path(path)
             settings = PipelineGuiSettings.load(config_path)
+            output = self._prepare_config_settings(settings)
             if not self._approve_recording_change():
                 return
-            self._apply_config_settings(settings, config_path)
+            self._apply_config_settings(settings, config_path, output=output)
             self._append_log(f"Loaded config: {path}\n")
         except Exception as exc:
             QMessageBox.critical(self, "Load config failed", str(exc))
@@ -7543,7 +8208,7 @@ class MainWindow(QMainWindow):
         ]:
             widget.setEnabled(enabled)
 
-    def _collect_settings(self) -> PipelineGuiSettings:
+    def _collect_settings(self, *, resolve_recording: bool = True) -> PipelineGuiSettings:
         self._normalize_worker_fields()
         # Validate even while the user is editing an incomplete comma-separated list.
         parse_int_list(self.reject_channels.text())
@@ -7658,7 +8323,7 @@ class MainWindow(QMainWindow):
             requested_backend=str(
                 self.execution_backend.currentData() or RequestedBackend.AUTO.value
             ),
-            workspace=str(Path(local_root_text).expanduser().resolve()),
+            workspace=str(Path(local_root_text).expanduser().resolve()) if resolve_recording else local_root_text,
             matlab_path="",
             shared_workspace_acknowledged=False,
             require_sacct=True,
@@ -7689,22 +8354,47 @@ class MainWindow(QMainWindow):
             _, _, output, original = self._resume_paths
             settings.existing_session_dir = str(output)
             settings.source_basepath = str(original or "")
-        elif not self._behavior_active():
-            resolve_existing_session_settings(settings)
-        viewer = self._viewer_for_settings(settings)
+        elif resolve_recording and not self._behavior_active():
+            if self._preview_session_paths is not None and self._preview_session_paths[0] == settings.basepath:
+                _, settings.existing_session_dir, settings.source_basepath = self._preview_session_paths
+            else:
+                resolve_existing_session_settings(settings)
+        if not resolve_recording:
+            return settings
+        preview_ready = self._preview_session_paths is not None
+        viewer = self._primary_recording_viewer if preview_ready else self._viewer_for_settings(settings)
         if (viewer is not None and viewer.recording.pipeline_channel_ids is not None
-                and self._viewer_metadata_matches(settings, viewer)):
+                and (not preview_ready or self._recording_root(settings) in (
+                    viewer.recording.basepath, getattr(viewer.recording, "segmented_preview_output", None),
+                ))
+                and (preview_ready or self._viewer_metadata_matches(settings, viewer))):
             inactive = set(settings.preprocess.reject_channels) - set(viewer.recording.pipeline_channel_ids)
             settings.preprocess.reject_channels = sorted(inactive | viewer.recording.pipeline_bad_from_viewer(viewer.pipeline_manual_bad))
         return settings
 
+    @staticmethod
+    def _prepare_config_settings(settings: PipelineGuiSettings) -> Path | None:
+        settings.validate()
+        # Resolve paths that the widget setters need before discarding the old preview.
+        for paths in (settings.multi_day_selected_subepoch_paths, settings.postprocess.cell_explorer_sorting_folders):
+            paths[:] = [str(Path(path.strip()).expanduser().resolve()) for path in paths if path.strip()]
+        if settings.xml_path and not Path(settings.xml_path.strip()).expanduser().exists():
+            settings.xml_path = ""
+        output = verify_config_output(settings)
+        if output is not None:
+            settings.local_root = str(output.parent)
+            if (not settings.multi_day_enabled and settings.source_basepath
+                    and settings.basepath_path.resolve() == output):
+                settings.basepath = settings.source_basepath
+        return output
+
     def _apply_config_settings(
-        self, settings: PipelineGuiSettings, config_path: Path
+        self, settings: PipelineGuiSettings, config_path: Path, *, output: Path | None = None,
     ) -> None:
         self._environment_backend_default_pending = not _default_config_has_backend_choice(
             config_path
         )
-        self._apply_settings(settings)
+        self._apply_settings(settings, resume_output=output, explicit_output=output is not None)
         if self._slurm_capabilities is not None:
             self._apply_environment_backend_default(self._slurm_capabilities)
 
@@ -7713,12 +8403,20 @@ class MainWindow(QMainWindow):
         settings: PipelineGuiSettings,
         *,
         preserve_missing_paths: bool = False,
+        resume_output: Path | None = None,
+        explicit_output: bool = False,
     ) -> None:
         self._move_storage_override = None
         self._move_source_snapshot = None
         self._move_original_settings = None
         self._resume_paths = None
+        self._explicit_config_output = explicit_output
         self._np_controls_key = None
+        self._auto_basepath_metadata = False
+        self._selection_preview_state = "loading"
+        self._confirmed_preview = None
+        self._confirmed_input = None
+        self._recording_reconfirmation_required = False
         self._refresh_suspended = True
         try:
             self.basepath.setText(settings.basepath)
@@ -7867,7 +8565,32 @@ class MainWindow(QMainWindow):
         finally:
             self._normalize_worker_fields()
             self._refresh_suspended = False
-        self._refresh_preview()
+        if resume_output is not None:
+            source = settings.preprocess_source_path
+            if source is None and not explicit_output:
+                source = settings.basepath_path
+            self._resume_paths = (self.basepath.text(), self.local_root.text(), resume_output, source)
+        if self._accepted_basepath:
+            self._show_loading_recording()
+            self._refresh_preview(background=True)
+        else:
+            self._refresh_timer.stop()
+            self._preview_read_timer.stop()
+            if self._preview_read is not None:
+                self._preview_read[1].cancel()
+                self._preview_read = None
+            self._monitor_context = None
+            self._active_run_dir = self._active_run_session_dir = None
+            self._verified_source = None
+            self._verified_input_stamps = ()
+            self._reset_persistent_progress_logs()
+            self.execution_run_status.setText("No active Run")
+            self.execution_run_status.setToolTip("")
+            self._update_execution_progress({})
+            self.force_stop.setEnabled(False)
+            self._selection_preview_state = "ready"
+            self.signal_empty_text.setText("Select Basepath in Settings to preview a DAT recording.")
+            self._sync_workspace_panels()
 
     def _apply_stage_resource_settings(
         self, stage: StageName, resource: StageResourceGuiSettings
@@ -7883,69 +8606,190 @@ class MainWindow(QMainWindow):
             if field.value() != normalized:
                 field.setValue(normalized)
 
-    def _refresh_preview(self) -> None:
+    @staticmethod
+    def _prepare_preview(settings, workflow, previous_key, auto_metadata, confirmed, analysis_keys):
+        settings = deepcopy(settings)
+        markers = {}
+        loaded_xml = loaded_map = ""
+        prepared = None
+        np_recordings = None
+        postprocess_only = False
+        if workflow != "behavior":
+            matches_confirmation = confirmed is not None and confirmed[:4] == (
+                settings.basepath, tuple(settings.subsession_order), tuple(settings.subsession_exclusions),
+                settings.subsession_order_is_default,
+            )
+            if matches_confirmation:
+                if confirmed[6][0] and not settings.existing_session_dir:
+                    try:
+                        resolve_existing_session_settings(settings)
+                    except (OSError, ValueError, RuntimeError) as exc:
+                        raise _RecordingSelectionChanged(str(exc)) from exc
+                    if (settings.existing_session_dir, settings.source_basepath) != confirmed[6]:
+                        raise _RecordingSelectionChanged("The original recording referenced by the selected output changed.")
+                settings.existing_session_dir, settings.source_basepath = confirmed[6]
+                MainWindow._check_acquisition_stamps(confirmed[7])
+            elif not settings.existing_session_dir:
+                resolve_existing_session_settings(settings)
+            root = MainWindow._recording_root(settings)
+            source = settings.preprocess_source_path or settings.basepath_path
+            confirmed_paths = None
+            confirmed_source_paths = None
+            if matches_confirmation and confirmed[5] and source is not None and source.resolve() == confirmed[4]:
+                confirmed_source_paths = confirmed[5]
+                markers[source] = any(path.name == "neuropixels_ap.dat" for path in confirmed_source_paths)
+            if matches_confirmation and root is not None and confirmed[5] and root.resolve() == confirmed[4]:
+                confirmed_paths = confirmed[5]
+                markers[root] = any(path.name == "neuropixels_ap.dat" for path in confirmed_paths)
+                if source == root or (source is not None and source.resolve() == confirmed[4]):
+                    markers[source] = markers[root]
+            for path in {root, source} - {None} - markers.keys():
+                markers[path] = has_wildx_np_marker(path)
+            if auto_metadata and not markers.get(source, False):
+                basepath = settings.basepath_path
+                if not settings.xml_path and basepath is not None:
+                    candidate = basepath / f"{basepath.name}.xml"
+                    if candidate.is_file():
+                        settings.xml_path = loaded_xml = str(candidate)
+                if not settings.chanmap_path:
+                    candidate = MainWindow._preprocess_chanmap_path(settings)
+                    if candidate is not None:
+                        settings.chanmap_path = loaded_map = str(candidate)
+            prepared = MainWindow._read_recording_preview(
+                settings, previous_key, markers, confirmed_paths, confirmed_source_paths,
+            )
+            if matches_confirmation:
+                MainWindow._check_acquisition_stamps(confirmed[7])
+            if markers.get(source, False) and not settings.multi_day_enabled:
+                np_recordings = getattr(prepared[1], "np_recordings", None)
+                if np_recordings is None:
+                    np_recordings = session_recordings(discover_subsessions(
+                        source, sort_files=True, alt_sort=None, ignore_folders=[],
+                        subsession_order=settings.subsession_order, subsession_exclusions=settings.subsession_exclusions,
+                        subsession_order_is_default=settings.subsession_order_is_default))
+            if prepared[2] and settings.existing_session_dir and not settings.custom_subsession_selection:
+                postprocess_only = all(check.status != "error" for check in run_preflight(settings, "postprocess"))
+        session_paths = settings.basepath, settings.existing_session_dir, settings.source_basepath
+        analysis = None
+        if workflow == "lfp":
+            known = analysis_keys if prepared[0] == previous_key else ()
+            analysis = MainWindow._read_analysis_preview(settings, root, known)
+        stamps = confirmed[7] if workflow != "behavior" and matches_confirmation else ()
+        if prepared is not None:
+            stamps += prepared[0][-1]
+        return (prepared, analysis, markers, session_paths, loaded_xml, loaded_map,
+                settings.local_output_dir, np_recordings, postprocess_only, MainWindow._source_binding(settings), stamps)
+
+    def _preview_request(self):
+        workflow = ("behavior" if self._behavior_active() else
+                    "lfp" if self.tabs.currentWidget() is self.lfp_analysis_page else
+                    "postprocess" if self._postprocess_active() else "preprocess")
+        viewer = self._primary_recording_viewer
+        previous_key = self._recording_preview_key if viewer is not None and not viewer._source_invalid else None
+        return (self._collect_settings(resolve_recording=False), workflow, previous_key,
+                self._auto_basepath_metadata, self._confirmed_preview or self._confirmed_input,
+                (self._analysis_preview_key, self._primary_analysis_match_key, self._declined_analysis_key))
+
+    def _refresh_preview(self, *, background: bool = False) -> None:
+        if self._closing or self._recording_reconfirmation_required:
+            return
+        if self._basepath_dialog_open:
+            self._refresh_after_basepath_dialog = True
+            return
+        if self._refresh_suspended or self.basepath.isModified():
+            return
+        try:
+            request = self._preview_request()
+            if background:
+                if self._preview_read is None or self._preview_read[0] != request:
+                    if self._preview_read is not None:
+                        self._preview_read[1].cancel()
+                    self._preview_read = request, start_background_read(lambda: MainWindow._prepare_preview(*request))
+                    self._preview_read_timer.start()
+                return
+            if self._preview_read is not None:
+                self._preview_read[1].cancel()
+            self._preview_read = None
+            self._preview_read_timer.stop()
+            self._apply_preview(self._prepare_preview(*request))
+        except _RecordingSelectionChanged as exc:
+            self._invalidate_recording_selection(str(exc))
+        except Exception as exc:
+            self._selection_preview_state = "failed"
+            self._show_recording_error(str(exc))
+
+    def _finish_preview_read(self) -> None:
+        request, future = self._preview_read
+        if not future.done() or self._basepath_dialog_open:
+            return
+        self._preview_read = None
+        self._preview_read_timer.stop()
+        try:
+            if self.basepath.isModified():
+                return
+            if request == self._preview_request():
+                self._apply_preview(future.result())
+            else:
+                self._schedule_refresh()
+        except _RecordingSelectionChanged as exc:
+            self._invalidate_recording_selection(str(exc))
+        except Exception as exc:
+            self._selection_preview_state = "failed"
+            self.signal_empty_text.setText(str(exc))
+            self._show_recording_error(str(exc))
+
+    def _apply_preview(self, result) -> None:
+        (prepared, analysis, markers, session_paths, loaded_xml, loaded_map,
+         session_dir, np_recordings, postprocess_only, binding, stamps) = result
+        self._preview_np_recordings = np_recordings
+        self._monitor_context = self._run_selection_key(), session_dir
+        self._preview_np_markers = markers
+        self._preview_session_paths = session_paths
         try:
             behavior_active = self._behavior_active()
-            ephys_active = self.tabs.currentWidget() is self.ephys_page
-            if self.basepath.hasFocus() and self.basepath.isModified():
-                return
+            self._auto_basepath_metadata = False
+            self._confirmed_preview = None
+            if loaded_xml:
+                with QSignalBlocker(self.xml_path):
+                    self.xml_path.setText(loaded_xml)
+            if loaded_map:
+                with QSignalBlocker(self.chanmap_path):
+                    self.chanmap_path.setText(loaded_map)
             settings = self._collect_settings()
             if not behavior_active:
-                if not self._refresh_recording_preview(settings):
+                if not self._refresh_recording_preview(settings, *prepared):
+                    self._selection_preview_state = "failed"
                     self.lfp_analysis.sync_destination(settings)
                     return
+                viewer = self._primary_recording_viewer
+                if settings.multi_day_enabled or (viewer is not None and not viewer.recording.channel_mapping_issue):
+                    self._selection_preview_state = "ready"
+                elif postprocess_only:
+                    self._selection_preview_state = "postprocess-only"
+                else:
+                    self._selection_preview_state = "failed"
+                self._verified_input_stamps = stamps
+                self._verified_source = binding
                 self._sync_xml_controls()
                 settings = self._collect_settings()
-                self._sync_analysis_preview(settings)
+                self._sync_analysis_preview(settings, analysis)
+                self._refresh_signal_regions()
                 self._sync_workspace_panels()
+                if (self._remember_basepath_confirmation is not None
+                        and self._remember_basepath_confirmation == self._confirmed_input):
+                    if self._selection_preview_state in ("ready", "postprocess-only"):
+                        self._remember_confirmed_basepath(settings.basepath)
+                    else:
+                        self._remember_basepath_confirmation = None
             self.lfp_analysis.sync_destination(settings)
-            mode: RunMode = "postprocess" if self._postprocess_active() else "preprocess"
-            try:
-                checks = run_preflight(settings, mode) if ephys_active else []
-            except Exception as exc:
-                checks = [CheckResult("Preflight", "warn", str(exc))]
-            behavior_output = (
-                settings.basepath_path / (settings.basename + ".animal.behavior.mat")
-                if settings.basepath_path and settings.basename
-                else None
-            )
-            behavior_ready = (
-                bool(self._behavior_pixel_to_cm_ratios_by_folder)
-                and len(self._behavior_pixel_to_cm_ratios_by_folder) == len(self._behavior_dlc_files)
-            )
-            lines = [
-                f"Basepath: {settings.basepath or '-'}",
-                f"Basename: {settings.basename or '-'}",
-                f"Local output: {settings.local_output_dir or '-'}",
-                f"chanMap: {self._preview_chanmap_path(settings) or settings.resolved_chanmap_path() or '-'}"
-                if not behavior_active else "Timing: " + self._behavior_sync_label(settings.behavior.camera_sync_selection),
-                f"Behavior output: {behavior_output or '-'}",
-                f"Active workflow: {'Behavior' if behavior_active else 'Ephys ' + mode if ephys_active else 'LFP Analysis'}",
-            ]
-            if settings.multi_day_enabled:
-                selected_count = len(settings.multi_day_selected_subepoch_paths)
-                lines.insert(
-                    2,
-                    f"Multi-day subepochs: {selected_count} selected"
-                    if selected_count
-                    else "Multi-day subepochs: all discovered",
-                )
             if behavior_active:
-                lines.extend(
-                    [
-                        "",
-                        "Behavior:",
-                        f"[{'OK' if settings.basepath_path else 'ERROR'}] Basepath: {'set' if settings.basepath_path else 'not set'}",
-                        f"[{'OK' if settings.local_output_dir else 'ERROR'}] Local output: {settings.local_output_dir or 'not set'}",
-                        f"[{'OK' if behavior_ready else 'ERROR'}] Calibration: {'ready' if behavior_ready else 'click endpoints for all epochs and run calibration'}",
-                        f"[OK] Export target: basepath",
-                    ]
-                )
-            elif ephys_active:
-                lines.extend(["", "Ephys preflight:"])
-                lines.extend(self._format_checks(checks))
-            self._settings_preview_text = "\n".join(lines)
-            if behavior_active:
+                return
+            viewer = self._primary_recording_viewer
+            if viewer is not None and not self._postprocess_active() and viewer.recording.normalized_chanmap is not None:
+                # The visible viewer owns the verified probe layout. The unused
+                # pipeline canvas need not open the same map again.
+                self._watch_channel_files(viewer.recording.xml_path, viewer.recording.map_path)
+                self._last_recording_error = None
                 return
             if not self._load_settings_chanmap_preview(settings):
                 if self._chanmap_preview_error:
@@ -7956,8 +8800,13 @@ class MainWindow(QMainWindow):
             else:
                 self._last_recording_error = None
         except Exception as exc:
+            self._selection_preview_state = "failed"
             self._settings_preview_text = f"Config error:\n{exc}"
             self._show_recording_error(str(exc))
+        finally:
+            self._preview_np_markers = {}
+            self._preview_np_recordings = None
+            self._preview_session_paths = None
 
     def _show_recording_error(self, message: str) -> None:
         self._last_chanmap_preview_key = None
@@ -7986,7 +8835,8 @@ class MainWindow(QMainWindow):
                 ))
             except (OSError, ValueError):
                 return None
-        return basepath.resolve()
+        # This is a display hint. Move outputs resolves and checks the actual destination.
+        return basepath.absolute()
 
     def _update_move_storage_destination(self) -> None:
         if not hasattr(self, "move_storage_dir"):
@@ -8185,27 +9035,23 @@ class MainWindow(QMainWindow):
 
     def _resolve_phy_params_path(self, sorting_folder: Path, *, prefer_postprocessed: bool = False) -> Path:
         sorting_folder = sorting_folder.expanduser().resolve()
+        if not prefer_postprocessed:
+            params = phy_params_path(sorting_folder).resolve()
+            if (params.parent in (sorting_folder, sorting_folder / "sorter_output")
+                    and params.name == "params.py" and params.is_file()):
+                return params
+            raise FileNotFoundError(
+                f"No params.py in the selected Phy result: {sorting_folder}\n"
+                "Select the exact result folder or its sorter_output folder."
+            )
+
         run_root = sorting_folder.parent if sorting_folder.name == "sorter_output" else sorting_folder
-        candidate_folders: list[Path] = []
-
-        def _add_candidate(folder: Path) -> None:
-            folder = folder.resolve()
-            if folder not in candidate_folders:
-                candidate_folders.append(folder)
-
-        if sorting_folder.name.endswith("_spi"):
-            _add_candidate(sorting_folder)
-        elif prefer_postprocessed:
-            _add_candidate(postprocess_output_folder_for_sorting(sorting_folder))
-            _add_candidate(sorting_folder)
-            _add_candidate(run_root)
-            _add_candidate(run_root / "sorter_output")
-        else:
-            _add_candidate(sorting_folder)
-            _add_candidate(run_root)
-            _add_candidate(run_root / "sorter_output")
-            _add_candidate(postprocess_output_folder_for_sorting(sorting_folder))
-
+        candidate_folders = [sorting_folder]
+        if not sorting_folder.name.endswith("_spi"):
+            candidate_folders = [
+                postprocess_output_folder_for_sorting(sorting_folder), sorting_folder, run_root,
+                run_root / "sorter_output",
+            ]
         candidates = [folder / "params.py" for folder in candidate_folders]
         for params_path in candidates:
             if params_path.exists() and params_path.is_file():
@@ -8277,7 +9123,7 @@ class MainWindow(QMainWindow):
     def _resolve_cell_explorer_sorting_dirs(self) -> list[Path]:
         if not self._cell_explorer_sorting_folders:
             raise ValueError(
-                "No CellExplorer results registered. Use Select results, check one or more results and register them."
+                "No CellExplorer results selected. Open Run CellExplorer and select one or more results."
             )
         from ..astersort import exports
 
@@ -8295,7 +9141,7 @@ class MainWindow(QMainWindow):
             if not params.is_file():
                 raise FileNotFoundError(
                     f"No params.py in the registered result {folder} or its sorter_output. "
-                    "Use Select results to register the exact original or _spi result."
+                    "Select the exact original or _spi result in Run CellExplorer."
                 )
             resolved = params.parent.resolve()
             if exports(resolved):
@@ -8306,7 +9152,7 @@ class MainWindow(QMainWindow):
             if group in groups:
                 raise ValueError(
                     f"Both the original and _spi result are registered for {group}. "
-                    "Use Select results to register only one."
+                    "Select only one in Run CellExplorer."
                 )
             folders.append(resolved)
             seen.add(resolved)
@@ -8764,7 +9610,7 @@ class MainWindow(QMainWindow):
                 self.launch_cell_explorer.setEnabled(True)
         QMessageBox.critical(self, "Open Phy failed", f"Phy process failed to start: {error.name}")
 
-    def _run_phy(self) -> None:
+    def _run_phy(self, sorting_folder: Path) -> None:
         if self._process is not None and self._process.state() != QProcess.ProcessState.NotRunning:
             QMessageBox.warning(self, "Run active", "Cannot launch Phy while a pipeline job is running.")
             return
@@ -8777,16 +9623,7 @@ class MainWindow(QMainWindow):
                 raise RuntimeError(
                     "A persistent Run still owns this session. Wait for it to finish or cancel it before Phy."
                 )
-            manual_text = self.manual_sorting_folder.text().strip()
-            sorting_folder = Path(manual_text).expanduser() if manual_text else settings.postprocess_sorting_folder()
-            if sorting_folder is None:
-                raise FileNotFoundError(
-                    "No sorting folder could be resolved. Run postprocess first or use Choose result under Phy."
-                )
-            params_path = self._resolve_phy_params_path(
-                sorting_folder,
-                prefer_postprocessed=not bool(manual_text),
-            )
+            params_path = self._resolve_phy_params_path(sorting_folder, prefer_postprocessed=False)
             phy_program = self._resolve_phy_program()
             working_dir = params_path.parent
             run_root = sorting_folder.parent if sorting_folder.name == "sorter_output" else sorting_folder
@@ -8837,11 +9674,14 @@ class MainWindow(QMainWindow):
 
     def _force_stop_process(self) -> None:
         if self._process is None or self._process.state() == QProcess.ProcessState.NotRunning:
+            if self._basepath_dialog_open or self.basepath.isModified() or self._selection_preview_state == "loading":
+                self.force_stop.setEnabled(False)
+                return
             # Basepath/Local working dir may have changed since the last monitor
             # tick. Rebind synchronously so this click cannot cancel the Run from
             # the previously selected session.
             self._refresh_persistent_run_monitor()
-            if self._active_run_dir is not None:
+            if self._persistent_cancel_target() is not None:
                 try:
                     state_path = self._active_run_dir / "state.json"
                     state = (
@@ -8857,15 +9697,21 @@ class MainWindow(QMainWindow):
                     return
             self._append_log("\n=== Force stop requested, but no pipeline job is running ===\n")
             return
+        process = self._process
+        if self._process_selection != self._run_selection_key() or self.basepath.isModified():
+            self.force_stop.setEnabled(False)
+            return
         dialog = QMessageBox(self)
         dialog.setIcon(QMessageBox.Icon.Warning)
         dialog.setWindowTitle("Force stop")
-        dialog.setText("Stop the current run?")
+        dialog.setText(f"Stop the active local run for {self.basepath.text()}?")
         stop_button = dialog.addButton("Stop", QMessageBox.ButtonRole.DestructiveRole)
         dialog.addButton("Cancel", QMessageBox.ButtonRole.RejectRole)
         dialog.setDefaultButton(stop_button)
         dialog.exec()
-        if dialog.clickedButton() is not stop_button:
+        if (dialog.clickedButton() is not stop_button or self._process is not process
+                or process.state() == QProcess.ProcessState.NotRunning
+                or self._process_selection != self._run_selection_key() or self.basepath.isModified()):
             return
         self._force_stop_requested = True
         self._process_stop_escalated = False
@@ -8921,6 +9767,12 @@ class MainWindow(QMainWindow):
     def _start_run(self, mode: RunMode) -> None:
         if self.tabs.currentWidget() is not self.ephys_page:
             return
+        preview_ready = self._selection_preview_state == "ready" or (
+            self._selection_preview_state == "postprocess-only" and mode in {"postprocess", "noise_label"}
+        )
+        if self.basepath.isModified() or not preview_ready:
+            QMessageBox.information(self, "Recording preview", "Verify the selected recording metadata before running.")
+            return
         if self._process is not None and self._process.state() != QProcess.ProcessState.NotRunning:
             QMessageBox.warning(self, "Run already active", "A pipeline job is already running.")
             return
@@ -8929,8 +9781,18 @@ class MainWindow(QMainWindow):
         except Exception as exc:
             QMessageBox.critical(self, "Invalid settings", str(exc))
             return
+        try:
+            self._verify_run_source(settings)
+        except Exception as exc:
+            self._invalidate_recording_selection(str(exc))
+            QMessageBox.critical(self, "Recording selection changed", self.signal_empty_text.text())
+            return
+        confirmed_input = self._verified_source, self._verified_input_stamps
 
         viewer = self._viewer_for_settings(settings)
+        if viewer is not None and viewer.require_verified_paint and not viewer.canvas.waveform_painted:
+            QMessageBox.information(self, "Recording preview", "Wait for the verified waveform to appear before running.")
+            return
         if viewer is not None and mode in {"all", "preprocess", "postprocess", "noise_label"}:
             recording = viewer.recording
             issue = recording.channel_mapping_issue
@@ -8967,10 +9829,20 @@ class MainWindow(QMainWindow):
                 QMessageBox.warning(self, "Cannot verify output paths", str(exc))
                 return
 
-        checks = run_preflight(settings, mode)
+        checks = self._read_in_order_dialog("Checking Run inputs", lambda: run_preflight(settings, mode))
+        if checks is None:
+            return
         blocking = [c for c in checks if c.status == "error"]
         if blocking:
+            selection_error = next((check for check in blocking if check.label == "Subsession selection"), None)
+            if selection_error is not None:
+                self._invalidate_recording_selection(selection_error.detail)
             QMessageBox.critical(self, "Preflight failed", "\n".join(self._format_checks(blocking)))
+            return
+        try:
+            binary = postprocess_binary_identity(settings) if mode == "postprocess" else None
+        except (OSError, TypeError, ValueError, OverflowError) as exc:
+            QMessageBox.critical(self, "Preflight failed", str(exc))
             return
         warnings = [c for c in checks if c.status == "warn"]
         if warnings:
@@ -8981,6 +9853,18 @@ class MainWindow(QMainWindow):
             )
             if answer != QMessageBox.StandardButton.Yes:
                 return
+
+        try:
+            current = self._collect_settings()
+            if confirmed_input != (self._verified_source, self._verified_input_stamps):
+                raise ValueError("The verified recording changed during Run confirmation.")
+            self._verify_run_source(current)
+            if mode == "postprocess" and postprocess_binary_identity(current) != binary:
+                raise ValueError("The selected Postprocess binary or its format changed during confirmation.")
+        except (OSError, TypeError, ValueError, RuntimeError, OverflowError) as exc:
+            self._invalidate_recording_selection(str(exc))
+            QMessageBox.critical(self, "Recording selection changed", self.signal_empty_text.text())
+            return
 
         self._force_stop_requested = False
         self._process_stop_escalated = False
@@ -9035,6 +9919,7 @@ class MainWindow(QMainWindow):
         process.errorOccurred.connect(self._process_error_occurred)
         self._process = process
         self._process_config_path = config_path
+        self._process_selection = self._run_selection_key()
         self._process_result = None
         self._process_error = None
         self._process_tail = ""
@@ -9171,6 +10056,7 @@ class MainWindow(QMainWindow):
                 server_basepath = multi_day_result.get("server_basepath")
                 if server_basepath:
                     self.basepath.setText(server_basepath)
+                    self._reset_behavior_discovery_state()
                     self.multi_day_name.setText(str(multi_day_result.get("name") or self.multi_day_name.text()))
                 pre_result = self._process_result.get("preprocess_result") or {}
                 sorter_output = pre_result.get("sorter_output_dir")
@@ -9330,7 +10216,7 @@ class MainWindow(QMainWindow):
                 self._send_signal_to_process_tree(signal.SIGKILL)
                 self._process.kill()
                 self._append_log("\n=== Closing GUI after force stop request ===\n")
-                self._remove_lfp_viewer()
+                self._stop_preview_monitors()
                 super().closeEvent(event)
                 return
             QMessageBox.warning(
@@ -9370,8 +10256,21 @@ class MainWindow(QMainWindow):
                 event.ignore()
                 return
             self._append_log("\n=== Terminated CellExplorer MATLAB process while closing GUI ===\n")
-        self._remove_lfp_viewer()
+        self._save_last_settings()
+        self._stop_preview_monitors()
         super().closeEvent(event)
+
+    def _stop_preview_monitors(self) -> None:
+        self._closing = True
+        self._remove_lfp_viewer()
+        self._refresh_timer.stop()
+        self._run_monitor_timer.stop()
+        self._phy_status_timer.stop()
+        self._watch_channel_files()
+        self._preview_read_timer.stop()
+        if self._preview_read is not None:
+            self._preview_read[1].cancel()
+            self._preview_read = None
 
     def _set_running(self, running: bool) -> None:
         for button in [
@@ -9432,8 +10331,11 @@ class MainWindow(QMainWindow):
         self._append_log(text)
 
 def main() -> int:
-    app = QApplication.instance() or QApplication(sys.argv)
-    window = MainWindow()
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--config", type=Path)
+    options, qt_arguments = parser.parse_known_args()
+    app = QApplication.instance() or QApplication([sys.argv[0], *qt_arguments])
+    window = MainWindow(startup_config=options.config)
     window._fit_to_available_screen()
     window.show()
     return int(app.exec())

@@ -1,5 +1,82 @@
 # LFP channel viewer
 
+## Recheck of source identity and Postprocess binary validation
+
+1. Trace the review cases through acquisition confirmation, preview and Run preflight.
+2. Bind the accepted order to its source identities and check the actual Postprocess binary before launch.
+3. Reconcile artifact group identities and keep Trace peaks within their own rows.
+4. Exercise the reported failure and recovery paths with synthetic recordings and a mocked launcher.
+
+- Postprocess preflight verifies that the resolved binary has at least one complete frame at its configured dtype, channel count and byte offset. The launch check also verifies that the binary and its format did not change during confirmation. The synthetic 6-channel test rejected the reviewed 12,001-byte DAT and reached only the mock launcher for the 12,000-byte DAT. Restoring the valid output via Resume also used the expected binary.
+- The order dialog records the eligible acquisition file identities, including Open Ephys structure metadata and its selected continuous DAT. Confirmation checks the chosen identities and the processed folder's source reference. The preview and Run bind the resolved source, order and exclusions, and execution rechecks the binding after warnings. In the Qt test, switching a manifest from source A to B during the dialog rejected confirmation. Reopening selected B and read sample value 22. A further switch after preview was rejected before launch and cleared the stale display.
+- Probe artifact groups must match the physical probe ID. Shank groups are checked against the full processing channel order, now recorded in the event metadata writer. Unverifiable groups appear as Unknown and leave the waveforms unmasked. A synthetic ID-swap case and a valid exclusion passed. Synthetic single-channel peaks remained inside their own Trace rows, including peaks larger than the display scale.
+- The Colors popup reserves enough height for its three rows in every mode. A Qt screenshot confirmed the visible `per shank` values. The synthetic geometry order matched the displayed shanks and a real Qt double-click in blank Geometry reset zoom and cleared the channel crop while preserving the time window.
+- Run preflight and first-paint optional saved-event loading now execute on background workers. A synthetic saved event was attached after waveform rendering and checked again against current metadata. Automatic LFP result scans and explicit operations still include synchronous filesystem access. The timing of the updated workflow on shared storage, WILD-NP, and concatenated-DAT omission was not rerun. Reused evidence covers the previously reviewed WILD-NP and Resume branches and stop safety. All new launch observations were mocked, and no original data or live jobs were touched.
+
+## Day 39 directory search, waveform controls, and artifact scope
+
+1. Preserve the independently reviewed worktree and trace the ordinary Day 39 order lookup within a directory, file and time budget.
+2. Reuse acquisition resolution, leave generated Phy caches outside acquisition discovery and carry consistent preview validation through Browse, configuration and Resume.
+3. Match the reference waveform palette, background and display scale, then bind artifact overlays to recorded channels while keeping dedicated event rows.
+4. Check Qt interaction and mock Run/stop boundaries, record the measured conditions and review the follow-up diff independently of the preserved version.
+
+- The reviewed version entered `Kilosort*/.phy/phy/apps` during its acquisition-marker check and reached the 26-directory budget before finding any epochs. Acquisition walks now exclude `.phy` caches, and known ordinary acquisition evidence takes precedence over recursive marker checks when determining whether a folder is raw. Browse also passes the accepted source/output resolution to the first preview so it does not repeat that lookup.
+- On the authorized `RM018_day39_260620`, the corrected path showed the three expected Open Ephys epochs after 132.7 ms. The approved folder and selection fields appeared 43.7 ms after confirmation. The first default two-second waveform painted at 1,181.7 ms, including 634.7 ms to read 40,000 presleep frames at 200 saved columns and select 19 visible ephys channels. The process enforced acquisition and metadata budgets. Extra enumeration attempts were refused and no saved event rows were available in that run, so it cannot estimate production event loading. In a synthetic check, an injected 150 ms sidecar delay moved metadata construction from 28 to 177 ms. The reported unrestricted ten-second wait was not reproduced under the read limits.
+- The viewer uses a uniform dark wave surface and the 26 PyNeuroScope palette choices with the reference color stops. The window scale uses each visible channel's sampled median and 98th-percentile absolute deviation. Up and Down select one neighboring visible channel, with linked probe selection. Display envelopes retain signed extrema, and signal reads keep a bounded intermediate array.
+- Newly produced artifact MAT files can carry the exact processing channel IDs and group IDs. When the event timeline and channel mapping agree, probe and shank masks are confined to those channels and have corresponding lower event rows. Old artifacts without a verifiable mapping, mismatched groups, and assignments spanning distinct physical probes or shanks appear in an Unknown row without masking other traces. The follow-up writes no artifact files to existing recordings.
+- Configuration restoration now enters the same preview gate as Browse. A verified processed output can allow Postprocess when the display preview is unavailable, while unverified input cannot start Run. Resume identifies its output before preparing the preview. The follow-up moves order and Resume resolution away from GUI entry, uses the source format for WILD-NP controls, clears the loading label after preview, preserves the 150 ms debounce and stops timers on close. Some existing file watches, explicit preflight/stop validation and saved-LFP timeline checks still touch the filesystem by design or in remaining compatibility paths.
+- The isolated Qt check exercised one-channel keys, all palette choices, the dark surface, robust scale, repeated shank IDs on two probes, excluded channels, half-open event boundaries, and unknown scope. It also exercised configuration failure, valid recovery, a mocked processed-only option and timer shutdown. The separate mocked controller check established that a stale target cannot be stopped, the valid target can, and Run is gated while loading and after failure. Ordinary Browse cancellation and stale-result behavior were rechecked in the synthetic GUI. No analysis, sorting, real stop, original screenshot or recording write occurred. The new processed-source WILD-NP branch was checked in source, without a fresh WILD-NP runtime run.
+
+## Follow-up on Browse latency, embedded navigation, and Run targeting
+
+1. Preserve the independently reviewed revision and measure it against a separate candidate with identical synthetic inputs.
+2. Recheck Run and Force stop binding, then move filesystem work away from UI entry and paint paths.
+3. Reuse the confirmed sources for first preview and compare direct, bounded DAT reads and embedded controls with the local PyNeuroScope implementation.
+4. Measure actual waveform paints, exercise cancellation and failure with mock controllers, and record the remaining integration risks.
+
+The previous worktree diff and untracked background helper were copied to a read-only comparison snapshot before implementation. The candidate was built and run separately. The six target files were copied back only after verifying that every corresponding worktree file still matched the reviewed snapshot.
+
+| Windows offscreen stage | Reviewed → follow-up, local | Reviewed → follow-up, injected latency |
+| --- | ---: | ---: |
+| Folder confirmation to visible order dialog | 92.1 → 33.4 ms | 352.8 → 304.0 ms |
+| Update order to applied fields | 27.3 → 40.5 ms | 71.7 → 81.4 ms |
+| Update order to first real waveform paint | 381.1 → 190.3 ms | 1,477.9 → 617.0 ms |
+| Move to next window to waveform paint | 49.0 → 24.1 ms | 95.2 → 22.6 ms |
+
+Single observations per condition on the same synthetic 32-channel, 20 kHz recording layout, with 12 epochs and 24 auxiliary directories. Injected latency was 1.5 ms per scoped stat and directory visit. Scope confirmations through first paint and the next window used 111 → 37 directory visits. Only the displayed 40,000 frames and the following 5,000-frame window were read from DAT. These timings are local and synthetic. Native shared-drive wall time and the original hung GUI are unverified.
+
+Reviewed the older GUI at `ac3aa01`, which applies the selected folder and refreshes metadata without opening a subsession dialog or reading a waveform. The local MIT-licensed PyNeuroScope at `336c8b8` inspects source sizes, seeks to a time window, uses `numpy.fromfile`, and caches its bulk-drawn trace layer. The follow-up adopts bounded reads, top window controls and two time axes, an epoch overview, and compatible navigation shortcuts. The integrated channel, event and artifact models remain in PreprocessPipeline. Directly embedding PyNeuroScope would require packaging its widget and dependencies, including PyQtGraph, and bridging its window-level interactions to the PreprocessPipeline model. No new dependency or cross-project change was made. The source comparison is distinct from the end-to-end timing, which compared two PreprocessPipeline revisions.
+
+### Independent-review follow-up
+
+1. A new selection detaches the old monitor binding. Force stop and Cancel Stage verify the current output and run identity around confirmation. Legacy Force stop captures the process and binds it to the selection that started it. Mocked tests confirmed no stop for A while B was pending, no stop if the selection changed during confirmation, and a stop request for B once it was valid.
+2. The recording verification state is independent of metadata auto-fill. Run is blocked while the current selection is loading or failed. The mocked Run boundary was reached after readiness. Native execution and a same-Basepath Open Ephys ADC remap were not exercised.
+3. Browse starts locally and resolves the source and discovers epochs within one worker operation. The first DAT preview uses its confirmed selection. Intan preview retains width and clock checks while skipping the processing catalog for unused auxiliary channels. Saved LFP construction, signal file identities, and ordinary map parsing are prepared off-thread, and the monitor can reuse the verified output path. Qt's own directory navigation, fallback map metadata, explicit operation-time validation, and core sidecar reads can still access the filesystem.
+4. A window cache commits the new key with matching data after success. Unexpected failures invalidate the data and announce the error. Screenshot capture is held while a new waveform is loading. This was inspected in source in addition to the simulated read-failure check.
+5. Probe and recording information clear on selection change. Resuming an unchanged edited path restarts a pending refresh when needed. Ordinary cancellation, discard refusal, reselection and read-failure recovery passed in the isolated GUI.
+6. A three-worker daemon queue bounds in-flight reads. Queued obsolete work is canceled; close stops refresh timers. An OS read already blocked in the filesystem can outlive the selection.
+7. Malformed processed-session YAML is caught at the selection-dialog boundary and reported before committing a new selection.
+8. Epoch summaries use the first relative directory component, which distinguishes Open Ephys capture folders instead of repeating `experiment1`.
+
+The source diff and the synthetic screen cover the embedded GUI, background reads, processed-folder metadata, saved-LFP lookup and waveform rendering. RM018 Day 39 was not opened because no exact local source path was available from the inspected records. Re-review should concentrate on Run and Force stop binding, deferred source validation against the confirmed preview list, WILD-NP/Resume/saved-LFP, cache errors and shutdown. No live stop, analysis, sorting or original-data writes were performed.
+
+## Basepath confirmation responsiveness
+
+Goal: Keep folder and subsession selection responsive and show the confirmed path and epochs immediately.
+
+1. Trace Browse, source discovery, the order dialog, and preview against the recorded Architecture Map coverage and current source.
+2. Reuse discovery within the confirmation dialog and keep acquisition checks off the GUI thread.
+3. Commit the selection and its summary together, and apply preview results only to the current settings.
+4. Exercise the Browse flow and delayed or failed reads with isolated Qt data, then inspect the diff.
+
+### Result
+
+- The single-Basepath dialog now shares one discovery result across order and inclusion edits. Directory listings serve both ordinary DAT discovery and recursive WILD-NP format detection. Fresh recording discovery still verifies the accepted order before the viewer loads. Run and AsterSort import retain their source checks.
+- The path and selected epochs appear on confirmation. Canceling the folder picker or epoch editor, or refusing to discard channel assignments, retains the previous selection. Background reads prepare the recording and visible signal window. The GUI checks the requested settings and window before applying results. The preview no longer waits for the Run preflight that populated an undisplayed summary.
+- PyNeuroScope's local viewer uses a point budget tied to display width, bulk trace geometry and a cached trace layer. This viewer uses the same rendering principles with Qt polylines and retains its min/max envelope, Trace and Bitmap modes. For an unchanged unfiltered view, a repaint checks file identities without rereading samples or rebuilding the layer.
+- The focused Windows offscreen check passed with temporary two-channel data. A 250 ms injected discovery delay yielded 34 Qt timer ticks across the 453 ms Browse and confirmation interaction. The dialog performed one discovery, and a fixture with 64 auxiliary directories avoided 128 negative DAT existence probes while retaining nested format detection. The same check drove both cancellations and the discard prompt, verified order and exclusion against the loaded files and settings, switched recordings while an older load was blocked, and recovered after an injected read failure. Waveform navigation also remained responsive during a blocked read. For 24 synthetic traces at 1,200 bins, the local drawing microbenchmark measured 41.6 ms for per-point drawing and 26.6 ms for bulk Qt polylines, using the median of three draws.
+- Reviewed current Qt call sites and the existing Architecture Map evidence recorded below. This worktree has no `.archmap` directory. The affected GUI process was not identifiable from the read-only process query. Shared-drive wall time, the reported live hang, and runtime Multi-day, Resume, saved LFP and AsterSort workflows remain unverified. No analysis or sorting was run.
+
 Let users inspect saved LFP traces and existing events, identify channels on a linked probe map and assign channel roles for CellExplorer. Keep detection, preprocessing and recorded inputs unchanged.
 
 1. Reuse the signal display conventions, LFP reader, channel geometry and anatomical labels.
@@ -333,3 +410,91 @@ Goal: Bring the reviewed AsterSort import and segmented preprocessing branch int
 - The initial merged tree passed the existing test_single_segment_gui_import with temporary synthetic data. It exercised GUI settings, LFP creation without a concatenated DAT, and the Python handoff of 205 spikes. The synthetic input had no RHD header, so acquisition checks warned twice and relied on file sizes.
 - Independent review identified invalidation of LFP results after session publication and concurrent writes. The corrections verify the immediate predecessor against LFP-related metadata and use per-session locks shared by GUI instances under the same OS account on one computer. The existing CellExplorer claims are retained. Independent follow-up found no remaining blocking issue in the reviewed paths.
 - The corrected paths received source and diff review, including a dependency scan of 30 related modules. No runtime rerun after those changes, MATLAB publication round trip, concurrent GUI launch, or real recording import was performed for this merge. Cross-computer mutual exclusion is not guaranteed by the GUI locks.
+
+### Signal identity and segmented Resume follow-up
+
+1. Bind viewer reuse and Run to the displayed files, and retain unsaved assignments on invalidation.
+2. Validate segmented-only Resume and preview its original inputs in recorded order.
+3. Read and validate saved event results in the background, and apply only to the active viewer.
+4. Check Astra's four reproductions with isolated Qt, synthetic files and mocked process launch and stop.
+
+- A renewed selection reuses the waveform only while its input identities still match. Replaced inputs require a fresh waveform paint before Run. Selection invalidation preserves unsaved assignments until the user returns to the original inputs or discards them.
+- Segmented-only Resume checks the saved segment and MergePoints contracts against the projected original DAT files, frames and columns. Saved-event discovery, timeline verification and MAT parsing run off the Ephys GUI thread.
+- Windows Qt offscreen with synthetic input passed all four cases, including the same-size DAT replacement, cancel and recovery, missing or invalid segmented inputs, and a blocked Ripple read during a selection switch. The real preflight ran with process launch and stop mocked. `git diff --check` passed. Real recordings, network timings and real job reattachment were outside the check.
+
+### Anatomical map identity and zoomed traces
+
+1. Compare RM018 Day39 XML, chanMap, session, anatomical CSV and the acquisition column layout read-only.
+2. Share the resolved viewer anatomy with the editor, and expose the waveform selection scope on Geometry.
+3. Preserve unclipped Trace amplitudes at high zoom and distinguish trace overflow from the neighboring channels' signals and masks.
+4. Compare isolated Qt renders and check a nonmonotonic channel permutation, cropping and probe switching.
+
+- RM018 Day39 metadata agree for all 64 Probe 2 channels, including raw column identity, XML group order, CellExplorer IDs, coordinates and anatomical labels. The reported 16 displayed channels are the center shank in physical top-to-bottom order. The editor now takes its labels from the active verified recording, and the probe panel shows how many channels are in the waveform selection.
+- The indicated raw 2-second Probe 1 span contains no int16 endpoint samples. Trace now keeps linear amplitude and draws overflow behind in-row traces, while artifact shading stays on its assigned row. Bitmap color normalization is unchanged.
+- Windows Qt offscreen verified permuted MAT/XML/DAT orders, both displays, selection, cropping, probe switching, editor input and rejection of changed coordinate/group contracts. Synthetic renders at Scale 4.770 and Spacing 3.1386× preserve large peaks and normal Scale 1 displays normally. No real images were saved.
+
+### Anatomical CSV destination and trace discontinuities
+
+1. Bind anatomical CSV reads and writes to the original recording and destination channel order.
+2. Preserve edits on rejected writes and save intentional blank assignments across reopening.
+3. Keep high-gain traces inside independently sized rows and break traces at acquisition and mask boundaries.
+4. Check Astra's five cases with isolated Qt and synthetic inputs.
+
+- Positional CSV saving now joins by physical channel and uses the verified destination row order. A companion receipt binds the CSV to the source recording, geometry, order and contents. Logical rejection occurs before publishing either file and leaves the editor open. Explicit clears survive reopening.
+- Trace uses linear amplitudes and gives only affected rows more height. Scoped masks hide their own plotted samples. The envelope and trace split at acquisition joins, and nonfinite bins do not connect their neighbors.
+- The five review cases passed in Windows Qt offscreen with synthetic data. The two retained DAT epochs remained visibly separate even with downsampling, and the ch3 peak remained in its own row at Scale 4.770 and Spacing 3.1386×. `git diff --check` passed. Real-session evidence was reused.
+
+- Follow-up validation rejects an initial anatomical CSV write into a separate acquisition folder or an existing recording of unverified origin. An empty dedicated output and a verified output of the same recording both reopen with the edited channel intact.
+- A short trace viewport now shifts the baseline to leave room for a one-sided peak at the requested gain. If both extremes cannot fit at that gain, the row applies one indicated linear fit. The 1230×550 synthetic Qt case retained the −240 peak at Scale 4.770 and Spacing 3.1386×, with row and mask separation. No real recordings were reopened.
+
+### Masked Trace gain and keyboard navigation
+
+1. Exclude scoped masked samples from Trace statistics, envelope bins, and layout while retaining visible edge samples.
+2. Separate manual gain from row spacing and keep the live vertical scroll anchor through asynchronous redraws.
+3. Route arrows to the selected event lane and verify the source of the Day39 Unknown label.
+4. Compare isolated Qt screenshots and exercise the actual navigation shortcuts.
+
+- Trace masks now define the samples used for each affected channel's baseline, normalization, downsampled extrema and height. Boundaries split only that channel's bins. Fully masked rows stay empty, and a positive fit below 1% is shown explicitly.
+- Scale shortcuts change gain without moving rows or the scroll anchor. Spacing accepts values below one. Clickable event lanes use the established event anchors, skip duplicate timestamps, and preserve the live top channel through time changes and reads.
+- Isolated Windows Qt produced pixel-identical masked traces with and without hidden ±32000 samples. Actual keys verified gain, spacing, event chronology and scrolling during a delayed read. Read-only Day39 metadata contained Artifact high intervals but no saved channel-to-group identity fields; the Viewer therefore displays the artifact scope as Unknown.
+
+- The recheck exposed a layout gain captured on each new time window. Trace now uses fixed row spacing and a centered baseline, with no automatic amplitude fit. Amber arrows mark clipped directions outside the waveform area.
+- In Windows Qt offscreen, the waveform layer was pixel-identical immediately after Ctrl+I, after ordinary and SWR time round trips, and after a forced reread at Spacing 1 and 0.5. The isolated spike retained its requested gain, marked clipping inside its own channel, and did not create a flat edge when the signal stayed out of bounds. Masked extremes produced no clipping arrows.
+
+- The user then chose overlapping traces at the requested gain. Trace now clips only at the outer signal rectangle, with fixed channel centers and no row clipping arrows. The mask and acquisition-boundary splits are unchanged.
+- In a 192-channel Windows Qt offscreen fixture at Scale 4.770, Spacing 0.3857× and duration 0.211106 s, the isolated peak crossed rows at its intended gain and color. The target mask and saved join stayed disconnected, other channels remained visible, and time and SWR round trips returned the same waveform layer. Scale 1 was also checked. Artifact persistence was reviewed for a proposal only.
+
+### Artifact binding and left-side workflow
+
+1. Extend new artifact MAT saves with the processing channel, DAT column, and hardware group mapping. Load it conservatively in the Viewer.
+2. Put execution, resources, Run, and the two curation actions in the scrollable Ephys pages.
+3. Reuse explicit config loading and restore only common parameters on ordinary startup from a separate user-local file.
+4. Verify synthetic MAT round trips, Qt controls and settings lifecycle with external launches mocked.
+
+- New Artifact High and TTL outputs keep their existing MAT payload and add versioned display binding with two zero-based column/channel identities and hardware IDs as stored by the effective chanMap. The Viewer reads both formats, refreshes changed files in the background, and masks only verified channels. Acquisition layouts are checked before linking raw binary columns.
+- The Ephys panel scrolls through settings, execution backend, Slurm resources, Run and Manual Curation. Phy launches after choosing a folder and CellExplorer launches after a checked multi-result selection is confirmed with Run.
+- Explicit settings and Resume take precedence. Normal exit atomically stores common preferences separately in user-local app data. Recording, output, channel and result identities are omitted.
+- Isolated Windows Qt at 1280 × 680 and 1920 × 1032 checked tab layout, routing, cancellation and preferences. Synthetic MAT and LFP verified legacy Unknown, nonmonotonic mappings, repeated shanks, an excluded channel, applicable masks, replacement and deletion. Programs and jobs were mocked. No repository Architecture Map was present.
+
+### Settings and artifact review follow-up
+
+1. Restrict reusable defaults and clear recording-bound widgets when the selected recording changes.
+2. Validate config payloads and bind explicit moved outputs before replacing the active selection.
+3. Resolve the selected Phy result, report CellExplorer input errors, and clear the old Run display on empty settings.
+4. Match artifact replacements by file identity and verify the eight reported cases in isolated Qt.
+
+- Last settings retain common sorter assets under the project sorter directory. Recording-specific sorter paths and channel/TTL/overwrite selections are cleared when leaving that recording. Explicit config output is checked against source metadata and then pinned like Resume.
+- Config parsing rejects invalid value shapes before viewer discard. Selected Phy results use their own params.py or direct sorter_output, invalid CellExplorer settings surface a dialog, and empty settings clear the Run reference.
+- Artifact refresh includes filesystem identity and detects same-size, same-mtime replacement in the existing background reader.
+- Run fills the Ephys sidebar width. The normal Browse saves only the parent of a confirmed recording with a usable preview. Parent availability is probed outside the Qt thread with a bounded wait and the history is never used to select a recording at startup.
+- Isolated Windows Qt verified the eight review cases and the menu, cancellation, and Browse history. A synthetic DAT exercised the real order dialog and a renamed output displayed its own DAT. The targeted Phy test passed. External launch, actual datasets and shared-drive behavior were outside the checks.
+
+### Offline source reference and compact Ephys sidebar
+
+1. Compare recorded source references before testing source availability.
+2. Remove the Ephys form width constraints that hide the full Run button in a narrow sidebar.
+3. Verify moved outputs, the actual Run guard and the DAT-loaded layout with synthetic inputs.
+
+- Pinned output checks compare written source references before testing access. An offline but conflicting manifest reference is rejected during settings load and before Run, while a legacy session MAT without a source receipt remains usable when it matches. The same consistency check protects the single-session Resume Run path.
+- Reduced the Ephys form minimum width and outer horizontal margins. Run keeps the viewport width and standard tool-button typography. Execution backend, Slurm resources and Manual Curation have outlined groups with higher-contrast titles.
+- Synthetic Windows Qt used the actual input checks and mocked final launch. It verified rejection with unsaved assignments retained, recovery after restoring the reference, same-name legacy Resume, both Ephys tabs without horizontal scrolling at 1024 × 600 and 1280 × 680, menu selection and Esc.

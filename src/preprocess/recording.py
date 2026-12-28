@@ -94,6 +94,7 @@ def _build_chanmap_group_properties(chanmap_mat_path: Path, channel_ids: list[in
     return {
         "artifact_group_probe": probe_groups,
         "artifact_group_shank": shank_groups,
+        "artifact_shank_id": [shank_map[ch][1] for ch in channel_ids_int],
     }
 
 
@@ -233,6 +234,7 @@ def attach_probe_from_chanmap(recording: Any, chanmap_mat_path: Path, *, origina
         group_props = _build_chanmap_group_properties(chanmap_mat_path, ch_ids)
         _set_channel_property_compat(recording, ch_ids, "artifact_group_probe", group_props["artifact_group_probe"])
         _set_channel_property_compat(recording, ch_ids, "artifact_group_shank", group_props["artifact_group_shank"])
+        _set_channel_property_compat(recording, ch_ids, "artifact_shank_id", group_props["artifact_shank_id"])
         _set_channel_property_compat(recording, ch_ids, "group", group_props["artifact_group_probe"])
     except Exception as exc:
         warnings.warn(
@@ -270,6 +272,7 @@ def apply_artifact_group_mode(
     group_props = _build_chanmap_group_properties(Path(chanmap_mat_path), channel_ids)
     _set_channel_property_compat(recording, channel_ids, "artifact_group_probe", group_props["artifact_group_probe"])
     _set_channel_property_compat(recording, channel_ids, "artifact_group_shank", group_props["artifact_group_shank"])
+    _set_channel_property_compat(recording, channel_ids, "artifact_shank_id", group_props["artifact_shank_id"])
 
     selected_key = "artifact_group_probe" if mode == "probe" else "artifact_group_shank"
     _set_channel_property_compat(recording, channel_ids, "group", group_props[selected_key])

@@ -1,10 +1,12 @@
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field, fields
+from dataclasses import asdict, dataclass, field, fields, is_dataclass
 import hashlib
 import json
+import math
 from pathlib import Path
-from typing import Any, Literal
+from types import UnionType
+from typing import Any, Iterator, Literal, get_args, get_origin, get_type_hints
 
 from src.postprocess import PostprocessConfig
 from src.preprocess import PreprocessConfig
@@ -176,13 +178,11 @@ def _looks_like_processed_session(path: Path) -> bool:
         path / "preprocessSession_manifest.json",
         path / "sorter_partition_manifest.json",
     )
-    has_sorting = any(
-        item.is_dir()
-        for pattern in SORTING_OUTPUT_PATTERNS
-        for item in path.glob(pattern)
-    )
     if primary.is_file():
-        return (any(item.exists() for item in supporting) or has_sorting) and not _raw_recording_is_present(path)
+        has_receipt = any(item.exists() for item in supporting) or any(
+            item.is_dir() for pattern in SORTING_OUTPUT_PATTERNS for item in path.glob(pattern)
+        )
+        return has_receipt and not _raw_recording_is_present(path)
     # A missing DAT alone never identifies a processed recording. Require the
     # segmented contract, an output receipt and a separate original recording.
     if (not supporting[0].is_file() or not any(p.is_file() for p in supporting[1:3])
@@ -202,8 +202,6 @@ def _looks_like_processed_session(path: Path) -> bool:
 
 
 def _raw_recording_is_present(path: Path) -> bool:
-    if has_wildx_np_marker(path):
-        return True
     if ((path / "structure.oebin").exists()
             or any(path.glob("*/Record Node */experiment*/recording*/structure.oebin"))
             or any(path.glob("Record Node */experiment*/recording*/structure.oebin"))):
@@ -220,24 +218,33 @@ def _raw_recording_is_present(path: Path) -> bool:
             or (child / "neuropixels_ap.dat").exists()
         )
         for child in path.iterdir()
-    )
+    ) or has_wildx_np_marker(path)
 
 
-def _source_from_existing_session(path: Path) -> Path | None:
+def _recorded_session_sources(path: Path) -> Iterator[tuple[Path, Path]]:
+    """Yield source references with their receipts, even when the source is offline."""
     final_record = path / "preprocess_run.yaml"
     if final_record.exists():
         try:
             import yaml
 
-            payload = yaml.safe_load(final_record.read_text(encoding="utf-8")) or {}
+            try:
+                payload = yaml.safe_load(final_record.read_text(encoding="utf-8"))
+            except yaml.YAMLError as exc:
+                raise RuntimeError(f"Cannot read the original recording reference in {final_record.name}: {exc}") from exc
+            payload = {} if payload is None else payload
+            if not isinstance(payload, dict) or any(
+                payload.get(key) is not None and not isinstance(payload[key], dict) for key in ("inputs", "analysis")
+            ):
+                raise RuntimeError(f"The original recording reference in {final_record.name} is malformed.")
             candidates = (
                 payload.get("source_basepath"),
                 (payload.get("inputs") or {}).get("source_basepath"),
                 (payload.get("analysis") or {}).get("source_basepath"),
             )
             for value in candidates:
-                if value and Path(str(value)).expanduser().is_dir():
-                    return Path(str(value)).expanduser().resolve()
+                if value:
+                    yield Path(str(value)).expanduser(), final_record
         except (OSError, TypeError, ValueError):
             pass
 
@@ -245,13 +252,14 @@ def _source_from_existing_session(path: Path) -> Path | None:
     if active_record.exists():
         try:
             claim = json.loads(active_record.read_text(encoding="utf-8"))
-            run_dir = Path(str(claim.get("run_dir") or ""))
-            analysis_path = run_dir / "analysis_config.json"
-            analysis = json.loads(analysis_path.read_text(encoding="utf-8"))
-            saved = analysis.get("settings") or {}
-            value = str(saved.get("source_basepath") or saved.get("basepath") or "").strip()
-            if value and Path(value).expanduser().is_dir():
-                return Path(value).expanduser().resolve()
+            run_dir = str(claim.get("run_dir") or "").strip()
+            if run_dir:
+                analysis_path = Path(run_dir).expanduser() / "analysis_config.json"
+                analysis = json.loads(analysis_path.read_text(encoding="utf-8"))
+                saved = analysis.get("settings") or {}
+                value = str(saved.get("source_basepath") or saved.get("basepath") or "").strip()
+                if value:
+                    yield Path(value).expanduser(), analysis_path
         except (OSError, TypeError, ValueError, json.JSONDecodeError):
             pass
 
@@ -260,8 +268,8 @@ def _source_from_existing_session(path: Path) -> Path | None:
         try:
             payload = json.loads(legacy_manifest.read_text(encoding="utf-8"))
             value = str(payload.get("basepath") or "").strip()
-            if value and Path(value).expanduser().is_dir():
-                return Path(value).expanduser().resolve()
+            if value:
+                yield Path(value).expanduser(), legacy_manifest
         except (OSError, TypeError, ValueError, json.JSONDecodeError):
             pass
     legacy_params = path / "preprocessSession_params.json"
@@ -269,10 +277,19 @@ def _source_from_existing_session(path: Path) -> Path | None:
         try:
             payload = json.loads(legacy_params.read_text(encoding="utf-8"))
             value = str(payload.get("basepath") or "").strip()
-            if value and Path(value).expanduser().is_dir():
-                return Path(value).expanduser().resolve()
+            if value:
+                yield Path(value).expanduser(), legacy_params
         except (OSError, TypeError, ValueError, json.JSONDecodeError):
             pass
+
+
+def _source_from_existing_session(path: Path) -> Path | None:
+    for source, _receipt in _recorded_session_sources(path):
+        try:
+            if source.is_dir():
+                return source.resolve()
+        except OSError:
+            continue
     if _raw_recording_is_present(path):
         return path.resolve()
     return None
@@ -299,6 +316,46 @@ def resolve_existing_session_settings(settings: "PipelineGuiSettings") -> bool:
         return False
     settings.source_basepath = str(source) if source is not None else ""
     return True
+
+
+
+def _validate_config_value(value: Any, expected: Any, name: str) -> None:
+    """Validate the serialized settings shape before any GUI state is changed."""
+    if expected is Any:
+        return
+    origin, args = get_origin(expected), get_args(expected)
+    if is_dataclass(expected) and isinstance(value, expected):
+        for key, annotation in get_type_hints(expected).items():
+            _validate_config_value(getattr(value, key), annotation, f"{name}.{key}")
+        return
+    if origin is UnionType and type(value) in args:
+        if value is not None:
+            _validate_config_value(value, type(value), name)
+        return
+    if origin is Literal and value in args:
+        return
+    if origin is list and isinstance(value, list):
+        for item in value:
+            _validate_config_value(item, args[0], name)
+        return
+    if origin is tuple and isinstance(value, (tuple, list)) and len(value) == len(args):
+        for item, annotation in zip(value, args, strict=True):
+            _validate_config_value(item, annotation, name)
+        return
+    if origin is dict and isinstance(value, dict):
+        for key, item in value.items():
+            _validate_config_value(key, args[0], name)
+            _validate_config_value(item, args[1], name)
+        return
+    if expected is float and type(value) in (int, float) and -math.inf < value < math.inf:
+        return
+    if expected is int and type(value) is int and -(2**31) <= value < 2**31:
+        return
+    if expected is bool and type(value) is bool:
+        return
+    if expected is str and isinstance(value, str) and "\x00" not in value:
+        return
+    raise ValueError(f"Invalid setting {name}: expected {expected}")
 
 
 @dataclass
@@ -809,6 +866,8 @@ class PipelineGuiSettings:
     def from_json(cls, text: str) -> "PipelineGuiSettings":
         data = json.loads(text)
         preprocess_data = data.pop("preprocess", {})
+        if not isinstance(preprocess_data, dict):
+            raise ValueError("Invalid setting preprocess: expected an object")
         if "worker_count" in preprocess_data:
             legacy_worker_count = preprocess_data.pop("worker_count")
             preprocess_data.setdefault("preprocess_worker_count", legacy_worker_count)
@@ -834,13 +893,11 @@ class PipelineGuiSettings:
         has_execution = "execution" in data
         execution_data = data.pop("execution", {})
         execution = ExecutionGuiSettings(
-            requested_backend=str(execution_data.pop("requested_backend", RequestedBackend.AUTO.value)),
-            workspace=str(execution_data.pop("workspace", "")),
-            matlab_path=str(execution_data.pop("matlab_path", preprocess.matlab_path)),
-            shared_workspace_acknowledged=bool(
-                execution_data.pop("shared_workspace_acknowledged", False)
-            ),
-            require_sacct=bool(execution_data.pop("require_sacct", True)),
+            requested_backend=execution_data.pop("requested_backend", RequestedBackend.AUTO.value),
+            workspace=execution_data.pop("workspace", ""),
+            matlab_path=execution_data.pop("matlab_path", preprocess.matlab_path),
+            shared_workspace_acknowledged=execution_data.pop("shared_workspace_acknowledged", False),
+            require_sacct=execution_data.pop("require_sacct", True),
             preprocess=StageResourceGuiSettings(**execution_data.pop("preprocess", {})),
             sorting=StageResourceGuiSettings(**execution_data.pop("sorting", {"memory_mb": 512 * 1024, "gpu_count": 1})),
             postprocess=StageResourceGuiSettings(**execution_data.pop("postprocess", {})),
@@ -849,13 +906,18 @@ class PipelineGuiSettings:
             execution.preprocess.cpus = max(1, requested_preprocess_cpus)
             execution.sorting.cpus = max(1, requested_sorting_cpus)
             execution.postprocess.cpus = max(1, requested_postprocess_cpus)
-        return cls(
+        settings = cls(
             **data,
             preprocess=preprocess,
             behavior=behavior,
             postprocess=postprocess,
             execution=execution,
         )
+        settings.validate()
+        return settings
+
+    def validate(self) -> None:
+        _validate_config_value(self, type(self), "settings")
 
     def save(self, path: Path) -> None:
         path.write_text(self.to_json(), encoding="utf-8")
@@ -863,6 +925,85 @@ class PipelineGuiSettings:
     @classmethod
     def load(cls, path: Path) -> "PipelineGuiSettings":
         return cls.from_json(path.read_text(encoding="utf-8"))
+
+
+
+def verify_recorded_source(output: Path, expected: Path | None) -> Path | None:
+    """Compare the declared source paths independently of filesystem availability."""
+    expected = expected.resolve() if expected is not None else None
+    selected = expected
+    matched = False
+    original_receipt = None
+    for source, receipt in _recorded_session_sources(output):
+        source = source.resolve()
+        if selected is None:
+            selected, original_receipt = source, receipt
+        elif source != selected:
+            origin = original_receipt.name if original_receipt is not None else "the selected original recording"
+            raise ValueError(
+                f"Conflicting source references for {output}: {receipt.name} names {source}, "
+                f"but {origin} names {selected}."
+            )
+        matched = True
+    return selected if matched else None
+
+
+def verify_config_output(settings: PipelineGuiSettings) -> Path | None:
+    """Check a pinned output before restoring an explicitly selected config."""
+    if not settings.existing_session_dir:
+        return None
+    output = Path(settings.existing_session_dir).expanduser().resolve()
+    selected = settings.basepath_path
+    if selected is None or not output.is_dir():
+        raise ValueError(f"Saved output is unavailable or has no selected recording: {output}")
+    selected = selected.resolve()
+    if settings.multi_day_enabled:
+        manifest_path = output / "multi_day_manifest.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        sources = [Path(value).resolve() for value in manifest["source_sessions"]]
+        configured = [Path(value).expanduser().resolve() for value in settings.multi_day_session_paths]
+        if (manifest.get("name") != settings.basename or sources != configured or selected not in sources):
+            raise ValueError(f"Saved output does not match the selected multi-day recording: {output}")
+        saved_selection = settings.multi_day_selected_subepoch_paths
+        if saved_selection and (
+            {Path(value).expanduser().resolve() for value in saved_selection} !=
+            {Path(row["source_subepoch_path"]).resolve() for row in manifest["subepochs"]}
+        ):
+            raise ValueError(f"Saved output does not match the selected multi-day epochs: {output}")
+        return output
+
+    expected = settings.preprocess_source_path
+    if expected is None and selected != output:
+        expected = selected
+    source = verify_recorded_source(output, expected)
+    if source is None and expected is not None and settings.basename:
+        from scipy.io import loadmat
+
+        if _raw_recording_is_present(output):
+            raise ValueError(f"The saved output contains acquisition files and has no original-source receipt: {output}.")
+        names = dict.fromkeys((settings.basename, output.name))
+        for name in names:
+            session_file = output / f"{name}.session.mat"
+            if not session_file.is_file():
+                continue
+            session = loadmat(session_file, simplify_cells=True, variable_names=["session"]).get("session")
+            general = session.get("general") if isinstance(session, dict) else None
+            if isinstance(general, dict) and general.get("name") in names:
+                original = general.get("basePath")
+                if isinstance(original, str) and Path(original).expanduser().is_dir():
+                    source = Path(original).expanduser().resolve()
+                    break
+    if expected is None and selected == output and _looks_like_processed_session(output):
+        # A processed-only selection is valid even if its acquisition was archived.
+        settings.source_basepath = str(source) if source is not None and source.is_dir() else ""
+        return output
+    if source is not None and not source.is_dir():
+        raise ValueError(f"The saved original recording is unavailable: {source} (output: {output}).")
+    if (expected is None or source is None or source == output or source != expected.resolve()
+            or (selected != output and selected != source)):
+        raise ValueError(f"Saved output cannot be matched to the selected original recording: {output}")
+    settings.source_basepath = str(source)
+    return output
 
 
 def session_config_path(settings: PipelineGuiSettings) -> Path:

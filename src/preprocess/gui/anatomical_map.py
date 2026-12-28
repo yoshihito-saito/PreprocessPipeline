@@ -1,13 +1,19 @@
 from __future__ import annotations
 
 import csv
+import json
 import re
 from dataclasses import dataclass
+from hashlib import sha256
 from io import StringIO
 from pathlib import Path
 from typing import Any
 
 import numpy as np
+from scipy.io import loadmat
+
+from ..channel_layout import channel_map_geometry_sha256
+from ..io import atomic_write_json, atomic_write_path, load_session_xml_metadata
 
 
 class AnatomicalMapError(ValueError):
@@ -290,6 +296,117 @@ def save_anatomical_map_csv(
     channel_regions: dict[int, str],
 ) -> Path:
     csv_path = Path(path)
-    csv_path.parent.mkdir(parents=True, exist_ok=True)
-    csv_path.write_text(build_anatomical_map_csv(groups, channel_regions), encoding="utf-8")
-    return csv_path
+    text = build_anatomical_map_csv(groups, channel_regions)
+    return atomic_write_path(csv_path, lambda path: path.write_text(text, encoding="utf-8"))
+
+
+ANATOMICAL_SOURCE_FILES = (
+    "preprocess_run.yaml", ".pipeline-active-run.json", "preprocessSession_manifest.json",
+    "preprocessSession_params.json",
+)
+
+
+def anatomical_source(folder: Path) -> Path | None:
+    if not any((folder / name).exists() for name in ANATOMICAL_SOURCE_FILES):
+        return None
+    from .config_model import _source_from_existing_session
+
+    source = _source_from_existing_session(folder)
+    if source is None:
+        raise AnatomicalMapError(f"Cannot verify the original recording referenced by {folder}.")
+    return source
+
+
+def anatomical_csv_layout(
+    path: Path, source: Path, layout: str, groups: list[AnatomicalChannelGroup], *, saving: bool = False,
+) -> tuple[list[AnatomicalChannelGroup], dict | None]:
+    """Resolve the positional CSV at its own destination, using channel IDs as the join."""
+    folder = path.parent.resolve()
+    source = source.resolve()
+    reference = anatomical_source(folder)
+    if reference is not None and reference != source:
+        raise AnatomicalMapError(f"{folder} refers to {reference}, but the selected recording is {source}.")
+    separate = folder != source and not (folder.is_dir() and source.is_dir() and folder.samefile(source))
+    if saving and separate and folder.is_dir():
+        from .config_model import _raw_recording_is_present
+
+        if _raw_recording_is_present(folder):
+            raise AnatomicalMapError(f"{folder} contains a separate raw recording. Selected recording: {source}.")
+        if reference is None and any((folder / f"{folder.name}{suffix}").exists()
+                                     for suffix in (".dat", ".lfp", ".eeg", ".session.mat")):
+            raise AnatomicalMapError(f"Cannot tie the existing recording in {folder} to the selected recording {source}.")
+    receipt_path = path.with_suffix(".layout.json")
+    has_receipt = receipt_path.exists()
+    receipt = json.loads(receipt_path.read_text(encoding="utf-8")) if has_receipt else None
+    if has_receipt and (not isinstance(receipt, dict) or receipt.get("version") != 1
+                                or receipt.get("source") != str(source) or receipt.get("geometry") != layout):
+        raise AnatomicalMapError(f"{receipt_path} does not identify this recording and channel map.")
+    if receipt is not None and path.exists():
+        contents = path.read_text(encoding="utf-8")
+        if sha256(contents.encode("utf-8")).hexdigest() != receipt.get("csv_sha256"):
+            raise AnatomicalMapError(f"{path} no longer matches its saved recording and row-order receipt.")
+
+    candidate = next((file for file in (folder / "chanMap.mat", folder / f"{folder.name}.chanMap.mat")
+                      if file.exists()), None)
+    if candidate is not None and channel_map_geometry_sha256(loadmat(candidate)) != layout:
+        raise AnatomicalMapError(f"The channel map at {candidate} differs from the selected recording.")
+    if separate and receipt is None and path.exists() and (reference is None or candidate is None):
+        raise AnatomicalMapError(f"Cannot verify the recording and channel map for the existing CSV at {path}.")
+
+    xml = folder / f"{folder.name}.xml"
+    order = None
+    if xml.is_file():
+        xml_groups = load_session_xml_metadata(xml).anatomical_groups_0based
+        if xml_groups:
+            order = [[channel + 1 for channel in group] for group in xml_groups]
+    session = folder / f"{folder.name}.session.mat"
+    if session.is_file():
+        extra = loadmat(session, simplify_cells=True, variable_names=["session"])["session"]["extracellular"]
+        channels = extra.get("electrodeGroups", {}).get("channels")
+        if channels is not None:
+            rows = (channels,) if len(order if order is not None else groups) == 1 else channels
+            session_order = [np.asarray(row).reshape(-1).tolist() for row in rows]
+            if order is not None and session_order != order:
+                raise AnatomicalMapError(f"XML and session.mat disagree on the CSV row order in {folder}.")
+            order = session_order
+        elif separate and order is None and receipt is None:
+            raise AnatomicalMapError(f"Cannot identify the anatomical channel order of the existing session in {folder}.")
+
+    if receipt is not None:
+        if order is not None and order != receipt.get("groups"):
+            raise AnatomicalMapError(f"The CSV layout receipt disagrees with the current channel order in {folder}.")
+        order = receipt.get("groups")
+        if not isinstance(order, list) or not all(isinstance(row, list) for row in order):
+            raise AnatomicalMapError(f"Invalid channel order in {receipt_path}.")
+    if order is None:
+        if separate and receipt is None and (not saving or candidate is not None or reference is not None):
+            raise AnatomicalMapError(f"Cannot identify the destination XML or session channel order in {folder}.")
+        return groups, receipt
+
+    contacts = {channel.channel: channel for group in groups for channel in group.channels}
+    ids = [channel for row in order for channel in row]
+    if len(ids) != len(contacts) or set(ids) != contacts.keys():
+        raise AnatomicalMapError(f"The destination channel groups in {folder} do not cover the same physical channels.")
+    return [AnatomicalChannelGroup(i, tuple(contacts[ch] for ch in row))
+            for i, row in enumerate(order, start=1)], receipt
+
+
+def save_bound_anatomical_csv(path: Path, source: Path, layout: str,
+                              groups: list[AnatomicalChannelGroup], regions: dict[int, str]) -> Path:
+    destination, previous = anatomical_csv_layout(path, source, layout, groups, saving=True)
+    text = build_anatomical_map_csv(destination, regions)
+    receipt = {"version": 1, "source": str(source.resolve()), "geometry": layout,
+               "groups": [[channel.channel for channel in group.channels] for group in destination],
+               "csv_sha256": sha256(text.encode("utf-8")).hexdigest()}
+    receipt_path = path.with_suffix(".layout.json")
+    if previous != receipt:
+        atomic_write_json(receipt_path, receipt)
+    try:
+        return atomic_write_path(path, lambda temporary: temporary.write_text(text, encoding="utf-8"))
+    except (OSError, ValueError):
+        if previous != receipt and receipt_path.exists() and json.loads(receipt_path.read_text(encoding="utf-8")) == receipt:
+            if previous is None:
+                receipt_path.unlink(missing_ok=True)
+            else:
+                atomic_write_json(receipt_path, previous)
+        raise

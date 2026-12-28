@@ -6,6 +6,7 @@ import os
 import sys
 import tempfile
 import zlib
+from copy import copy
 from itertools import accumulate
 from pathlib import Path
 
@@ -22,6 +23,7 @@ from src.preprocess.paths import reject_links
 from src.preprocess.session_lineage import matching_session_sources, read_aster_continuity
 from src.preprocess.transfer import file_digest
 
+from .background import start_background_read
 from .lfp_detection import (
     DETECTOR_VERSION, RESULT_PREFIX, TARGETS, _blocks, _exclusive_output_lock, check_sources, event_path,
     _sleep_intervals, local_session_dir, result_identity, source_files, source_stamp, tagged_channels,
@@ -37,9 +39,11 @@ class LfpAnalysisControls(QWidget):
         self.window = window
         self.process: QProcess | None = None
         self._session_locks: SessionLocks | None = None
-        self._display_output: Path | None = None
         self._event_viewer = None
         self._event_settings = None
+        self._event_context = None
+        self._event_scan = None
+        self._event_scan_dirty = False
         self._tag_analysis_active = False
         self._event_stamps: dict[str, tuple] = {}
         self._event_issues: dict[str, str] = {}
@@ -48,6 +52,9 @@ class LfpAnalysisControls(QWidget):
         self.event_timer.setSingleShot(True)
         self.event_timer.setInterval(180)
         self.event_timer.timeout.connect(self._scan_events)
+        self.event_read_timer = QTimer(self)
+        self.event_read_timer.setInterval(40)
+        self.event_read_timer.timeout.connect(self._finish_event_scan)
         self.event_watcher.fileChanged.connect(self.schedule_event_scan)
         self.event_watcher.directoryChanged.connect(self.schedule_event_scan)
         self._buffer = b""
@@ -153,20 +160,17 @@ class LfpAnalysisControls(QWidget):
         return field
 
     def sync_destination(self, settings) -> None:
-        destination = None
-        if settings.basename and not settings.multi_day_enabled:
-            try:
-                destination = self._local_output(settings)
-            except (ValueError, OSError):
-                pass
         viewer = None if self.window._behavior_active() else self.window._lfp_viewer
-        if destination != self._display_output or viewer is not self._event_viewer:
+        if viewer is not None and (viewer.selection_unconfirmed or viewer.metadata_stale or viewer._source_invalid):
+            viewer = None
+        context = (settings.local_root, settings.existing_session_dir, settings.basepath, settings.source_basepath,
+                   settings.multi_day_enabled, self.window._recording_root(settings))
+        if context != self._event_context or viewer is not self._event_viewer:
             self.clear_event_binding()
-            self._display_output = destination
+            self._event_context = context
             self._event_viewer = viewer
             self._event_settings = settings
-            text = str(destination) if destination is not None else ""
-            self.output.setToolTip(text)
+            self.output.setToolTip("")
             self.schedule_event_scan()
         analysis_active = viewer is not None and self.window.tabs.currentWidget() is self.window.lfp_analysis_page
         if analysis_active:
@@ -178,17 +182,25 @@ class LfpAnalysisControls(QWidget):
 
     def clear_event_binding(self) -> None:
         self.event_timer.stop()
+        self.event_read_timer.stop()
+        if self._event_scan is not None:
+            self._event_scan.cancel()
+            self._event_scan = None
+        self._event_scan_dirty = False
         self._set_event_watches(set())
         if self._event_viewer is not None:
             self._event_viewer.remove_detected_events()
         self._event_viewer = None
         self._event_settings = None
+        self._event_context = None
         self._event_stamps.clear()
         self._event_issues.clear()
         self.event_status.hide()
 
     def schedule_event_scan(self, *_args) -> None:
-        if self._event_viewer is not None:
+        if self._event_scan is not None:
+            self._event_scan_dirty = True
+        elif self._event_viewer is not None:
             self.event_timer.start()
 
     def _set_event_watches(self, paths: set[str]) -> None:
@@ -219,10 +231,13 @@ class LfpAnalysisControls(QWidget):
         return local_session_dir(settings.local_root_path, existing, settings.basename)
 
     def saved_lfp(self, settings) -> Path:
-        root = self.window._recording_root(settings)
+        return self.resolve_saved_lfp(settings, self.window._recording_root(settings))
+
+    @staticmethod
+    def resolve_saved_lfp(settings, root) -> Path:
         if root is None or settings.multi_day_enabled:
             raise ValueError("Select one Basepath for LFP analysis.")
-        roots = (self._local_output(settings), settings.local_output_dir, root, settings.basepath_path)
+        roots = (LfpAnalysisControls._local_output(settings), settings.local_output_dir, root, settings.basepath_path)
         for folder in roots:
             if folder is None:
                 continue
@@ -233,12 +248,20 @@ class LfpAnalysisControls(QWidget):
 
     def _validate_timeline(self, viewer, lfp: LfpRecording) -> None:
         recording = viewer.recording
-        if not viewer.source_available(force=True) or viewer.metadata_stale or not recording.metadata_current():
+        if not viewer.source_available(force=True) or viewer.metadata_stale:
             raise ValueError("Reload the recording after the source or channel metadata change.")
-        if recording.session_path is not None and source_stamp(recording.session_path) != recording.session_source_stamp:
-            if not recording.adopt_aster_session():
-                raise ValueError("The displayed session metadata changed. Reload the preview.")
+        if self._validate_timeline_metadata(recording, lfp):
             viewer.refresh_state()
+
+    @staticmethod
+    def _validate_timeline_metadata(recording, lfp: LfpRecording) -> bool:
+        if not recording.metadata_current():
+            raise ValueError("Reload the recording after the source or channel metadata change.")
+        adopted = False
+        if recording.session_path is not None and source_stamp(recording.session_path) != recording.session_source_stamp:
+            adopted = recording.adopt_aster_session()
+            if not adopted:
+                raise ValueError("The displayed session metadata changed. Reload the preview.")
         if recording.map_invalid or recording.xml_mapping_error or lfp.map_invalid or lfp.xml_mapping_error:
             raise ValueError("Load a verified XML / channel configuration before detection.")
         same_folder = recording.basepath == lfp.basepath
@@ -249,7 +272,7 @@ class LfpAnalysisControls(QWidget):
         if recording.source_kind == "LFP":
             if recording.path != lfp.path:
                 raise ValueError("Preview the saved LFP used for detection.")
-            return
+            return adopted
         if not recording.event_mergepoints_current():
             raise ValueError("DAT MergePoints changed. Reload signal preview from the Recording menu.")
         independent_lf = lfp.path.with_suffix(".lfp_metadata.json").is_file()
@@ -271,6 +294,7 @@ class LfpAnalysisControls(QWidget):
                                                recording.chunks, recording.rate))
         if independent_lf or not aligned or recording.display_filter_boundary_error() or not within_one_sample:
             raise ValueError("DAT and saved LFP clocks could not be verified together.")
+        return adopted
 
     def _sync_manual_bad(self, settings, viewer) -> None:
         primary = self.window._viewer_for_settings(settings)
@@ -313,15 +337,17 @@ class LfpAnalysisControls(QWidget):
 
     def _matching_lfp(self, settings, viewer) -> LfpRecording:
         path = self.saved_lfp(settings)
-        visible = viewer.recording
+        recording = self._lfp_for_preview(path, viewer.recording)
+        self._validate_timeline(viewer, recording)
+        return recording
+
+    @staticmethod
+    def _lfp_for_preview(path: Path, visible) -> LfpRecording:
         if visible.source_kind == "LFP" and visible.path == path and (
             visible.map_path is None or visible.map_path.parent == path.parent
         ) and (visible.xml_stamp is None or visible.xml_path.resolve().parent == path.parent):
-            recording = visible
-        else:
-            recording = LfpRecording(path, load_events=False)
-        self._validate_timeline(viewer, recording)
-        return recording
+            return visible
+        return LfpRecording(path, load_events=False)
 
     @staticmethod
     def _tag_copy_path(destination: Path, basename: str) -> Path:
@@ -684,24 +710,82 @@ class LfpAnalysisControls(QWidget):
 
     def _scan_events(self) -> None:
         viewer, settings = self._event_viewer, self._event_settings
-        if viewer is None or viewer is not self.window._lfp_viewer:
+        if (viewer is None or viewer is not self.window._lfp_viewer or viewer._source_invalid
+                or viewer.metadata_stale or viewer.selection_unconfirmed):
             return
-        current = viewer.recording
-        destination = self._display_output
-        candidates = tuple(dict.fromkeys(path for path in (destination, current.basepath) if path is not None))
+        current = copy(viewer.recording)
+        source = viewer._source_stamp
+        root = self._event_context[-1]
+        known = self._event_stamps.copy()
+        self._event_scan = start_background_read(
+            lambda: LfpAnalysisControls._read_events(settings, root, current, source, known),
+        )
+        self.event_read_timer.start()
+
+    def _finish_event_scan(self) -> None:
+        future = self._event_scan
+        if future is None or not future.done():
+            return
+        self._event_scan = None
+        self.event_read_timer.stop()
+        viewer, settings = self._event_viewer, self._event_settings
+        if (viewer is None or viewer is not self.window._lfp_viewer or viewer._source_invalid
+                or viewer.metadata_stale or viewer.selection_unconfirmed):
+            return
+        if self._event_scan_dirty:
+            self._event_scan_dirty = False
+            self.schedule_event_scan()
+            return
         try:
-            lfp_path = self.saved_lfp(settings)
-        except (OSError, ValueError):
-            lfp_path = None
-        if lfp_path is not None and lfp_path.parent not in candidates:
-            candidates += (lfp_path.parent,)
+            destination, lfp_path, watches, basis, updates, retry = future.result()
+        except Exception as exc:
+            viewer.remove_detected_events()
+            self._event_stamps.clear()
+            self.event_status.setText("Saved events could not be verified for this recording.")
+            self.event_status.setToolTip(str(exc))
+            self.event_status.show()
+            return
+        self._set_event_watches(watches)
+        self.output.setToolTip(str(destination) if destination is not None else "")
         if self.window.tabs.currentWidget() is self.window.lfp_analysis_page:
             if destination is not None:
                 self._load_local_tags(viewer, settings, destination, lfp_path)
             else:
                 self._sync_tag_destination(viewer, None)
+        for target, (files, lane, errors) in updates.items():
+            self._event_stamps[target] = basis, files
+            if lane is None:
+                viewer.remove_detected_events({target})
+            else:
+                viewer.add_detected_event_lane(target, lane, focus=False)
+            if errors:
+                self._event_issues[target] = "\n".join(errors)
+            else:
+                self._event_issues.pop(target, None)
+        self.event_status.setText("Some saved events could not be matched to this recording.")
+        self.event_status.setToolTip("\n".join(self._event_issues.values()))
+        self.event_status.setVisible(bool(self._event_issues))
+        if retry:
+            self.schedule_event_scan()
+
+    @staticmethod
+    def _read_events(settings, root, current, signal_stamp, known):
+        from .lfp_viewer import LfpViewer
+
+        try:
+            destination = LfpAnalysisControls._local_output(settings)
+        except (OSError, ValueError):
+            destination = None
+        candidates = tuple(dict.fromkeys(path for path in (destination, current.basepath) if path is not None))
+        try:
+            lfp_path = LfpAnalysisControls.resolve_saved_lfp(settings, root)
+        except (OSError, ValueError):
+            lfp_path = None
+        if lfp_path is not None and lfp_path.parent not in candidates:
+            candidates += (lfp_path.parent,)
         paths = {
-            target: [path for folder in candidates for path in self._result_paths(folder, current.basename, target)]
+            target: [path for folder in candidates
+                     for path in LfpAnalysisControls._result_paths(folder, current.basename, target)]
             for target in TARGETS
         }
         watches = set()
@@ -721,29 +805,35 @@ class LfpAnalysisControls(QWidget):
                     watches.add(str(path))
                     stamps.append((path, tuple(stamp)))
             observations[target] = tuple(stamps)
-        sources = {} if lfp_path is None else dict(self._timeline_source_stamps(lfp_path))
+        saved_basis = () if lfp_path is None else LfpAnalysisControls._timeline_source_stamps(lfp_path)
+        sources = dict(saved_basis)
         if current.source_kind == "DAT":
             try:
                 sources[str(current.dat_event_mergepoints)] = current.event_mergepoints_identity()
             except OSError:
                 sources[str(current.dat_event_mergepoints)] = None
         if destination is not None:
-            copy = self._tag_copy_path(destination, current.basename)
-            if copy.is_file():
-                watches.add(str(copy))
+            tag_copy = LfpAnalysisControls._tag_copy_path(destination, current.basename)
+            if tag_copy.is_file():
+                watches.add(str(tag_copy))
         source_basis = tuple(sources.items())
         watches.update(name for name, stamp in source_basis if stamp is not None)
-        self._set_event_watches(watches)
         changed = {target: files for target, files in observations.items()
-                   if self._event_stamps.get(target) != (source_basis, files)}
-        if not changed:
-            return
+                   if known.get(target) != (source_basis, files)}
 
         matching = None
         match_error = ""
-        if lfp_path is not None and any(changed.values()):
+        has_events = any(changed.values())
+        if has_events:
+            if not current.metadata_current():
+                raise ValueError("The displayed channel metadata changed. Reload the signal preview.")
+            if tuple(LfpViewer._file_stamp(path) for path in current.source_paths) != signal_stamp:
+                raise ValueError("The displayed signal files changed. Reload the signal preview.")
+        if lfp_path is not None and has_events:
             try:
-                matching = self._matching_lfp(settings, viewer)
+                candidate = LfpAnalysisControls._lfp_for_preview(lfp_path, current)
+                LfpAnalysisControls._validate_timeline_metadata(current, candidate)
+                matching = candidate
             except (OSError, KeyError, ValueError, TypeError, NotImplementedError, MatReadError) as exc:
                 match_error = str(exc)
         try:
@@ -751,12 +841,10 @@ class LfpAnalysisControls(QWidget):
                            if matching is not None else None)
         except OSError as exc:
             matching, source_info, match_error = None, None, str(exc)
+        updates = {}
+        retry = False
         for target, files in changed.items():
-            self._event_stamps[target] = source_basis, files
-            if not files:
-                viewer.remove_detected_events({target})
-                self._event_issues.pop(target, None)
-                continue
+            lane = None
             errors = []
             for path, snapshot in files:
                 try:
@@ -768,7 +856,7 @@ class LfpAnalysisControls(QWidget):
                     if payload is None:
                         raise ValueError("No compatible CellExplorer event payload.")
                     if source_stamp(path) != list(snapshot):
-                        self.schedule_event_scan()
+                        retry = True
                         raise ValueError("Event file changed while it was read.")
                     info = payload.get("detectorinfo")
                     provenance = info.get("preprocessPipeline") if isinstance(info, dict) else None
@@ -782,25 +870,26 @@ class LfpAnalysisControls(QWidget):
                             read_aster_continuity(matching.session_path),
                         ):
                             raise ValueError("Result belongs to different LFP data or metadata.")
-                    elif not self._legacy_events_match(path.parent, viewer, matching):
+                    elif not LfpAnalysisControls._legacy_events_match(path.parent, current, matching):
                         raise ValueError(match_error or "Legacy event timestamps cannot be verified for this preview.")
-                    viewer.add_detected_events(
-                        path, target, matching.duration if matching is not None else current.duration,
-                        payload=payload, focus=False,
+                    lane = LfpViewer.read_detected_event_lane(
+                        path, target, matching.duration if matching is not None else current.duration, payload,
                     )
                 except (OSError, KeyError, ValueError, TypeError, NotImplementedError, MatReadError) as exc:
                     errors.append(f"{path.name}: {exc}")
                 else:
                     break
-            else:
-                viewer.remove_detected_events({target})
-            if errors:
-                self._event_issues[target] = "\n".join(errors)
-            else:
-                self._event_issues.pop(target, None)
-        self.event_status.setText("Some saved events could not be matched to this recording.")
-        self.event_status.setToolTip("\n".join(self._event_issues.values()))
-        self.event_status.setVisible(bool(self._event_issues))
+            updates[target] = files, lane, errors
+        if any(lane is not None for _, lane, _ in updates.values()):
+            if tuple(LfpViewer._file_stamp(path) for path in current.source_paths) != signal_stamp:
+                raise ValueError("The signal files changed while saved events were read.")
+            if not current.metadata_current():
+                raise ValueError("The channel metadata changed while saved events were read.")
+            if ((lfp_path is not None and LfpAnalysisControls._timeline_source_stamps(lfp_path) != saved_basis)
+                    or (current.source_kind == "DAT"
+                        and current.event_mergepoints_identity() != sources[str(current.dat_event_mergepoints)])):
+                return destination, lfp_path, watches, source_basis, {}, True
+        return destination, lfp_path, watches, source_basis, updates, retry
 
     @staticmethod
     def _result_paths(folder: Path, basename: str, target: str) -> tuple[Path, ...]:
@@ -816,11 +905,9 @@ class LfpAnalysisControls(QWidget):
             return ()
 
     @staticmethod
-    def _legacy_events_match(folder: Path, viewer, matching: LfpRecording | None) -> bool:
-        recording = viewer.recording
+    def _legacy_events_match(folder: Path, recording, matching: LfpRecording | None) -> bool:
         if (folder == recording.basepath and recording.event_timeline_verified
                 and recording.source_kind == "DAT" and recording.event_mergepoints_current()
-                and viewer.source_available(force=True)
                 and not (folder / f"{recording.basename}.lfp_metadata.json").is_file()):
             return True
         if matching is None:

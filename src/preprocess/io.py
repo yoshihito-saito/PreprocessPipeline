@@ -22,6 +22,7 @@ from scipy.io.matlab import MatWriteError
 from .intan_rhd import IntanRhdHeader, read_intan_rhd_header
 from .neuropixels_geometry import NP1_GEOMETRY_NAME
 from .wildx_np import (
+    _has_stream_marker, walk_acquisition_directories,
     find_wildx_np_recording_directories, read_wildx_np_recording,
     discover_wildx_np_recordings, session_recordings, ensure_separate_output, channel_map_data,
 )
@@ -1543,15 +1544,15 @@ def _is_openephys_datetime_dir(path: Path) -> bool:
     )
 
 
-def _discover_openephys_recordings(basepath: Path, ignore_folders: list[str]) -> list[Path]:
+def _discover_openephys_recordings(
+    basepath: Path, ignore_folders: list[str], *, children: list[Path] | None = None,
+) -> list[Path]:
     recording_roots: list[Path] = []
     multi_day = (basepath / "multi_day_manifest.json").is_file()
-    for child in sorted(basepath.iterdir()):
-        if not child.is_dir():
-            continue
-        pstr = str(child).lower()
-        if any(tok.lower() in pstr for tok in ignore_folders):
-            continue
+    if children is None:
+        children = [child for child in sorted(basepath.iterdir()) if child.is_dir() and
+                    not any(token.lower() in str(child).lower() for token in ignore_folders)]
+    for child in children:
         if multi_day and child.is_symlink() and (child / "structure.oebin").is_file():
             recording_roots.append(child)
             continue
@@ -1976,36 +1977,51 @@ def discover_subsessions(
 ) -> list[Path]:
     ignore_folders = ignore_folders or []
 
+    # Reuse the recursive format check's directory listings for ordinary DAT
+    # discovery. In particular, avoid two remote existence probes in every
+    # output/metadata folder that has no acquisition data.
+    shallow_names: dict[Path, set[str]] = {}
+    children: list[Path] = []
+    markers: list[Path] = []
+    for root, directories, files in walk_acquisition_directories(basepath):
+        directory = Path(root)
+        if directory == basepath:
+            children = sorted(directory / name for name in directories)
+        if directory == basepath or directory.parent == basepath:
+            shallow_names[directory] = {os.path.normcase(name) for name in (*directories, *files)}
+        if _has_stream_marker(files):
+            markers.append(directory)
+    if basepath not in shallow_names:
+        # Surface a missing or unreadable root as before. A skipped linked or
+        # unreadable child still receives the direct checks below.
+        children = sorted(child for child in basepath.iterdir() if child.is_dir())
+
+    def dat_in(directory: Path) -> Path | None:
+        names = shallow_names.get(directory)
+        for name in ("amplifier.dat", "continuous.dat"):
+            if names is None or name in names:
+                path = directory / name
+                if path.exists():
+                    return path
+        return None
+
     paths: list[Path] = []
     if (basepath / "structure.oebin").exists():
         paths.append(basepath)
     else:
-        paths.extend(_discover_openephys_recordings(basepath, ignore_folders))
-        for child in sorted(basepath.iterdir()):
-            if not child.is_dir():
-                continue
-            pstr = str(child).lower()
-            if any(tok.lower() in pstr for tok in ignore_folders):
-                continue
-            amp = child / "amplifier.dat"
-            cont = child / "continuous.dat"
-            if amp.exists():
-                paths.append(amp)
-            elif cont.exists():
-                paths.append(cont)
+        children = [child for child in children if not any(token.lower() in str(child).lower() for token in ignore_folders)]
+        paths.extend(_discover_openephys_recordings(basepath, ignore_folders, children=children))
+        for child in children:
+            if (path := dat_in(child)) is not None:
+                paths.append(path)
 
     if not paths:
-        direct_amp = basepath / "amplifier.dat"
-        direct_cont = basepath / "continuous.dat"
-        if direct_amp.exists():
-            paths = [direct_amp]
-        elif direct_cont.exists():
-            paths = [direct_cont]
+        if (path := dat_in(basepath)) is not None:
+            paths = [path]
 
-    np_directories = [directory for directory in find_wildx_np_recording_directories(basepath)
-                      if not any(token.lower() in str(directory).lower() for token in ignore_folders)]
-    if np_directories:
-        np_recordings, excluded = discover_wildx_np_recordings(basepath, ignore_folders)
+    np_detected = any(not any(token.lower() in str(directory).lower() for token in ignore_folders) for directory in markers)
+    if np_detected:
+        np_recordings, excluded = discover_wildx_np_recordings(basepath, ignore_folders, marker_directories=sorted(markers))
         if paths:
             raise ValueError("Mixing WILD-NP and other acquisition formats is unsupported")
         paths = [r.ap_path for r in np_recordings]
@@ -2020,7 +2036,7 @@ def discover_subsessions(
     if subsession_order:
         natural = None
         if subsession_order_is_default:
-            natural = paths if np_directories else sorted(paths, key=_subsession_sort_key)
+            natural = paths if np_detected else sorted(paths, key=_subsession_sort_key)
         paths = _apply_explicit_subsession_order(
             paths,
             basepath=basepath,
@@ -2031,7 +2047,7 @@ def discover_subsessions(
     elif alt_sort:
         idx = _normalize_alt_sort_indices(alt_sort, len(paths))
         paths = [paths[i] for i in idx]
-    elif not np_directories:
+    elif not np_detected:
         paths = sorted(paths, key=_subsession_sort_key)
 
     if subsession_exclusions:
@@ -2045,7 +2061,7 @@ def discover_subsessions(
         paths = [path for path in paths if path.resolve() not in excluded_paths]
         if not paths:
             raise ValueError("At least one subsession must be selected.")
-    if np_directories:
+    if np_detected:
         session_recordings(paths)  # Explicit GUI order must also preserve chronology/contracts.
     return paths
 
@@ -2143,16 +2159,18 @@ def _infer_channels_from_file(path: Path, sample_count: int, bytes_per_sample: i
     return int(size // denom)
 
 
-def _infer_sample_count_from_binary(path: Path, *, n_channels: int, dtype: str) -> int:
+def _infer_sample_count_from_binary(path: Path, *, n_channels: int, dtype: str, offset: int = 0) -> int:
     itemsize = np.dtype(dtype).itemsize
     frame_bytes = int(n_channels) * int(itemsize)
-    if frame_bytes <= 0:
+    if frame_bytes <= 0 or n_channels != int(n_channels) or np.dtype(dtype).kind not in "iuf":
         raise ValueError(f"Invalid binary frame size for {path}: n_channels={n_channels}, dtype={dtype}")
-    size = int(path.stat().st_size)
-    if size % frame_bytes != 0:
+    if offset < 0 or offset != int(offset):
+        raise ValueError(f"Invalid binary offset for {path}: {offset}")
+    size = path.stat().st_size - int(offset)
+    if size < 0 or size % frame_bytes != 0:
         raise ValueError(
             f"Binary file size is not divisible by frame size: {path} "
-            f"size={size}, frame_bytes={frame_bytes}"
+            f"payload_bytes={size}, frame_bytes={frame_bytes}, offset={offset}"
         )
     return int(size // frame_bytes)
 

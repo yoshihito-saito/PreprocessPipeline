@@ -266,6 +266,7 @@ def test_cell_explorer_source_rejects_missing_staged_subepoch(tmp_path: Path) ->
 
 def test_execution_controls_are_nested_under_ephys(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    monkeypatch.setattr("src.preprocess.gui.app._last_settings_path", lambda: tmp_path / "last-settings.json")
     unavailable = SlurmCapabilities(
         None, None, None, None, False, False, ("Slurm unavailable",)
     )
@@ -274,7 +275,7 @@ def test_execution_controls_are_nested_under_ephys(tmp_path: Path, monkeypatch) 
         lambda **_kwargs: unavailable,
     )
     from PySide6.QtCore import QPoint
-    from PySide6.QtWidgets import QApplication
+    from PySide6.QtWidgets import QApplication, QScrollArea
 
     application = QApplication.instance() or QApplication([])
     window = MainWindow()
@@ -288,13 +289,13 @@ def test_execution_controls_are_nested_under_ephys(tmp_path: Path, monkeypatch) 
             window.ephys_tabs.tabText(index) for index in range(window.ephys_tabs.count())
         ] == ["Preprocess", "Postprocess"]
         assert window.run_scope_button.menu() is window.run_scope_menu
-        assert window.run_scope_menu.actions() == [window.run_all, window.run_pre, window.run_post]
-        assert window.ephys_page.isAncestorOf(window.execution_backend)
-        assert window.preprocess_page.isAncestorOf(window._resource_widgets["preprocess"]["cpus"])
-        assert window.preprocess_page.isAncestorOf(window._resource_widgets["sorting"]["cpus"])
-        assert window.postprocess_page.isAncestorOf(window._resource_widgets["postprocess"]["cpus"])
-        assert window.run_pre.text() == "Preprocess only"
-        assert window.run_post.text() == "Postprocess only"
+        assert window.run_scope_menu.actions() == [window.run_pre, window.run_post, window.run_all]
+        settings_scroll = window.ephys_page.findChild(QScrollArea)
+        assert settings_scroll.isAncestorOf(window.execution_backend)
+        assert window.run_scope_button.parentWidget() is window.ephys_page
+        assert window.run_phy.parentWidget().parentWidget() is window.ephys_page
+        assert window.run_pre.text() == "Run preprocess"
+        assert window.run_post.text() == "Run postprocess"
         assert not hasattr(window, "execution_workspace")
         assert not hasattr(window, "execution_matlab_path")
         assert not hasattr(window, "execution_shared_workspace_ack")
@@ -333,16 +334,24 @@ def test_execution_controls_are_nested_under_ephys(tmp_path: Path, monkeypatch) 
         assert settings.execution.sorting.gpu_count == 1
 
         window.resize(1200, 800)
-        window.ephys_tabs.setCurrentWidget(window.postprocess_page)
-        window.postprocess_resources_toggle.setChecked(True)
         window.show()
         application.processEvents()
-        viewport = window.postprocess_page.viewport()
-        assert window.postprocess_page.horizontalScrollBar().maximum() == 0
-        assert window.postprocess_page.widget().width() <= viewport.width()
-        postprocess_cpu = window._resource_widgets["postprocess"]["cpus"]
-        window.postprocess_page.ensureWidgetVisible(postprocess_cpu)
+        initial_run_geometry = window.run_scope_button.geometry()
+        preprocess_height = window.preprocess_page.height()
+        window.ephys_tabs.setCurrentIndex(1)
         application.processEvents()
+        assert not window.preprocess_page.isVisible()
+        assert window.postprocess_page.height() < preprocess_height
+        assert not window._resource_widgets["preprocess"]["cpus"].isVisible()
+        assert not window._resource_widgets["sorting"]["cpus"].isVisible()
+        viewport = settings_scroll.viewport()
+        assert settings_scroll.horizontalScrollBar().maximum() == 0
+        assert settings_scroll.widget().width() <= viewport.width()
+        postprocess_cpu = window._resource_widgets["postprocess"]["cpus"]
+        settings_scroll.ensureWidgetVisible(postprocess_cpu)
+        application.processEvents()
+        assert window.run_scope_button.geometry() == initial_run_geometry
+        assert window.run_phy.isVisible()
         postprocess_position = postprocess_cpu.mapTo(viewport, QPoint(0, 0))
         assert 0 <= postprocess_position.y() < viewport.height()
         assert (
@@ -359,6 +368,8 @@ def test_execution_controls_are_nested_under_ephys(tmp_path: Path, monkeypatch) 
         available = window.screen().availableGeometry()
         assert window.width() <= available.width()
         assert window.height() <= available.height()
+        window.tabs.setCurrentWidget(window.behavior_page)
+        application.processEvents()
         assert window.center_scroll_area.verticalScrollBar().maximum() == 0
         log_position = window.log.mapTo(window, QPoint(0, 0))
         assert 0 <= log_position.y() < window.height()
@@ -1506,15 +1517,16 @@ def test_launch_phy_respects_selected_spi_folder(tmp_path: Path) -> None:
     assert resolved == selected_params.resolve()
 
 
-def test_launch_phy_falls_back_to_spi_when_selected_folder_has_no_params(tmp_path: Path) -> None:
+def test_launch_phy_rejects_missing_params_in_selected_folder_even_with_spi_sibling(tmp_path: Path) -> None:
+    import pytest
+
     sorting_folder = tmp_path / "Kilosort_2026-07-05_120000"
     spi_folder = tmp_path / "Kilosort_2026-07-05_120000_spi"
     sorting_folder.mkdir()
-    spi_params = _write_phy_params(spi_folder)
+    _write_phy_params(spi_folder)
 
-    resolved = MainWindow._resolve_phy_params_path(object(), sorting_folder)
-
-    assert resolved == spi_params.resolve()
+    with pytest.raises(FileNotFoundError, match="selected Phy result"):
+        MainWindow._resolve_phy_params_path(object(), sorting_folder)
 
 
 def test_postprocessed_preference_still_resolves_spi_first(tmp_path: Path) -> None:

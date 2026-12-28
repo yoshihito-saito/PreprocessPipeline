@@ -516,6 +516,51 @@ def _save_artifact_events_mat(
     return atomic_savemat(output_path, {struct_name: payload}, required_key=struct_name)
 
 
+def _artifact_display_scope(
+    recording, channels: list[int], mode: str, raw_channel_selections: list[list[int] | None] | None,
+    *, shared_intervals: bool = False,
+) -> dict:
+    """Bind processed groups to their hardware IDs and interleaved binary columns."""
+    groups = recording.get_property("group")
+    if groups is None:
+        return {}
+    recording_ids = [int(channel) for channel in recording.get_channel_ids()]
+    by_channel = {channel: column for column, channel in enumerate(recording_ids)}
+    columns = [by_channel[channel] for channel in channels]
+    channel_ids = np.asarray(channels, dtype=np.int64)
+    channel_groups = np.asarray(groups, dtype=np.int64)[columns]
+    # Recorded probe and shank identifiers are copied from the effective chanMap.
+    # A recording-wide group does not require geometry, so unknown IDs are -1.
+    probes = recording.get_property("artifact_group_probe")
+    shanks = recording.get_property("artifact_shank_id")
+    unknown = np.full(len(recording_ids), -1, dtype=np.int64)
+    identity = tuple(range(len(recording_ids)))
+    raw_layouts = list(dict.fromkeys(
+        identity if selection is None else tuple(selection)
+        for selection in (raw_channel_selections or [None])
+    ))
+    return {
+        "group_mode": mode,
+        "recording_channel_ids0": np.asarray(recording_ids, dtype=np.int64),
+        "channel_ids0": channel_ids,
+        "channel_group_ids": channel_groups,
+        "display_scope": {
+            "version": 1,
+            "scope_type": mode,
+            "interval_groups": "all_listed_groups" if shared_intervals else "group_id",
+            "recording_channel_id_base": 0,
+            "dat_column_index_base": 0,
+            "group_ids": channel_groups,
+            "recording_channel_ids": channel_ids,
+            "probe_ids": np.asarray(probes if probes is not None else unknown, dtype=np.int64)[columns],
+            "shank_ids": np.asarray(shanks if shanks is not None else unknown, dtype=np.int64)[columns],
+            "dat_columns": np.asarray(columns, dtype=np.int64),
+            # Each row maps the final DAT columns (in order) to original acquisition columns.
+            "raw_dat_columns_by_layout": np.asarray(raw_layouts, dtype=np.int64),
+        },
+    }
+
+
 def _artifact_windows_from_peaks(
     peaks_sec: np.ndarray,
     *,
@@ -1199,6 +1244,10 @@ def run_preprocess_session(
                 extra_fields={
                     "channel": float(int(ttl_ch_1based)),
                     "source": source_label,
+                    **_artifact_display_scope(
+                        recording_for_ttl, good_channels_0based, ttl_group_mode,
+                        ephys_channel_indices_by_subsession, shared_intervals=True,
+                    ),
                 },
             )
             intermediate_dat_paths["artifact_ttl_events"] = ttl_events_path
@@ -1345,6 +1394,10 @@ def run_preprocess_session(
                     "group_id": artifact_high_group_ids.reshape(-1, 1),
                     "source": "detect_high_amplitude_artifacts",
                     "merged_intervals": int(config.highamp_merge_intervals),
+                    **_artifact_display_scope(
+                        recording_for_highamp, good_channels_0based, highamp_group_mode,
+                        ephys_channel_indices_by_subsession,
+                    ),
                 },
             )
             intermediate_dat_paths["artifact_high_events"] = high_events_path

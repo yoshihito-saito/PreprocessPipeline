@@ -8,7 +8,7 @@ import tempfile
 import numpy as np
 from scipy.io import loadmat
 
-from src.preprocess.io import build_channel_map_data, chanmap_exclusions, find_rhd_source, discover_subsessions
+from src.preprocess.io import _infer_sample_count_from_binary, build_channel_map_data, chanmap_exclusions, find_rhd_source, discover_subsessions
 from src.preprocess.wildx_np import (
     has_wildx_np_marker, session_recordings, channel_map_data,
     nominal_gain_to_uV, ensure_separate_output, discover_wildx_np_recordings, verified_probe_serial,
@@ -204,6 +204,28 @@ def _local_cmr_check(settings: PipelineGuiSettings, *, apply_preprocess: bool | 
         "error",
         f"channels with no local reference in {tuple(p.local_radius_um)} um: {shown}{suffix}.{suggestion}",
     )
+
+
+def postprocess_binary_identity(settings: PipelineGuiSettings) -> tuple | None:
+    """Validate the exact binary selected by the Postprocess configuration."""
+    from src.preprocess.session_lineage import source_stamp
+
+    if settings.postprocess.noise_label_only or settings.postprocess_is_skipped():
+        return None
+    config = settings.to_postprocess_config()
+    path = config.dat_path
+    if path is None or not path.is_file():
+        raise FileNotFoundError(f"Select the recording binary corresponding to this sorting: {path or 'not set'}")
+    if config.num_channels is None:
+        raise ValueError("Cannot verify the selected Postprocess DAT without its channel count.")
+    before = source_stamp(path)
+    if not _infer_sample_count_from_binary(
+        path, n_channels=config.num_channels, dtype=config.dtype, offset=config.binary_offset,
+    ):
+        raise ValueError(f"Postprocess DAT contains no complete frames: {path}")
+    if before is None or before != source_stamp(path):
+        raise ValueError(f"Postprocess DAT changed during validation: {path}")
+    return path.resolve(), config.num_channels, np.dtype(config.dtype).str, config.binary_offset, tuple(before)
 
 
 def run_preflight(settings: PipelineGuiSettings, mode: RunMode) -> list[CheckResult]:
@@ -507,9 +529,9 @@ def run_preflight(settings: PipelineGuiSettings, mode: RunMode) -> list[CheckRes
                 checks.append(_chanmap_bad_channel_check(settings, chanmap_path))
 
             try:
-                dat_path = settings.postprocess_dat_path()
-                settings.to_postprocess_config()
-            except (OSError, ValueError, SyntaxError) as exc:
+                binary = postprocess_binary_identity(settings)
+                dat_path = binary[0] if binary is not None else None
+            except (OSError, TypeError, ValueError, SyntaxError, OverflowError) as exc:
                 dat_path = None
                 checks.append(CheckResult("Recording metadata", "error", str(exc)))
             if dat_path is not None and dat_path.exists():
