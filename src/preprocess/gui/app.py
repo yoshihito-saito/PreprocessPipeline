@@ -5033,17 +5033,8 @@ class MainWindow(QMainWindow):
 
     @staticmethod
     def _preprocess_chanmap_path(settings: PipelineGuiSettings) -> Path | None:
-        if settings.chanmap_path.strip():
-            return Path(settings.chanmap_path).expanduser()
-        candidates = [settings.local_output_dir, settings.preprocess_source_path or settings.basepath_path]
-        if settings.existing_session_dir:
-            candidates.insert(0, Path(settings.existing_session_dir))
-        for root in candidates:
-            if root is not None:
-                for name in ("chanMap.mat", f"{root.name}.chanMap.mat"):
-                    if (root / name).is_file():
-                        return root / name
-        return None
+        path = settings.resolved_chanmap_path()
+        return path if path is not None and (settings.chanmap_path.strip() or path.is_file()) else None
 
     def _apply_chanmap_file_to_controls(self, path: Path) -> bool:
         # Keep the selected path visible even when it conflicts with the current XML.
@@ -6263,10 +6254,14 @@ class MainWindow(QMainWindow):
         candidate = basepath / f"{basepath.name}.xml"
         self.xml_path.setText(str(candidate) if candidate.exists() else "")
 
+    def _basepath_parent(self) -> str:
+        basepath = self.basepath.text().strip()
+        return str(Path(basepath).expanduser().parent if basepath else Path.cwd())
+
     def _load_xml(self) -> None:
         path = self._select_open_file(
             "Select XML metadata",
-            self.xml_path.text() or self.basepath.text() or str(Path.cwd()),
+            self._basepath_parent(),
             "XML files (*.xml);;All files (*)",
         )
         if path and self._approve_recording_change():
@@ -6923,11 +6918,9 @@ class MainWindow(QMainWindow):
         return True
 
     def _browse_multi_days(self) -> None:
-        basepath = self.basepath.text().strip()
-        start = Path(basepath).expanduser().parent if basepath else Path.cwd()
         paths = self._select_directories(
             "Select Basepaths for multi-day sorting (Shift selects a range)",
-            str(start),
+            self._basepath_parent(),
         )
         if not paths:
             return
@@ -7880,7 +7873,7 @@ class MainWindow(QMainWindow):
     def _browse_chanmap(self) -> None:
         path = self._select_open_file(
             "Select chanMap.mat",
-            self.local_root.text() or str(Path.cwd()),
+            self._basepath_parent(),
             "MAT files (*.mat);;All files (*)",
         )
         if path and self._approve_recording_change():

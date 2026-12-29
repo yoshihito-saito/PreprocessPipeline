@@ -705,12 +705,14 @@ class PipelineGuiSettings:
             return None
         output_dir = self.local_output_dir
         basepath = self.preprocess_source_path or self.basepath_path
-        if output_dir is None:
-            return (basepath / "chanMap.mat") if basepath is not None else None
-
-        from ..products import existing_product
-
-        return existing_product(output_dir, basepath, "chanMap.mat") or output_dir / "chanMap.mat"
+        # A cached template must never supersede the recorded electrode geometry.
+        for root in (basepath, output_dir):
+            if root is not None:
+                for name in ("chanMap.mat", f"{root.name}.chanMap.mat"):
+                    if (root / name).is_file():
+                        return root / name
+        root = output_dir or basepath
+        return root / "chanMap.mat" if root is not None else None
 
     def resolved_xml_path(self) -> Path | None:
         explicit = _path_or_none(self.xml_path)
