@@ -311,9 +311,21 @@ def _run_preprocess(store: RunStore, spec: AttemptSpec) -> dict[str, Any]:
 
 
 def _run_sorting(store: RunStore, spec: AttemptSpec) -> dict[str, Any]:
-    preprocess_fact = _load_upstream_result(store, spec, StageName.PREPROCESS)
-    preprocess_result = _preprocess_result_from_dict(preprocess_fact["outputs"]["preprocess_result"])
     settings = _settings_for_run(store)
+    if StageName.PREPROCESS.value in spec.upstream_attempts:
+        preprocess_fact = _load_upstream_result(store, spec, StageName.PREPROCESS)
+        preprocess_result = _preprocess_result_from_dict(preprocess_fact["outputs"]["preprocess_result"])
+        input_map = preprocess_fact["outputs"].get("chanmap_path")
+    else:
+        from src.preprocess.products import sorting_input, sorting_input_identity
+
+        preprocess_result = sorting_input(settings)
+        expected = store.load_analysis().artifact_sha256.get("existing_spike_input")
+        if not expected or sorting_input_identity(preprocess_result) != expected:
+            raise ValueError("The selected spike DAT or metadata changed after Run creation.")
+        input_map = preprocess_result.dat_path.parent / "chanMap.mat"
+        if settings.preprocess_source_path is None:
+            settings.source_basepath = str(preprocess_result.basepath)
     config = settings.to_preprocess_config()
     if not config.sorter:
         raise ValueError("Sorting Stage is enabled but AnalysisConfig has no sorter")
@@ -327,7 +339,7 @@ def _run_sorting(store: RunStore, spec: AttemptSpec) -> dict[str, Any]:
     from src.preprocess.channel_layout import load_channel_layout
     from src.sorting_manifest import all_partitions_skipped
 
-    map_path = Path(preprocess_fact["outputs"].get("chanmap_path") or
+    map_path = Path(input_map or
                     config.chanmap_mat_path or Path(preprocess_result.local_output_dir) / "chanMap.mat")
     # The verified output map may intentionally remap acquisition-board IDs
     # into the final Open Ephys binary columns.
@@ -406,15 +418,30 @@ def _run_postprocess(store: RunStore, spec: AttemptSpec) -> dict[str, Any]:
     # Preserve the saved overwrite contract.  The postprocess implementation
     # remains responsible for its explicitly allowed atomic cluster-group
     # update, but this worker must not broaden that authority.
-    if StageName.PREPROCESS.value in spec.upstream_attempts:
-        preprocess_fact = _load_upstream_result(store, spec, StageName.PREPROCESS)
-        pre = preprocess_fact["outputs"]["preprocess_result"]
-        config.sorting_search_root = Path(pre["local_output_dir"])
+    if StageName.PREPROCESS.value in spec.upstream_attempts or StageName.SORTING.value in spec.upstream_attempts:
+        if StageName.PREPROCESS.value in spec.upstream_attempts:
+            upstream = _load_upstream_result(store, spec, StageName.PREPROCESS)["outputs"]
+            pre = upstream["preprocess_result"]
+            config.dtype = str(upstream.get("dtype", config.dtype))
+        else:
+            from src.preprocess.products import sorting_input, sorting_input_identity
+
+            existing = sorting_input(settings)
+            if sorting_input_identity(existing) != store.load_analysis().artifact_sha256["existing_spike_input"]:
+                raise ValueError("The spike input changed after sorting.")
+            pre = _serialize_dataclass(existing)
+        if StageName.SORTING.value in spec.upstream_attempts:
+            config.sorting_search_root = Path(pre["local_output_dir"])
+        else:
+            from src.preprocess.products import verify_phy_reference
+
+            verify_phy_reference(
+                config, Path(pre["dat_path"]), store.load_analysis().artifact_sha256.get("phy_reference_sha256")
+            )
         config.dat_path = Path(pre["dat_path"])
         config.sampling_frequency = float(pre["sr"])
         config.num_channels = int(pre["n_channels"])
-        config.dtype = str(preprocess_fact["outputs"].get("dtype", config.dtype))
-        config.chanmap_mat_path = Path(preprocess_fact["outputs"]["chanmap_path"])
+        config.chanmap_mat_path = Path(pre["dat_path"]).parent / "chanMap.mat"
         config.reject_channels = [int(value) for value in pre.get("bad_channels_0based", [])]
         if pre.get("gain_to_uV") is not None:
             config.gain_to_uV = float(pre["gain_to_uV"])
@@ -429,6 +456,8 @@ def _run_postprocess(store: RunStore, spec: AttemptSpec) -> dict[str, Any]:
                     "sorter_partition_manifest_path": manifest, "validated_paths": [manifest]}
         output_dirs = [Path(path) for path in sorting_outputs.get("sorter_output_dirs", [])]
         config.sorting_phy_folder = output_dirs[0] if len(output_dirs) == 1 else None
+        if output_dirs:
+            config.sorting_search_root = output_dirs[0].parent
     candidate_sorting_dirs: list[Path] = []
     if config.sorting_phy_folder is not None:
         candidate_sorting_dirs.append(Path(config.sorting_phy_folder))

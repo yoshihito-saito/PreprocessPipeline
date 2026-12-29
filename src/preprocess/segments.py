@@ -42,7 +42,7 @@ def validate_dat_mode(config, output_dir, basename, planned_sorter=None):
     if config.state_score and not config.make_lfp:
         raise ValueError("Enable Make LFP for state scoring in a fresh segmented session.")
     if config.save_raw or config.sorter or planned_sorter:
-        raise ValueError("Disable Run sorter and save raw dat when omitting the concatenated DAT.")
+        raise ValueError("Disable Sorting and Save concatenated raw DAT when Save processed raw DAT is off.")
     if np.dtype(config.dtype) != np.dtype("<i2") or has_wildx_np_marker(config.basepath):
         raise ValueError("Segment mode requires headerless little-endian int16 inputs without WILDX NP.")
     if output_dir is None or Path(output_dir).resolve().is_relative_to(Path(config.basepath).resolve()):
@@ -54,23 +54,30 @@ def validate_dat_mode(config, output_dir, basename, planned_sorter=None):
 
 
 def describe_segments(catalog, merge, rate, n_channels, recordings):
-    rows = []
     paths = catalog.amplifier_paths
     selections = getattr(catalog, "ephys_channel_indices_by_subsession", None) or [None] * len(paths)
     widths = getattr(catalog, "source_total_channels", None) or [n_channels] * len(paths)
+    return encode_segments(paths, merge, rate, n_channels, selections, widths, (
+        (r.get_num_frames(), r.get_channel_gains(), r.get_channel_offsets()) for r in recordings
+    ))
+
+
+def encode_segments(paths, merge, rate, n_channels, selections, widths, measurements):
+    """Encode one checked frame count and voltage conversion per original DAT."""
+    rows = []
     gains = []
     offsets = []
-    for path, name, bounds, selection, width, recording in zip(
-        paths, merge.foldernames, merge.timestamps_samples, selections, widths, recordings, strict=True
+    for path, name, bounds, selection, width, (frames, gain, offset) in zip(
+        paths, merge.foldernames, merge.timestamps_samples, selections, widths, measurements, strict=True
     ):
         start, stop = map(int, bounds)
         columns = list(range(n_channels)) if selection is None else list(map(int, selection))
-        gains.append(recording.get_channel_gains().astype(float).tolist())
-        offsets.append(recording.get_channel_offsets().astype(float).tolist())
+        gains.append(np.asarray(gain, dtype=float).tolist())
+        offsets.append(np.asarray(offset, dtype=float).tolist())
         stat = path.stat()
         if (len(gains[-1]) != n_channels or len(offsets[-1]) != n_channels
                 or not np.isfinite([gains[-1], offsets[-1]]).all() or min(gains[-1]) <= 0
-                or stop <= start or recording.get_num_frames() != stop - start or stat.st_size != (stop - start) * int(width) * 2
+                or stop <= start or frames != stop - start or stat.st_size != (stop - start) * int(width) * 2
                 or len(columns) != n_channels or len(set(columns)) != n_channels
                 or min(columns) < 0 or max(columns) >= width):
             raise ValueError(f"Incompatible DAT shape or ephys columns: {path}")

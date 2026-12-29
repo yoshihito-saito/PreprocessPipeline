@@ -8,8 +8,8 @@ from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
-from PySide6.QtCore import QByteArray, QBuffer, QDataStream, QElapsedTimer, QFileSystemWatcher, QIODevice, QPointF, QRectF, QSignalBlocker, QTimer, Qt, Signal
-from PySide6.QtGui import QColor, QFont, QImage, QKeySequence, QMouseEvent, QPainter, QPainterPath, QPen, QPixmap, QPolygonF, QShortcut
+from PySide6.QtCore import QElapsedTimer, QFileSystemWatcher, QPointF, QRectF, QSignalBlocker, QTimer, Qt, Signal
+from PySide6.QtGui import QColor, QFont, QImage, QMouseEvent, QPainter, QPainterPath, QPen, QPixmap
 from scipy import signal
 from scipy.io.matlab import MatReadError
 from scipy.spatial import cKDTree
@@ -20,6 +20,10 @@ from PySide6.QtWidgets import (
     QWidgetAction,
 )
 
+from .waveform import (
+    MAX_SPACING_RATIO, MUTED, SELECTION_EDGE, TEXT, WaveformCanvas, add_time_controls,
+    add_trace_controls, rgba as _rgba, save_waveform_png, waveform_shortcuts,
+)
 from .background import start_background_read
 from .signal_palette import COLOR_MAP_NAMES, palette_colors
 from .lfp_recording import (
@@ -29,14 +33,10 @@ from .lfp_recording import (
 
 BACKGROUND = "#101216"
 PANEL = "#222325"
-TEXT = "#edf0f4"
-MUTED = "#a9adb5"
 GRID = "#34363b"
 SELECTION = "#273b52"
-SELECTION_EDGE = "#8eb9eb"
 BAD = "#89919c"
 DEFAULT_SPACING = 10.0
-MAX_SPACING_RATIO = 9.6
 TAG_RING = "#d8dae0"
 HIDDEN = "#728090"
 GUTTER = 82
@@ -50,12 +50,6 @@ PALETTES = COLOR_MAP_NAMES
 @lru_cache(maxsize=len(PALETTES))
 def _bitmap_palette(name: str) -> np.ndarray:
     return np.asarray([list(bytes.fromhex(color[1:])) for color in palette_colors(name, 256)], dtype=np.uint8)
-
-
-def _rgba(color: str | QColor, alpha: int) -> QColor:
-    shade = QColor(color)
-    shade.setAlpha(alpha)
-    return shade
 
 
 class _DisplayFilterError(ValueError):
@@ -95,18 +89,9 @@ class _SignalWindow:
         return self.times, self.low[:, column], self.high[:, column], self.peak[column]
 
 
-class SignalCanvas(QWidget):
+class SignalCanvas(WaveformCanvas):
     def __init__(self, viewer: LfpViewer) -> None:
-        super().__init__()
-        self.viewer = viewer
-        self.setMinimumSize(300, 260)
-        self.setMouseTracking(True)
-        self.setCursor(Qt.CursorShape.CrossCursor)
-        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-        self.drag: QPointF | None = None
-        self.drag_end: QPointF | None = None
-        self.press_time = 0
-        self.cursor: QPointF | None = None
+        super().__init__(viewer)
         self.cache_key: tuple | None = None
         self.cached = None
         self.render_key: tuple | None = None
@@ -141,26 +126,8 @@ class SignalCanvas(QWidget):
                 masks.append((lane.artifact_channels, tuple(bounds)))
         return tuple(masks)
 
-    def _rows(self, channels: list[int], r: QRectF):
-        spacing = self.viewer.spacing
-        for index in range(len(channels)):
-            yield QRectF(r.left(), r.top() + index * spacing, r.width(), spacing)
-
-    def _row_at(self, y: float, channels: list[int]) -> int | None:
-        return next((index for index, row in enumerate(self._rows(channels, self.plot_rect()))
-                     if row.top() <= y < row.bottom()), None)
-
     def plot_rect(self) -> QRectF:
         return QRectF(GUTTER, 23, max(1, self.width() - GUTTER - 12), self.viewer.signal_height())
-
-    def _time(self, x: float) -> float:
-        r = self.plot_rect()
-        frac = min(max((x - r.left()) / r.width(), 0.0), 1.0)
-        return self.viewer.start + frac * self.viewer.span
-
-    def _x(self, time: float) -> float:
-        r = self.plot_rect()
-        return r.left() + (time - self.viewer.start) * r.width() / self.viewer.span
 
     def _request_window(self, channels: list[int], pixels: int, trace_masks: tuple[EventLane, ...]) -> None:
         view = self.viewer
@@ -280,28 +247,6 @@ class SignalCanvas(QWidget):
                   "On · reduced padding for a short epoch" if short_epoch else "")
         return _SignalWindow((first + ix) / recording.rate, low, high, peak, masked), detail
 
-    @staticmethod
-    def _summarize(window, ix, representative):
-        low = np.minimum.reduceat(window, ix, axis=0).astype(np.float32)
-        high = np.maximum.reduceat(window, ix, axis=0).astype(np.float32)
-        representative = representative.astype(np.float32, copy=False)
-        present = np.isfinite(representative)
-        if representative.size and present.all():
-            baseline = np.median(representative, axis=0)
-            peak = np.percentile(np.abs(representative - baseline), 98, axis=0)
-        else:
-            columns = present.any(axis=0)
-            baseline = np.zeros(window.shape[1], dtype=np.float32)
-            peak = np.ones(window.shape[1], dtype=np.float32)
-            if columns.any():
-                valid = np.where(present[:, columns], representative[:, columns], np.nan)
-                baseline[columns] = np.nanmedian(valid, axis=0)
-                peak[columns] = np.nanpercentile(np.abs(valid - baseline[columns]), 98, axis=0)
-        peak[peak == 0] = 1
-        low -= baseline
-        high -= baseline
-        return low, high, peak
-
     def _draw_signals(self, p: QPainter, r: QRectF, channels: list[int], artifact_lanes=()) -> None:
         view = self.viewer
         bad_channels = view.bad_channels
@@ -341,7 +286,7 @@ class SignalCanvas(QWidget):
                 if channel in bad_channels:
                     colors[row] = indices[row, :, None]
                 else:
-                    colors[row] = _bitmap_palette(view.channel_palettes.get(channel, view.color_map.currentText()))[indices[row]]
+                    colors[row] = _bitmap_palette(view.channel_palettes.get(channel, view.default_palette))[indices[row]]
             colors = np.ascontiguousarray(colors)
             bitmap = QImage(colors.data, colors.shape[1], colors.shape[0], colors.strides[0],
                             QImage.Format.Format_RGB888)
@@ -350,8 +295,7 @@ class SignalCanvas(QWidget):
         else:
             for lane in artifact_lanes:
                 self._draw_artifact_rows(p, r, channels, lane)
-            # QDataStream encodes a polygon as a count and double-precision
-            # QPointF coordinates. Build it in bulk instead of appending Qt points.
+
             boundaries = np.asarray(view.recording.signal_boundaries()) / view.recording.rate
             boundary_times = boundaries[(data.times[0] < boundaries) & (boundaries <= data.times[-1])]
             p.save()
@@ -364,12 +308,8 @@ class SignalCanvas(QWidget):
             for index, (row, channel) in enumerate(zip(rows, channels, strict=True)):
                 times, low, high, peak = data.trace(index)
                 xs = r.left() + (times - view.start) * r.width() / view.span
-                vertices = np.empty((2 * len(xs), 2), dtype=">f8")
-                vertices[:, 0] = np.repeat(xs, 2)
                 baseline = row.center().y()
                 gain = DEFAULT_SPACING * 0.35 * scale / peak
-                vertices[0::2, 1] = baseline - high * gain
-                vertices[1::2, 1] = baseline - low * gain
                 breaks = np.zeros(len(xs), dtype=bool)
                 breaks[np.searchsorted(times, boundary_times)] = True
                 for scope, bounds in self.cache_key[-2]:
@@ -378,21 +318,9 @@ class SignalCanvas(QWidget):
                         seams = [lo / view.recording.rate for lo, hi in bounds
                                  if lo == hi and times[0] < lo / view.recording.rate <= times[-1]]
                         breaks[np.searchsorted(times, seams)] = True
-                valid = np.isfinite(low) & np.isfinite(high)
-                starts = np.flatnonzero(valid & (breaks | ~np.r_[False, valid[:-1]]))
-                ends = np.flatnonzero(valid & (np.r_[breaks[1:], True] | ~np.r_[valid[1:], False])) + 1
                 selected = channel in view.selected
                 p.setPen(QPen(QColor(view.channel_color(channel)), 1.6 if selected else 1.0))
-                for start, stop in zip(starts, ends, strict=True):
-                    points = vertices[2 * start:2 * stop]
-                    encoded = QByteArray(len(points).to_bytes(4, "big") + points.tobytes())
-                    stream = QDataStream(encoded)
-                    polygon = QPolygonF()
-                    stream >> polygon
-                    if len(points) == 2 and points[0, 1] == points[1, 1]:
-                        p.drawPoint(QPointF(*points[0]))
-                        continue
-                    p.drawPolyline(polygon)
+                self._draw_trace(p, xs, low, high, baseline, gain, breaks)
             p.restore()
 
     def paintEvent(self, _event) -> None:  # noqa: N802
@@ -451,16 +379,7 @@ class SignalCanvas(QWidget):
                 for row, channel in zip(self._rows(channels, r), channels, strict=True):
                     if channel in lane.artifact_channels:
                         p.drawLine(QPointF(x, row.top()), QPointF(x, row.bottom()))
-        if self.drag is not None and self.drag_end is not None:
-            area, _, _ = self._drag_area(self.drag, self.drag_end)
-            if area is not None:
-                p.fillRect(area, _rgba(SELECTION_EDGE, 35))
-                p.setPen(QPen(_rgba(SELECTION_EDGE, 190), 1))
-                p.setBrush(Qt.BrushStyle.NoBrush)
-                p.drawRect(area)
-        if self.cursor is not None and r.contains(self.cursor):
-            p.setPen(QPen(_rgba(TEXT, 155), 1, Qt.PenStyle.DotLine))
-            p.drawLine(QPointF(self.cursor.x(), r.top()), QPointF(self.cursor.x(), r.bottom()))
+        self._draw_cursor(p, r)
         p.restore()
         for row, (_, lane) in enumerate(enabled):
             top = lanes_top + row * 19
@@ -484,18 +403,6 @@ class SignalCanvas(QWidget):
         p.drawLine(QPointF(r.left(), bottom), QPointF(r.right(), bottom))
         self._draw_time_axis(p, r, bottom, above=False)
         self._draw_time_axis(p, r, r.top(), above=True)
-
-    def _draw_time_axis(self, painter, rect, y, *, above):
-        view = self.viewer
-        painter.setPen(QColor(MUTED))
-        for index in range(5):
-            fraction = index / 4
-            x = rect.left() + fraction * rect.width()
-            painter.drawLine(QPointF(x, y), QPointF(x, y + (-5 if above else 5)))
-            label = f"{view.start + fraction * view.span:.3f} s"
-            width = painter.fontMetrics().horizontalAdvance(label)
-            label_x = min(max(x - width / 2, rect.left()), rect.right() - width)
-            painter.drawText(QPointF(label_x, y + (-8 if above else 20)), label)
 
     def _draw_lane_marks(self, p: QPainter, lane, y: float, height: float, *, overlay=False) -> None:
         view = self.viewer
@@ -542,16 +449,6 @@ class SignalCanvas(QWidget):
         enabled = self.viewer.enabled_lanes()
         return enabled[row][0] if 0 <= row < len(enabled) else None
 
-    def _drag_area(self, start: QPointF, stop: QPointF) -> tuple[QRectF | None, bool, bool]:
-        r = self.plot_rect()
-        horizontal = abs(stop.x() - start.x()) >= 6
-        vertical = abs(stop.y() - start.y()) >= 6
-        if not r.contains(start) or not (horizontal or vertical):
-            return None, False, False
-        left, right = sorted((start.x(), max(r.left(), min(r.right(), stop.x())))) if horizontal else (r.left(), r.right())
-        top, bottom = sorted((start.y(), max(r.top(), min(r.bottom(), stop.y())))) if vertical else (r.top(), r.bottom())
-        return QRectF(left, top, right - left, bottom - top), horizontal, vertical
-
     def mouseReleaseEvent(self, event) -> None:  # noqa: N802
         if event.button() == Qt.MouseButton.RightButton and 0 <= event.position().x() < GUTTER:
             channels = self.viewer.display_channels()
@@ -571,18 +468,7 @@ class SignalCanvas(QWidget):
         start, self.drag = self.drag, None
         self.drag_end = None
         stop = event.position()
-        area, horizontal, vertical = self._drag_area(start, stop)
-        if area is not None:
-            r = self.plot_rect()
-            channels = self.viewer.display_channels()
-            if vertical:
-                selected_rows = {ch for row, ch in zip(self._rows(channels, r), channels, strict=True)
-                                 if row.top() < area.bottom() and area.top() < row.bottom()}
-            else:
-                selected_rows = None
-            times = (self._time(area.left()), self._time(area.right())) if horizontal else None
-            self.viewer.zoom_waveform_selection(times, selected_rows)
-        else:
+        if not self._zoom_drag(start, stop):
             channels = self.viewer.display_channels()
             row = self._row_at(start.y(), channels)
             if row is not None:
@@ -606,24 +492,6 @@ class SignalCanvas(QWidget):
             previous = self.viewer.selection_before_double_click(self, event)
             self.viewer.reset_zoom(self._time(event.position().x()))
             self.viewer.restore_canvas_selection(previous)
-
-    def leaveEvent(self, _event) -> None:  # noqa: N802
-        self.cursor = None
-        self.viewer.update_cursor_time()
-        self.update()
-
-    def wheelEvent(self, event) -> None:  # noqa: N802
-        steps = event.angleDelta().y() / 120
-        if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
-            self.viewer.zoom_time(1.25 ** steps, self._time(event.position().x()))
-        elif event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
-            self.viewer.scale_spacing(1.1 ** steps)
-        elif steps:
-            self.viewer.channel_scroll.setValue(self.viewer.channel_scroll.value() - int(np.sign(steps)) * 3)
-        event.accept()
-
-    def resizeEvent(self, _event) -> None:  # noqa: N802
-        self.viewer.update_channel_scroll()
 
 
 def _channel_number_font(base: QFont) -> QFont:
@@ -1268,7 +1136,7 @@ class LfpViewer(QWidget):
         self.trace_colors: dict[int, str] = {}
         self.channel_palettes: dict[int, str] = {}
         self.palette_overrides: dict[tuple[str, object], str] = {}
-        self._palette_keys: list[object] = []
+        self.default_palette = "summer"
         self.bandpass_sos: np.ndarray | None = None
         self.bandpass_revision = 0
         self.bandpass_padding = self.bandpass_edge = 0
@@ -1383,28 +1251,7 @@ class LfpViewer(QWidget):
         self.view_style.setAccessibleName("Display mode")
         self.view_style.currentIndexChanged.connect(self._set_display)
         toolbar.addWidget(self.view_style)
-        toolbar.addWidget(QLabel("Scale"))
-        self.scale_control = QDoubleSpinBox()
-        self.scale_control.setDecimals(3)
-        self.scale_control.setRange(0.05, 20.0)
-        self.scale_control.setValue(1.0)
-        self.scale_control.setSingleStep(0.1)
-        self.scale_control.setAccessibleName("Trace scale multiplier")
-        self.scale_control.setToolTip("Trace gain. Waveforms may overlap at higher gain or tighter spacing.")
-        self.scale_control.setKeyboardTracking(False)
-        self.scale_control.valueChanged.connect(self._set_gain_scale)
-        toolbar.addWidget(self.scale_control)
-        toolbar.addWidget(QLabel("Spacing"))
-        self.spacing_control = QDoubleSpinBox()
-        self.spacing_control.setDecimals(4)
-        self.spacing_control.setRange(0.0001, MAX_SPACING_RATIO)
-        self.spacing_control.setSingleStep(0.1)
-        self.spacing_control.setValue(1.0)
-        self.spacing_control.setSuffix("×")
-        self.spacing_control.setAccessibleName("Channel spacing multiplier")
-        self.spacing_control.setToolTip("Channel center spacing. 1× is 10 pixels.")
-        self.spacing_control.valueChanged.connect(self._set_spacing_ratio)
-        toolbar.addWidget(self.spacing_control)
+        add_trace_controls(self, toolbar)
         toolbar.addStretch(1)
         toolbar.addWidget(self.controls_button)
         layout.addLayout(toolbar)
@@ -1412,15 +1259,7 @@ class LfpViewer(QWidget):
     def _build_time_controls(self, layout: QVBoxLayout) -> None:
         time_row = QHBoxLayout()
         time_row.setSpacing(6)
-        self.start_control = QDoubleSpinBox()
-        self.span_control = QDoubleSpinBox()
-        for name, box in (("Start", self.start_control), ("Duration", self.span_control)):
-            box.setDecimals(6)
-            box.setSuffix(" s")
-            box.setKeyboardTracking(False)
-            box.setAccessibleName(f"Window {name.lower()} in seconds")
-            time_row.addWidget(QLabel(name))
-            time_row.addWidget(box)
+        add_time_controls(self, time_row)
         self.start_control.setRange(0, self.recording.duration)
         self.span_control.setRange(min(self.max_span, 1 / self.recording.rate), self.max_span)
         self.start_control.valueChanged.connect(lambda start: self.set_range(start, self.span))
@@ -1679,41 +1518,20 @@ class LfpViewer(QWidget):
 
         palette_form = QFormLayout()
         palette_form.setSpacing(4)
-        self.color_map = QComboBox()
-        self.color_map.addItems(PALETTES)
-        self.color_map.setCurrentText("summer")
-        self.color_map.setAccessibleName("Waveform color map")
-        self.color_map.setToolTip("Palette for traces, contact dots, and bitmap amplitudes.")
-        self.color_map.currentTextChanged.connect(self._refresh_colors)
-        palette_form.addRow("Color map", self.color_map)
         self.color_mode = QComboBox()
         self.color_mode.addItems(["all", "per group", "per region", "per probe", "per shank"])
         self.color_mode.setAccessibleName("Waveform color mode")
         self.color_mode.currentTextChanged.connect(self._color_mode_changed)
-        palette_form.addRow("Color mode", self.color_mode)
+        mode_label = QLabel("Color mode")
+        mode_label.setFixedWidth(106)
+        palette_form.addRow(mode_label, self.color_mode)
         color_layout.addLayout(palette_form)
-        self.partition_palette_row = QWidget()
-        partition_layout = QHBoxLayout(self.partition_palette_row)
-        partition_layout.setContentsMargins(0, 0, 0, 0)
-        self.color_partition = QComboBox()
-        self.color_partition.setAccessibleName("Channel color partition")
-        self.color_partition.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
-        self.color_partition.setMinimumContentsLength(8)
-        self.color_partition.currentIndexChanged.connect(self._sync_partition_palette)
-        self.partition_color_map = QComboBox()
-        self.partition_color_map.addItem("Use color map", None)
-        for name in PALETTES:
-            self.partition_color_map.addItem(name, name)
-        self.partition_color_map.setAccessibleName("Palette for selected channel partition")
-        self.partition_color_map.currentIndexChanged.connect(self._partition_palette_changed)
-        partition_layout.addWidget(self.color_partition, 1)
-        partition_layout.addWidget(self.partition_color_map, 1)
-        color_layout.addWidget(self.partition_palette_row)
-        # Keep the QWidgetAction's size stable while its menu is open. Qt can
-        # otherwise compress the original rows when the partition row appears.
-        for combo in (self.color_map, self.color_mode, self.color_partition, self.partition_color_map):
-            combo.setMinimumHeight(max(28, combo.sizeHint().height()))
-        colors_panel.setMinimumSize(colors_panel.sizeHint())
+        self.palette_scroll = QScrollArea()
+        self.palette_scroll.setWidgetResizable(True)
+        self.palette_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.palette_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.palette_scroll.setFixedWidth(302)
+        color_layout.addWidget(self.palette_scroll)
         return panel
 
     def _build_tags_panel(self) -> QWidget:
@@ -1774,21 +1592,9 @@ class LfpViewer(QWidget):
         return {channel for channel in self.selected if self.channel_in_view(channel)}
 
     def _bind_shortcuts(self) -> None:
-        self._shortcuts = []
-        for key, action in (
-            ("Left", lambda: self.navigate(-1)), ("Right", lambda: self.navigate(1)),
-            ("Up", lambda: self._step_channel(-1)),
-            ("Down", lambda: self._step_channel(1)),
-            ("Ctrl+End", lambda: self.set_range(self.recording.duration - self.span, self.span)),
-            ("Ctrl+I", lambda: self.scale_gain(1.25)), ("Ctrl+D", lambda: self.scale_gain(1 / 1.25)),
-            ("Ctrl+[", lambda: self.scale_spacing(1 / 1.15)), ("Ctrl+]", lambda: self.scale_spacing(1.15)),
-            ("Ctrl+S", self.save_screenshot),
-        ):
-            shortcut = QShortcut(QKeySequence(key), self)
-            shortcut.setContext(Qt.ShortcutContext.WindowShortcut)
-            shortcut.setEnabled(False)
-            shortcut.activated.connect(action)
-            self._shortcuts.append(shortcut)
+        self._shortcuts = waveform_shortcuts(
+            self, self, lambda: self.set_range(self.recording.duration - self.span, self.span)
+        )
 
     def _step_channel(self, direction: int) -> None:
         channels = self.available_channels()
@@ -1838,8 +1644,6 @@ class LfpViewer(QWidget):
         self.selected.intersection_update(self.available_channels())
         self.channel_groups.update_groups()
         self.probe.update_geometry()
-        if self.color_mode.currentText() in {"per probe", "per shank"}:
-            self._color_mode_changed()
         self.refresh_state()
         self.channel_scroll.setValue(0)
 
@@ -2302,59 +2106,86 @@ class LfpViewer(QWidget):
 
     def _color_mode_changed(self, *_args) -> None:
         mode = self.color_mode.currentText()
-        previous_index = self.color_partition.currentIndex()
-        previous_key = self._palette_keys[previous_index] if previous_index >= 0 else None
-        self._palette_keys = list(self._color_partitions())
-        if mode == "per probe" and self.active_probe is not None:
-            self._palette_keys = [self.active_probe]
-        elif mode == "per shank" and self.active_probe is not None:
-            self._palette_keys = [key for key in self._palette_keys if key is not None and key[0] == self.active_probe]
         self._palette_regions = tuple(self.recording.regions.items())
-        with QSignalBlocker(self.color_partition):
-            self.color_partition.clear()
-            if mode != "all":
-                for key in self._palette_keys:
-                    if mode in {"per group", "per shank"}:
-                        name = self.group_name(key) if key is not None else "Unassigned shank"
-                    elif mode == "per probe":
-                        name = f"Probe {key}" if key is not None else "Unassigned probe"
-                    else:
-                        name = str(key)
-                    self.color_partition.addItem(name)
-                if previous_index >= 0 and previous_key in self._palette_keys:
-                    self.color_partition.setCurrentIndex(self._palette_keys.index(previous_key))
-        self.color_partition.setEnabled(len(self._palette_keys) > 1)
-        self.partition_palette_row.setEnabled(mode != "all")
-        self._sync_partition_palette()
+        # Editing a palette is independent of the probe filter in the waveform view.
+        rows = QFrame()
+        rows.setObjectName("inspectorPanel")
+        form = QFormLayout(rows)
+        form.setContentsMargins(0, 0, 4, 0)
+        form.setSpacing(4)
+        form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+        for key in self._color_partitions():
+            target = None if mode == "all" else (mode, key)
+            if mode == "all":
+                name = "All channels"
+            elif mode in {"per group", "per shank"}:
+                name = self.group_name(key) if key is not None else "Unassigned shank"
+            elif mode == "per probe":
+                name = f"Probe {key}" if key is not None else "Unassigned probe"
+            else:
+                name = str(key)
+            label = QLabel()
+            label.setTextFormat(Qt.TextFormat.PlainText)
+            label.setText(name)
+            label.setToolTip(name)
+            label.setFixedWidth(106)
+            label.setWordWrap(True)
+            combo = QComboBox()
+            combo.setAccessibleName(f"{name} palette")
+            combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+            combo.setMinimumHeight(30)
+            for palette in PALETTES:
+                combo.addItem(palette, palette)
+            current = self.default_palette
+            if target is None:
+                combo.setToolTip("Applies to every channel without an individual palette.")
+            elif target in self.palette_overrides:
+                current = self.palette_overrides[target]
+                combo.addItem("Match all", None)
+            combo.setCurrentText(current)
+            combo.currentIndexChanged.connect(
+                lambda _index, scope=target, selector=combo: self._set_palette(scope, selector)
+            )
+            form.addRow(label, combo)
+        menu = self.colors_button.menu()
+        panel = self.palette_scroll.parentWidget()
+        self.palette_scroll.setWidget(rows)
+        rows.setAutoFillBackground(False)
+        rows.ensurePolished()
+        screen = self.colors_button.screen().availableGeometry()
+        self.palette_scroll.setFixedHeight(min(500, max(120, screen.height() - 160), rows.sizeHint().height() + 2))
+        # QWidgetAction caches the height of its first layout while the popup is open.
+        # Resize the panel and its menu together, preserving the platform menu margins.
+        if menu.isVisible() or menu.minimumWidth() > 0:
+            panel.layout().invalidate()
+            panel.setFixedSize(panel.sizeHint())
+            margins = menu.sizeHint() - menu.actionGeometry(menu.actions()[0]).size()
+            menu.setFixedSize(panel.size() + margins)
+        if menu.isVisible():
+            menu.move(menu.x(), max(screen.top(), min(menu.y(), screen.bottom() + 1 - menu.height())))
         self._refresh_colors()
 
-    def _sync_partition_palette(self, *_args) -> None:
-        index = self.color_partition.currentIndex()
-        name = None
-        if index >= 0:
-            name = self.palette_overrides.get((self.color_mode.currentText(), self._palette_keys[index]))
-        with QSignalBlocker(self.partition_color_map):
-            self.partition_color_map.setCurrentIndex(self.partition_color_map.findData(name))
-
-    def _partition_palette_changed(self, _index: int) -> None:
-        partition_index = self.color_partition.currentIndex()
-        if partition_index < 0:
-            return
-        key = self.color_mode.currentText(), self._palette_keys[partition_index]
-        palette = self.partition_color_map.currentData()
-        if palette is None:
-            self.palette_overrides.pop(key, None)
+    def _set_palette(self, target: tuple[str, object] | None, selector: QComboBox) -> None:
+        palette = selector.currentData()
+        if target is None:
+            self.default_palette = palette
+        elif palette is None:
+            self.palette_overrides.pop(target, None)
+            with QSignalBlocker(selector):
+                selector.removeItem(selector.currentIndex())
+                selector.setCurrentText(self.default_palette)
         else:
-            self.palette_overrides[key] = palette
+            if target not in self.palette_overrides:
+                selector.addItem("Match all", None)
+            self.palette_overrides[target] = palette
         self._refresh_colors()
 
     def _refresh_colors(self, *_args) -> None:
         mode = self.color_mode.currentText()
-        base = self.color_map.currentText()
         self.trace_colors = {}
         self.channel_palettes = {}
         for key, channels in self._color_partitions().items():
-            name = self.palette_overrides.get((mode, key), base)
+            name = self.palette_overrides.get((mode, key), self.default_palette)
             colors = palette_colors(name, len(channels))
             self.trace_colors.update(zip(channels, colors, strict=True))
             self.channel_palettes.update(dict.fromkeys(channels, name))
@@ -2744,27 +2575,7 @@ class LfpViewer(QWidget):
                                         self.canvas.cache_key != self.canvas._requested_window):
             QMessageBox.information(self, "Save screenshot", "Wait for the current waveform to finish loading.")
             return
-        filename, _ = QFileDialog.getSaveFileName(
-            self, "Save Signal Viewer screenshot", str(Path.home() / f"{self.recording.basename}.signal.png"),
-            "PNG image (*.png)", options=QFileDialog.Option.DontConfirmOverwrite,
-        )
-        if not filename:
-            return
-        path = Path(filename)
-        if not path.suffix:
-            path = path.with_suffix(".png")
-        if path.suffix.lower() != ".png" or ":" in path.name:
-            QMessageBox.warning(self, "Save screenshot", "Choose a filename ending in .png.")
-            return
-        image = QBuffer()
-        if not image.open(QIODevice.OpenModeFlag.WriteOnly) or not self.window().grab().save(image, "PNG"):
-            QMessageBox.warning(self, "Save screenshot", "Could not encode the PNG image.")
-            return
-        try:
-            with path.open("xb") as handle:
-                handle.write(bytes(image.data()))
-        except OSError as exc:
-            QMessageBox.warning(self, "Save screenshot", str(exc))
+        save_waveform_png(self, "Save Signal Viewer screenshot", f"{self.recording.basename}.signal.png")
 
     def release(self) -> None:
         watched_paths = self._artifact_watcher.directories() + self._artifact_watcher.files()

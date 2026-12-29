@@ -27,7 +27,20 @@ from src.execution.models import (
 from src.execution.store import RunStore, atomic_write_bytes, atomic_write_json
 
 
-RunMode = Literal["all", "preprocess", "postprocess", "noise_label"]
+RunMode = Literal["all", "preprocess", "postprocess", "noise_label", "sorting",
+                  "sorting_postprocess", "preprocess_postprocess"]
+
+
+def spike_run_mode(preprocess: bool, sorting: bool, postprocess: bool) -> RunMode | None:
+    # The legacy "preprocess" route includes sorting only when run_sorter is set.
+    if preprocess:
+        if postprocess:
+            return "all" if sorting else "preprocess_postprocess"
+        return "preprocess"
+    if sorting:
+        return "sorting_postprocess" if postprocess else "sorting"
+    return "postprocess" if postprocess else None
+
 
 NOTEBOOK_NOISE_THRESHOLDS = {
     "isi_violations_ratio_gt": 5.0,
@@ -308,6 +321,13 @@ def resolve_existing_session_settings(settings: "PipelineGuiSettings") -> bool:
         settings.existing_session_dir = ""
         settings.source_basepath = ""
         return False
+    from ..behavior_output import shared_path
+
+    if shared_path(selected):
+        # A processed Basepath on Storage is an input, never a Run destination.
+        settings.existing_session_dir = ""
+        settings.source_basepath = ""
+        return False
     settings.existing_session_dir = str(selected.resolve())
     source = _source_from_existing_session(selected)
     if source == selected.resolve():
@@ -410,6 +430,7 @@ class PreprocessGuiSettings:
     preprocess_worker_count: int = field(default_factory=default_worker_count)
     sorter_worker_count: int = field(default_factory=default_worker_count)
     save_concatenated_dat: bool = True
+    export_intermediate_dat: bool = True
     overwrite: bool = False
 
 
@@ -445,6 +466,10 @@ class PostprocessGuiSettings:
 @dataclass
 class BehaviorGuiSettings:
     enabled: bool = False
+    tracking: bool = True
+    imu: bool = False
+    fusion: bool = False
+    lab_camera: bool = False
     primary_coords: int = 2
     primary_point: str = ""
     likelihood: float = 0.0
@@ -454,7 +479,6 @@ class BehaviorGuiSettings:
     interpolate_gap_sec: float = 0.0
     fallback_video_fps: float = 40.0
     clean_tracker_jumps: bool = True
-    dlc_batch_path: str = ""
     overwrite: bool = False
     camera_adc_channel: int = 0
     camera_sync_selection: str = "auto"
@@ -684,11 +708,9 @@ class PipelineGuiSettings:
         if output_dir is None:
             return (basepath / "chanMap.mat") if basepath is not None else None
 
-        if basepath is not None:
-            basepath_chanmap = basepath / "chanMap.mat"
-            if basepath_chanmap.exists():
-                return basepath_chanmap
-        return output_dir / "chanMap.mat"
+        from ..products import existing_product
+
+        return existing_product(output_dir, basepath, "chanMap.mat") or output_dir / "chanMap.mat"
 
     def resolved_xml_path(self) -> Path | None:
         explicit = _path_or_none(self.xml_path)
@@ -726,6 +748,7 @@ class PipelineGuiSettings:
             subsession_order_is_default=not self.multi_day_enabled and self.subsession_order_is_default,
             save_raw=p.save_raw,
             save_concatenated_dat=p.save_concatenated_dat,
+            export_intermediate_dat=p.export_intermediate_dat,
             analog_inputs=p.analog_inputs,
             camera_adc_channel=self.behavior.camera_adc_channel or None,
             camera_sync_auto=self.behavior.camera_sync_selection == "auto",
@@ -821,6 +844,7 @@ class PipelineGuiSettings:
                     break
 
         return PostprocessConfig(
+            local_output_root=local_output_dir,
             sorting_phy_folder=sorting_phy_folder,
             sorting_search_root=sorting_search_root,
             dat_path=dat_path,
@@ -1298,6 +1322,13 @@ def _legacy_session_resume(session_dir: Path) -> LocalSessionResume | None:
     return LocalSessionResume(settings, None, metadata_source)
 
 
+def has_behavior_products(folder: Path) -> bool:
+    return any((folder / name).is_file() for name in (
+        f"{folder.name}.MergePoints.events.mat", f"{folder.name}.animal.behavior.mat",
+        f"{folder.name}.IMU.timeseries.mat", "digitalIn.events.mat",
+    ))
+
+
 def load_local_session_resume(session_dir: Path) -> LocalSessionResume:
     """Load saved settings from a persistent or legacy local session output."""
     session_dir = Path(session_dir).expanduser().resolve()
@@ -1395,6 +1426,12 @@ def load_local_session_resume(session_dir: Path) -> LocalSessionResume:
     except Exception as exc:
         raise ValueError(f"Cannot recover legacy session settings from {session_dir}: {exc}") from exc
 
+    if has_behavior_products(session_dir):
+        raise FileNotFoundError(
+            "This folder contains session data but no Ephys run to resume.\n"
+            f"Choose the original {session_dir.name} recording as Basepath and set Local work to "
+            f"{session_dir.parent}. Open Behavior to load available results."
+        )
     raise FileNotFoundError(
         "The selected folder has neither .pipeline-active-run.json nor preprocess_run.yaml: "
         f"{session_dir}. No config/pipeline_gui.json or legacy preprocessSession "

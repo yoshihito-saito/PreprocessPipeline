@@ -1,6 +1,7 @@
 """Ownership and inventory checks shared by GUI and Python copies."""
 from __future__ import annotations
 
+from dataclasses import dataclass
 import hashlib
 import json
 import os
@@ -17,6 +18,314 @@ BACKUPS = ".preprocess-output-backups"
 BACKUP_INDEX = ".archived-files.json"
 MANIFEST = "preprocessSession_manifest.json"
 RUN = "preprocess_run.yaml"
+
+
+COPY_RECORD = ".preprocess-copy.json"
+
+
+def _behavior_keys(name):
+    return {f"{name}.animal.behavior.mat": "behavior", f"{name}.IMU.timeseries.mat": "IMU"}
+
+
+def _candidate_paths(root, name, scope):
+    """Enumerate named products, never arbitrary session children or raw epoch trees."""
+    if not name or Path(name).name != name or name in {".", ".."}:
+        raise ValueError("Invalid session name for copy")
+    if scope in {"Behavior", "All"}:
+        for filename in _behavior_keys(name):
+            yield root / filename
+    if scope not in {"Ephys", "All"}:
+        return
+    from src.execution.session import preprocess_products
+
+    for path in preprocess_products(root, name):
+        if (path.name.lower().endswith("digitalin.events.mat")
+                and path.name not in ("digitalIn.events.mat", f"{name}.DigitalIn.events.mat")):
+            continue
+        if path.name.endswith(".dat.layout.json") and path.name not in (
+            "analogin.dat.layout.json", "digitalin.dat.layout.json",
+        ):
+            continue
+        if path.suffix.lower() != ".rhd":
+            yield path
+    for filename in (RUN, "preprocess.log", "preprocessSession.log", "preprocessSession_params.mat",
+                     "sorter_partition_manifest.json", "multi_day_manifest.json", "multi_day_selected_subepochs.csv",
+                     f"{name}.lfp-viewer.session.mat"):
+        yield root / filename
+    from .gui.lfp_detection import TARGETS, event_path
+    for target in TARGETS:
+        yield event_path(root, name, target)
+    config = root / "config"
+    reject_links(config)
+    if config.is_dir():
+        yield config / "pipeline_gui.json"
+        yield from config.glob("*_config.yaml")
+    if root.is_dir():
+        for child in root.iterdir():
+            if (child.name.startswith(("Kilosort_", "Kilosort2_5_", "Kilosort2.5_", "Kilosort4_"))
+                    or child.name.endswith("_spi")) and ".preserved-" not in child.name:
+                reject_links(child)
+                if child.is_dir() and (child / "spike_times.npy").is_file():
+                    yield child
+
+
+def _product_stamp(path, version=None):
+    if not path.is_dir():
+        return list(fingerprint(path) if version is None else version[0])
+    # Editing a file inside an existing sorter directory need not change the
+    # directory mtime. Include child identities in the recorded version.
+    return hashlib.sha256(repr(version or _copy_stamp(path)).encode()).hexdigest()
+
+
+def _product_stamps(root, name, scope):
+    result = {}
+    for path in _candidate_paths(root, name, scope):
+        reject_links(path)
+        if path.exists():
+            result[path.relative_to(root).as_posix()] = _product_stamp(path)
+    return result
+
+
+def _read_changes(root, name):
+    path = root / COPY_RECORD
+    reject_links(path)
+    if not path.exists():
+        return None
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if (data.get("schema") != "preprocess-copy-1" or data.get("name") != name
+            or data.get("root") != str(root.resolve()) or path.stat().st_nlink != 1
+            or data.get("scope") not in {"Behavior", "Ephys"}):
+        raise ValueError(f"Unrecognized local transfer record: {path}")
+    return data
+
+
+@dataclass
+class OutputChanges:
+    root: Path
+    name: str
+    scope: str
+    before: dict
+    original: str = ""
+
+    @classmethod
+    def capture(cls, root, name, scope, original=None):
+        from .behavior_output import require_local
+        require_local(root)
+        reject_links(root)
+        _read_changes(root, name)
+        if original is not None:
+            require_separate_paths(root, original)
+        return cls(root, name, scope, _product_stamps(root, name, scope),
+                   str(original.resolve()) if original is not None else "")
+
+    def save(self, *, run_id=None, completed=None):
+        """Record only files produced by this operation. Do not scan Storage."""
+        from .io import atomic_write_json
+        from .behavior_output import require_local
+
+        if not self.root.is_dir():
+            return
+        require_local(self.root)
+        _read_changes(self.root, self.name)
+        data = dict(schema="preprocess-copy-1", root=str(self.root.resolve()),
+                    name=self.name, scope=self.scope, original=self.original)
+        if run_id:
+            prepared = {}
+            if completed:
+                after = _product_stamps(self.root, self.name, self.scope)
+                prepared = {rel: stamp for rel, stamp in after.items()
+                            if rel in completed and self.before.get(rel) != stamp}
+            data.update(run_id=run_id, before=self.before, prepared=prepared)
+        else:
+            after = _product_stamps(self.root, self.name, self.scope)
+            data["files"] = {rel: stamp for rel, stamp in after.items()
+                             if self.before.get(rel) != stamp and (completed is None or rel in completed)}
+        atomic_write_json(self.root / COPY_RECORD, data)
+
+
+def finish_output_changes(root, name, *, saved=None, run_id=None, stages=()):
+    """Freeze actual outputs at Run completion, before the session claim is released."""
+    from .io import atomic_write_json
+
+    data = _read_changes(root, name)
+    if not data and saved is not None:
+        # A detector-only run can create the local folder after the initial capture.
+        OutputChanges.capture(root, name, "Ephys").save(completed=set())
+        data = _read_changes(root, name)
+    if not data or data["scope"] != "Ephys":
+        return
+    if run_id:
+        if data.get("run_id") != run_id:
+            return
+        completed = {RUN, "preprocess.log"}
+        for summary in stages:
+            result = (summary or {}).get("result") or {}
+            if result.get("adopted"):
+                continue
+            outputs = result.get("outputs") or {}
+            paths = list(outputs.get("validated_paths") or [])
+            paths.extend(outputs.get("sorter_output_dirs") or [])
+            paths.extend(item["output_folder"] for item in outputs.get("postprocess_results") or [])
+            if outputs.get("sorter_partition_manifest_path"):
+                completed.add("sorter_partition_manifest.json")
+            for value in paths:
+                path = Path(value).resolve()
+                if path.is_relative_to(root.resolve()):
+                    completed.add(path.relative_to(root.resolve()).as_posix())
+        prepared = data.get("prepared") or {}
+        after = _product_stamps(root, name, "Ephys")
+        data["files"] = {
+            rel: stamp for rel, stamp in after.items()
+            if data["before"].get(rel) != stamp and (rel in completed or prepared.get(rel) == stamp)
+        }
+        for key in ("before", "run_id", "prepared"):
+            data.pop(key, None)
+        atomic_write_json(root / COPY_RECORD, data)
+    if saved is not None:
+        if data.get("run_id"):
+            raise ValueError("The preceding Run has no verified copy record. Review results manually.")
+        from .behavior_output import require_local
+        require_local(root)
+        if saved.parent.resolve() != root.resolve() or saved not in set(_candidate_paths(root, name, "Ephys")):
+            raise ValueError("Unexpected event output")
+        data["files"][saved.name] = list(fingerprint(saved))
+        atomic_write_json(root / COPY_RECORD, data)
+
+
+@dataclass(frozen=True)
+class CopyItem:
+    source: Path
+    target: Path
+    action: str
+    note: str = ""
+    source_stamp: tuple = ()
+    target_stamp: tuple = ()
+    size: int = 0
+
+    @property
+    def eligible(self):
+        return self.action in {"New", "Replace"}
+
+
+def _copy_stamp(path):
+    identity = fingerprint(path)
+    if path.is_dir():
+        return identity, tuple((p.relative_to(path), s) for p, s in sorted(inventory(path).items()))
+    if path.stat().st_nlink != 1:
+        raise ValueError(f"Hard-linked file is protected: {path}")
+    return identity, ()
+
+
+def _check_analysis_mat(path, name):
+    key = _behavior_keys(name).get(path.name)
+    if key:
+        from .behavior_output import check_saved_product
+        check_saved_product(path, key)
+        return True
+    if path.name.endswith(".events.mat"):
+        from .gui.lfp_detection import TARGETS, event_path
+        from .io import validate_mat_output
+        for target, (_, field, *_) in TARGETS.items():
+            if path == event_path(path.parent, name, target):
+                product = validate_mat_output(path, field)[field]
+                if not isinstance(product, dict) or not product.get("detectorinfo", {}).get("preprocessPipeline"):
+                    raise ValueError(f"Unverified event producer: {path}")
+                return True
+    return False
+
+
+def _preserve_storage_file(path, name):
+    # Session annotations and reviewed detections can retain their original
+    # producer marker after manual editing. It cannot authorize replacement.
+    if path.name.lower().endswith(".events.mat"):
+        from .gui.lfp_detection import TARGETS, event_path
+        if any(path == event_path(path.parent, name, target) for target in TARGETS):
+            return True
+    return (path.suffix.lower() in {".dat", ".lfp", ".xml", ".rhd", ".bin"}
+            or path.name.lower() == "chanmap.mat"
+            or path.name.lower().endswith(".session.mat"))
+
+
+def review_copy(root, destination, name, original, *, overwrite, include_dat, manual=False):
+    """Freeze candidate paths and versions before asking for confirmation."""
+    from .behavior_output import require_local
+
+    require_local(root)
+    reject_links(root)
+    reject_links(destination)
+    require_separate_paths(root, destination)
+    if original is not None:
+        require_separate_paths(root, original)
+        if original.resolve() != destination.resolve():
+            require_separate_paths(destination, original)
+    if not root.is_dir():
+        raise ValueError("Select the Local work session with the results to copy.")
+    data = None if manual else _read_changes(root, name)
+    if data and data.get("original") and (original is None or Path(data["original"]) != original.resolve()):
+        raise ValueError("The latest local analysis belongs to a different Basepath. Check the selected session.")
+    scope = data["scope"] if data else "All"
+    recent = data.get("files", {}) if data else None
+    rows = []
+    for src in sorted(set(_candidate_paths(root, name, scope))):
+        rel = src.relative_to(root).as_posix()
+        if recent is not None and rel not in recent:
+            continue
+        dst = destination / rel
+        reject_links(src)
+        reject_links(dst)
+        if not src.exists() and recent is None:
+            continue
+        try:
+            version = _copy_stamp(src)
+            if recent is not None and _product_stamp(src, version) != recent[rel]:
+                raise ValueError("Changed since analysis. Review manually.")
+            if src.name == f"{name}.dat" and not include_dat:
+                raise ValueError("Copy basename.dat is off")
+            _check_analysis_mat(src, name)
+            size = sum(s[3] for _, s in version[1]) if src.is_dir() else version[0][3]
+            if not dst.exists():
+                rows.append(CopyItem(src, dst, "New", source_stamp=version, size=size))
+                continue
+            if src.is_dir() or not dst.is_file():
+                raise ValueError("Existing directory or curation retained")
+            if _preserve_storage_file(dst, name):
+                raise ValueError("Existing recording, metadata or potentially curated result retained")
+            old = _copy_stamp(dst)
+            if src.samefile(dst):
+                raise ValueError("Source and destination refer to the same file")
+            if old[0][3] == size and file_digest(src) == file_digest(dst):
+                rows.append(CopyItem(src, dst, "Unchanged", "Identical content"))
+                continue
+            if not overwrite:
+                rows.append(CopyItem(src, dst, "Skip", "Overwrite is off"))
+                continue
+            replacement_plan(root, destination, name, [dst], original, {})
+            rows.append(CopyItem(src, dst, "Replace", "", version, (old, file_digest(dst)), size))
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            rows.append(CopyItem(src, dst, "Protected", str(exc)))
+    return rows, recent is not None
+
+
+def verify_copy_items(root, destination, name, items, *, overwrite, include_dat):
+    allowed = set(_candidate_paths(root, name, "All"))
+    seen = set()
+    for item in items:
+        src, dst = item.source, item.target
+        if (not item.eligible or src not in allowed or dst != destination / src.relative_to(root)
+                or dst in seen or (item.action == "Replace" and not overwrite)
+                or (not include_dat and src.name == f"{name}.dat")):
+            raise ValueError(f"Unexpected transfer selection: {dst}")
+        seen.add(dst)
+        reject_links(dst)
+        if _copy_stamp(src) != item.source_stamp:
+            raise ValueError(f"Local result changed after preview: {src}")
+        if item.action == "Replace":
+            if _preserve_storage_file(dst, name):
+                raise ValueError(f"Protected storage file: {dst}")
+            if (_copy_stamp(dst), file_digest(dst)) != item.target_stamp:
+                raise ValueError(f"Storage changed after preview: {dst}")
+        elif dst.exists():
+            raise FileExistsError(f"Storage file appeared after preview: {dst}")
 
 
 def file_digest(path: Path) -> str:
@@ -403,13 +712,24 @@ def replacement_plan(root: Path, destination: Path, basename: str, conflicts: li
         if (not target.is_file() or not source.is_file() or target.stat().st_nlink != 1
                 or target.samefile(source)):
             raise FileExistsError(f"Cannot replace a directory or linked item: {target}")
-        known = target in products
+        if target.parent == destination and _check_analysis_mat(target, basename):
+            if not _check_analysis_mat(source, basename):
+                raise FileExistsError(f"Cannot verify local analysis output: {source}")
+            known = True
+        else:
+            known = target in products
+        if target.name in {"chanMap.mat", f"{basename}.xml"} or target.suffix.lower() == ".rhd":
+            known = False
         if target.parent == destination / "config":
             known = target.name == "pipeline_gui.json" or target.name.endswith("_config.yaml")
         if target.suffix.lower() == ".dat":
             # Only a digest computed by an earlier verified publication at this
             # destination can identify a replaceable binary. Epoch count cannot.
-            known = known and prior_dat.get(target.name) == file_digest(target)
+            raw_names = {"amplifier.dat", "continuous.dat", "neuropixels_ap.dat", "neuropixels_lf.dat"}
+            if any((destination / marker).exists() for marker in (*raw_names, "info.rhd", "structure.oebin")):
+                raw_names.update(("analogin.dat", "digitalin.dat", "time.dat", "supply.dat", "auxiliary.dat"))
+            known = (known and target.name.lower() not in raw_names
+                     and prior_dat.get(target.name) == file_digest(target))
         if not known:
             raise FileExistsError(f"Cannot verify an existing derived output: {target}")
         plan[target] = fingerprint(target)

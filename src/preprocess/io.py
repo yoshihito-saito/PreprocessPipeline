@@ -1974,6 +1974,7 @@ def discover_subsessions(
     subsession_order: list[str] | None = None,
     subsession_exclusions: list[str] | None = None,
     subsession_order_is_default: bool = False,
+    *, timeline_only: bool = False,
 ) -> list[Path]:
     ignore_folders = ignore_folders or []
 
@@ -2021,10 +2022,18 @@ def discover_subsessions(
 
     np_detected = any(not any(token.lower() in str(directory).lower() for token in ignore_folders) for directory in markers)
     if np_detected:
-        np_recordings, excluded = discover_wildx_np_recordings(basepath, ignore_folders, marker_directories=sorted(markers))
         if paths:
             raise ValueError("Mixing WILD-NP and other acquisition formats is unsupported")
-        paths = [r.ap_path for r in np_recordings]
+        if timeline_only and any((p / "first_sample_timestamps.json").is_file()
+                                 and not (p / "neuropixels_probes.txt").exists() for p in markers):
+            from .wildx_sync import ordered_ap_sources
+
+            paths = ordered_ap_sources(markers, ignore_folders)
+            excluded = []
+        else:
+            np_recordings, excluded = discover_wildx_np_recordings(
+                basepath, ignore_folders, marker_directories=sorted(markers))
+            paths = [r.ap_path for r in np_recordings]
         if not paths:
             raise ValueError(f"No usable WILD-NP AP epochs under {basepath}; exclusions: {excluded}")
 
@@ -2061,7 +2070,7 @@ def discover_subsessions(
         paths = [path for path in paths if path.resolve() not in excluded_paths]
         if not paths:
             raise ValueError("At least one subsession must be selected.")
-    if np_detected:
+    if np_detected and not timeline_only:
         session_recordings(paths)  # Explicit GUI order must also preserve chronology/contracts.
     return paths
 

@@ -27,7 +27,7 @@ from .io import (
     save_params_and_manifest,
 )
 from .intan_rhd import read_intan_rhd_header
-from .mergepoints import compute_mergepoints, save_mergepoints_events_mat
+from .mergepoints import catalog_mergepoints, save_mergepoints_events_mat
 from .recording import (
     apply_preprocessing,
     apply_artifact_group_mode,
@@ -51,7 +51,7 @@ from .sorter_runner import execute_sorting_job
 from .state_scoring import run_state_scoring
 from .wildx_np import (
     has_wildx_np_marker, session_recordings, prepare_session_metadata,
-    nominal_gain_to_uV, write_recorded_lfp, channel_map_data, epoch_metadata,
+    nominal_gain_to_uV, write_recorded_lfp, channel_map_data,
 )
 
 
@@ -657,7 +657,18 @@ def _load_highamp_intervals_by_group(
 
 def run_preprocess_session(
     config: PreprocessConfig, *, sorter_for_disk_check: str | None = None,
+    session_products_only: bool = False, refresh_metadata: bool = False,
 ) -> PreprocessResult:
+    if session_products_only:
+        # Independent session / LFP work never rewrites the spike run or its inventory.
+        if sorter_for_disk_check:
+            raise ValueError("A standalone session job cannot include sorting.")
+        config = replace(
+            config, save_concatenated_dat=False, save_raw=False, do_preprocess=False,
+            artifact_ttl_group_mode="none", artifact_highamp_group_mode="none",
+            sorter=None, save_manifest_json=False, export_intermediate_dat=False,
+        )
+    replace_metadata = config.overwrite and (not session_products_only or refresh_metadata)
     step_idx = 0
     total_steps = 17
 
@@ -689,7 +700,14 @@ def run_preprocess_session(
     from .segments import describe_segments, validate_dat_mode
     from .transfer import reusable_dat_files
 
-    validate_dat_mode(config, output_dir, basename, sorter_for_disk_check)
+    if session_products_only:
+        from .behavior_output import require_local
+        from .paths import require_separate_paths
+
+        require_local(output_dir)
+        require_separate_paths(output_dir, basepath)
+    else:
+        validate_dat_mode(config, output_dir, basename, sorter_for_disk_check)
     # Persistent workers carry their own inventory. Direct runs publish the
     # same evidence via the legacy manifest.
     reused_dat = reusable_dat_files(output_dir, basename, config.overwrite) if config.save_manifest_json else None
@@ -704,8 +722,8 @@ def run_preprocess_session(
     # NP receipts determine the actual stream width/rate before XML is read.
     np_recordings = session_recordings(subsession_paths) if has_wildx_np_marker(basepath) else []
     if np_recordings:
-        if config.analog_inputs or config.digital_inputs:
-            raise ValueError("WILDX NP mixed sensor/event streams require their own decoder; disable analog/digital export")
+        if config.analog_inputs:
+            raise ValueError("WILDX analog inputs require the dedicated IMU reader. Disable analog export.")
         if config.artifact_ttl_group_mode != "none" or config.artifact_highamp_group_mode != "none":
             raise ValueError("WILD-NP artifact interpolation requires a separate segment-aware adapter; disable artifact removal")
         if config.state_score:
@@ -714,7 +732,7 @@ def run_preprocess_session(
             raise ValueError("WILDX NP output currently requires INT16 storage")
         xml_path, np_chanmap = prepare_session_metadata(
             np_recordings, output_dir=output_dir, basename=basename,
-            reject_channels=config.reject_channels, overwrite=config.overwrite,
+            reject_channels=config.reject_channels, overwrite=replace_metadata,
             source_basepath=basepath, ignore_folders=config.ignore_folders, lfp_fs=config.lfp_fs,
             probe_assignments=config.probe_assignments)
         config = replace(config, xml_path=xml_path, chanmap_mat_path=np_chanmap,
@@ -729,14 +747,14 @@ def run_preprocess_session(
         output_dir,
         basename,
         explicit_xml_path=config.xml_path,
-        overwrite=config.overwrite,
+        overwrite=replace_metadata,
     )
     rhd_path = None if np_recordings else ensure_rhd(
         basepath,
         output_dir,
         basename,
         use_first_child_match=bool(config.rhd_use_first_child_match),
-        overwrite=config.overwrite,
+        overwrite=replace_metadata,
         subsession_paths=subsession_paths if config.subsession_order and not config.subsession_order_is_default else None,
     )
     xml_meta = load_xml_metadata(xml_path)
@@ -849,14 +867,7 @@ def run_preprocess_session(
     )
 
     _step("Build merge points")
-    merge_data = compute_mergepoints(
-        dat_paths=catalog.amplifier_paths,
-        n_channels=effective_n_channels,
-        dtype=config.dtype,
-        sampling_frequency=effective_sr,
-        foldernames=catalog.subsession_names,
-        sample_counts=catalog.sample_counts,
-    )
+    merge_data = catalog_mergepoints(catalog, effective_sr, dtype=config.dtype, np_recordings=np_recordings)
     ephys_channel_indices_by_subsession = getattr(catalog, "ephys_channel_indices_by_subsession", None)
     if not ephys_channel_indices_by_subsession:
         ephys_channel_indices_by_subsession = None
@@ -874,10 +885,8 @@ def run_preprocess_session(
     segments = None
     if not np_recordings and np.dtype(config.dtype) == np.dtype("<i2"):
         segments = describe_segments(catalog, merge_data, effective_sr, effective_n_channels, recordings)
-    if np_recordings:
-        merge_data.source_epochs = epoch_metadata(np_recordings)
     mergepoints_path = output_dir / f"{basename}.MergePoints.events.mat"
-    save_mergepoints_events_mat(mergepoints_path, merge_data, overwrite=config.overwrite)
+    save_mergepoints_events_mat(mergepoints_path, merge_data, overwrite=replace_metadata)
 
     ttl_channel_0based: int | None = None
     if ttl_artifact_enabled:
@@ -891,19 +900,12 @@ def run_preprocess_session(
     # instead of re-parsing digitalin binary separately.
     _step("Prepare sidecar dat files")
     intermediate_dat_paths: dict[str, Path] = {}
-    need_sidecar_for_events = bool(config.analog_inputs or config.digital_inputs or ttl_artifact_enabled)
-    if config.export_intermediate_dat or need_sidecar_for_events:
+    if not np_recordings and (config.export_intermediate_dat or config.analog_inputs):
         analog_ch = (
             int(catalog.board_adc_channels)
             if int(catalog.board_adc_channels) > 0
             else 1
         )
-        digital_word_ch = (
-            int(catalog.board_digital_word_channels)
-            if int(catalog.board_digital_word_channels) > 0
-            else 1
-        )
-
         analog_sidecar_paths = _catalog_analogin_source_paths(catalog)
         analog_source_num_channels = _catalog_analogin_source_num_channels(catalog, catalog_source_types)
         analog_source_channel_indices = _catalog_analogin_channel_indices(catalog, catalog_source_types)
@@ -921,11 +923,6 @@ def run_preprocess_session(
             ephys_sampling_frequency=effective_sr,
             analog_sampling_frequency=analog_sr,
         )
-        digital_sidecar_paths = [
-            (p.parent / "digitalin.dat") if (p.parent / "digitalin.dat").exists() else None
-            for p in catalog.amplifier_paths
-        ]
-
         analog_concat = write_concatenated_dat_analogin(
             dat_paths=analog_sidecar_paths,
             output_dat_path=output_dir / "analogin.dat",
@@ -943,6 +940,16 @@ def run_preprocess_session(
         if analog_concat is not None:
             intermediate_dat_paths["analogin"] = analog_concat
 
+    if not np_recordings and (config.export_intermediate_dat or config.digital_inputs or ttl_artifact_enabled):
+        digital_word_ch = (
+            int(catalog.board_digital_word_channels)
+            if int(catalog.board_digital_word_channels) > 0
+            else 1
+        )
+        digital_sidecar_paths = [
+            (p.parent / "digitalin.dat") if (p.parent / "digitalin.dat").exists() else None
+            for p in catalog.amplifier_paths
+        ]
         digital_concat = write_concatenated_dat_digitalin(
             dat_paths=digital_sidecar_paths,
             output_dat_path=output_dir / "digitalin.dat",
@@ -979,13 +986,11 @@ def run_preprocess_session(
         if int(catalog.board_digital_word_channels) > 0
         else 1
     )
-    digital_inputs_for_export = bool(config.digital_inputs or ttl_artifact_enabled)
-    digital_channels_for_export: list[int] | None = None
-    if ttl_channel_0based is not None:
-        if digital_channels_for_export is None:
-            digital_channels_for_export = [ttl_channel_0based]
-        elif ttl_channel_0based not in digital_channels_for_export:
-            digital_channels_for_export = [*digital_channels_for_export, ttl_channel_0based]
+    digital_inputs_for_export = not np_recordings and bool(config.digital_inputs or ttl_artifact_enabled)
+    # An explicit digital export includes every line even when one is also used for artifacts.
+    digital_channels_for_export = (
+        [ttl_channel_0based] if ttl_channel_0based is not None and not config.digital_inputs else None
+    )
 
     camera_fps_by_epoch = None
     if config.analog_inputs and config.camera_sync_auto:
@@ -1033,6 +1038,13 @@ def run_preprocess_session(
         camera_pulses_delta_range=config.camera_pulses_delta_range,
         camera_fps_by_epoch=camera_fps_by_epoch,
     )
+    if np_recordings and config.digital_inputs:
+        from .gpio import prepare_gpio
+
+        if prepare_gpio(basepath, output_dir, basename, save=True, overwrite=config.overwrite,
+                        require_local=True) is None:
+            raise ValueError("Missing WILDX recording order for digital export")
+        digital_event_paths = [output_dir / "digitalIn.events.mat"]
 
     _step("Load and concatenate amplifier dat")
     effective_chanmap_mat_path, reject_channel_remap = _prepare_effective_chanmap_for_final_channel_space(
@@ -1040,7 +1052,7 @@ def run_preprocess_session(
         output_dir=output_dir,
         final_num_channels=effective_n_channels,
         ephys_channel_indices_by_subsession=ephys_channel_indices_by_subsession,
-        overwrite=config.overwrite,
+        overwrite=replace_metadata,
         basename=basename,
     )
     recording_concat = concatenate_recordings_si(recordings)
@@ -1214,6 +1226,8 @@ def run_preprocess_session(
                     raise ValueError(
                         f"Failed to read timestampsOff for TTL channel {ttl_ch_1based} from {ttl_events_path}"
                     ) from exc
+                if not np.isfinite(ttl_sec_off).any():
+                    raise ValueError("This TTL line has no recorded falling edges. Disable offset removal.")
                 ttl_sec = np.concatenate((ttl_sec, ttl_sec_off[np.isfinite(ttl_sec_off)])).astype(
                     np.float64, copy=False
                 )
@@ -1485,7 +1499,10 @@ def run_preprocess_session(
     )
     if segments is not None:
         session_struct["extracellular"].update(
-            recordingSegments=segments, segmentedOnly=not config.save_concatenated_dat,
+            recordingSegments=segments,
+            segmentedOnly=not config.save_concatenated_dat and not (
+                session_products_only and (output_dir / f"{basename}.dat").is_file()
+            ),
             leastSignificantBit=float(recordings[0].get_channel_gains()[0]),
         )
     if np_recordings:
@@ -1504,7 +1521,7 @@ def run_preprocess_session(
         session_struct["extracellular"]["adcBits"] = 10
         session_struct["extracellular"]["storageBits"] = 16
     session_mat_path = output_dir / f"{basename}.session.mat"
-    save_session_mat(session_mat_path, session_struct, overwrite=config.overwrite)
+    save_session_mat(session_mat_path, session_struct, overwrite=replace_metadata)
 
     def _load_pulses_struct(paths: list[Path], basename_local: str) -> dict | None:
         pulses_candidates = [
@@ -1576,6 +1593,9 @@ def run_preprocess_session(
         offset_to_uV=config.offset_to_uV if np_recordings else None,
         recording_format="wildx_np" if np_recordings else ("segments" if dat_path is None else None),
     )
+
+    if session_products_only:
+        return result
 
     if config.sorter:
         result = run_sorting_stage(

@@ -216,7 +216,6 @@
     "interpolate_gap_sec": 1.0,
     "fallback_video_fps": 40.0,
     "clean_tracker_jumps": true,
-    "dlc_batch_path": "",
     "overwrite": false
   },
   "postprocess": {

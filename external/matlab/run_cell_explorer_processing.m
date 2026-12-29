@@ -150,6 +150,23 @@ end
 load(sessionFile, 'session');
 handoff = load(inputFile);
 spikes = handoff.spikes;
+if isfield(handoff,'spikePartCount')
+    % Each part contains complete units in the original, session-wide UID order.
+    parts = cell(1,double(handoff.spikePartCount));
+    for i = 1:numel(parts)
+        part = load(sprintf('%s.%d.mat',inputFile,i),'unitFields');
+        parts{i} = part.unitFields;
+    end
+    clear part
+    for field = fieldnames(parts{1})'
+        name = field{1};
+        pieces = cellfun(@(p) p.(name),parts,'UniformOutput',false);
+        values = [pieces{:}];
+        assert(numel(values) == spikes.numcells,'AsterSort unit count differs between fields.');
+        spikes.(name) = values;
+    end
+    clear parts pieces values
+end
 assert(strcmp(spikes.basename, basename) && spikes.sr == session.extracellular.sr);
 session.general.basePath = basepath;
 % Use the checked GUI snapshot. Never reread a possibly stale region CSV.

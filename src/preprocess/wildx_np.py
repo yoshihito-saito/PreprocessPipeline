@@ -66,8 +66,8 @@ def _has_stream_marker(files) -> bool:
             or any(re.fullmatch(r"neuropixels_probe\d+_metadata\.json", name) for name in files))
 
 
-def walk_acquisition_directories(basepath: Path):
-    for root, directories, files in os.walk(basepath, followlinks=False):
+def walk_acquisition_directories(basepath: Path, *, onerror=None):
+    for root, directories, files in os.walk(basepath, followlinks=False, onerror=onerror):
         # Phy keeps derived caches here, never acquisition streams.
         directories[:] = [name for name in directories if name.casefold() != ".phy"]
         yield root, directories, files

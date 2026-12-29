@@ -1,7 +1,8 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
+import hashlib
 from pathlib import Path
 import math
 import re
@@ -9,25 +10,31 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
-from scipy.io import loadmat, savemat
+from scipy.io import loadmat
 
-from .io import load_xml_metadata
+from .behavior_output import output_version, publish
+from .gpio import prepare_gpio
+from .wildx_sync import fingerprint, session_epochs, source_stamp
+
+from .io import load_xml_metadata, _openephys_subsession_name, _resolve_subsession_entry
 
 
-DLC_DISCOVERY_PATTERNS = (
-    "*_filtered.h5", "*_filtered.csv", "*DLC*.h5", "*DLC*.csv",
-    "keypoints.csv", "*.h5", "*.csv",
-)
+_FILTERED_TRACKING = re.compile(r"(?<![a-z])filtered(?![a-z])", re.IGNORECASE)
 VIDEO_PATTERNS = ("*.avi", "*.mp4", "*.mov", "*.m4v")
+VIDEO_SUFFIXES = tuple(pattern[1:] for pattern in VIDEO_PATTERNS)
 
 
 @dataclass(frozen=True)
 class DlcFile:
+    """folder_path owns video and event files. path can point to a local tracking result."""
+
     folder_name: str
     folder_path: Path
     path: Path
     priority: int
     video_path: Path | None = None
+    frame_range: tuple[int, int] | None = None
+    camera_frames: int | None = None
 
 
 @dataclass
@@ -48,6 +55,11 @@ class CameraSyncCandidate:
     channel: int
     timestamps: np.ndarray
     is_global: bool
+    gpio: dict | None = None
+    frame_count: int | None = None
+    trigger_count: int | None = None
+    leading_extra: bool = False
+    review_cadence: bool = False
 
     @property
     def key(self) -> str:
@@ -55,16 +67,71 @@ class CameraSyncCandidate:
 
     @property
     def label(self) -> str:
+        if self.gpio is not None:
+            return f"WILDX GPIO {self.channel - 1}"
         return f"Analog (ADC{self.channel})" if self.source == "adc" else f"Digital (TTL{self.channel - 1})"
 
     def matches_video(self, fps: float, n_frames: int, tolerance: float) -> bool:
-        if self.timestamps.size < 3 or fps <= 0:
-            return False
-        interval = float(np.median(np.diff(self.timestamps)))
-        return (
-            abs(interval * fps - 1.0) <= tolerance
-            and abs(self.timestamps.size - n_frames) <= max(2, 2 * fps)
-        )
+        return self.for_video(fps, n_frames, tolerance) is not None
+
+    def for_video(self, fps: float, n_frames: int, tolerance: float) -> CameraSyncCandidate | None:
+        """Attach the counts used for a match, without assuming where an extra pulse belongs."""
+        if not np.isfinite(fps) or fps <= 0 or not 0 <= tolerance < 1 or n_frames < 3:
+            return None
+        raw = self.timestamps if self.gpio is None else self.gpio["ticks"] / 1000
+        # A faster unrelated line must not become a camera candidate by decimation.
+        if raw.size < 3 or not np.isfinite(raw).all() or abs(np.median(np.diff(raw)) * fps - 1.0) > tolerance:
+            return None
+        try:
+            keep = _camera_trigger_mask(self, fps, tolerance)
+        except ValueError:
+            # An isolated WILDX startup edge can precede a complete camera train.
+            # Do not move a mid-recording defect to the first or last frame.
+            if self.gpio is None or fps != 40 or raw[1] <= raw[0]:
+                return None
+            if self.gpio["ticks"][1] - self.gpio["ticks"][0] in (1, 24, 25, 26):
+                return None
+            try:
+                keep = _camera_trigger_mask(self, fps, tolerance, leading_extra=True)
+            except ValueError:
+                return None
+            if int(keep.sum()) != n_frames:
+                return None
+            return replace(self, frame_count=n_frames, trigger_count=n_frames + 1, leading_extra=True)
+        count = int(keep.sum())
+        if count in (n_frames, n_frames + 1):
+            # Retain wired matches for review even when the existing tolerant
+            # detector debounces a short interval or permits a long cycle.
+            review = self.gpio is None and (not keep.all() or np.any(np.diff(raw) * fps > 1 + tolerance))
+            return replace(self, frame_count=n_frames, trigger_count=count, review_cadence=bool(review))
+        return None
+
+    @property
+    def lab_trim(self) -> str | None:
+        if self.review_cadence or self.first_interval_ms <= 1:
+            return None
+        if self.leading_extra:
+            return "first"
+        return "last" if self.trigger_count != self.frame_count else "none"
+
+    @property
+    def first_interval_ms(self) -> float:
+        if self.gpio is not None:
+            return float(self.gpio["ticks"][1] - self.gpio["ticks"][0])
+        return float((self.timestamps[1] - self.timestamps[0]) * 1000)
+
+    def timing_stamp(self) -> str:
+        clock = self.gpio["ticks"] if self.gpio is not None else self.timestamps
+        return fingerprint([self.key, self.frame_count, self.trigger_count,
+                            hashlib.sha256(np.ascontiguousarray(clock)).hexdigest()])
+
+
+@dataclass(frozen=True)
+class CameraDecision:
+    signal: str
+    stamp: str
+    trim: str
+    authority: str
 
 
 @dataclass
@@ -83,14 +150,9 @@ def _basename(basepath: Path) -> str:
 
 
 def _find_existing_mat(basepath: Path, basename: str, output_dir: Path | None, suffix: str) -> Path | None:
-    candidates: list[Path] = []
-    if output_dir is not None:
-        candidates.append(output_dir / f"{basename}{suffix}")
-    candidates.append(basepath / f"{basename}{suffix}")
-    for candidate in candidates:
-        if candidate.exists():
-            return candidate
-    return None
+    from .products import existing_product
+
+    return existing_product(output_dir, basepath, f"{basename}{suffix}")
 
 
 def _load_mergepoints(
@@ -113,15 +175,64 @@ def _load_mergepoints(
     timestamps = np.asarray(merge.get("timestamps", []), dtype=np.float64)
     if timestamps.ndim == 1 and timestamps.size == 2:
         timestamps = timestamps.reshape(1, 2)
-    if timestamps.ndim != 2 or timestamps.shape[1] != 2:
-        raise ValueError(f"MergePoints.timestamps must be N x 2 in {path}")
+    if (timestamps.shape != (len(foldernames), 2) or len(foldernames) != len(set(foldernames))
+            or not np.isfinite(timestamps).all() or np.any(timestamps[:, 1] <= timestamps[:, 0])
+            or np.any(timestamps[1:, 0] < timestamps[:-1, 1])):
+        raise ValueError(f"Ambiguous recording names or intervals in {path}")
     return foldernames, timestamps
 
 
-def _candidate_subsession_folders(basepath: Path, foldernames: list[str] | None) -> list[tuple[str, Path]]:
+def default_neural_timing(base: Path, output: Path, name: str, selected: list[str]) -> bool:
+    """Choose a GUI default from recording evidence, independently of trigger quality."""
+    if selected:
+        return True
+    # Keep neural time on even when no pulses have been exported yet. A
+    # failed search or an incomplete recording must not imply video-only.
+    evidence = {"neuropixels_ap.dat", "amplifier.dat", "continuous.dat", "structure.oebin",
+                "digitalin.dat", "analogin.dat", "digitalin.events.mat", "pulses.events.mat",
+                "wildx_np_metadata.json", "preprocesssession_manifest.json",
+                f"{name}.dat".lower(), f"{name}.lfp".lower(), f"{name}.eeg".lower()}
+
+    def has_signals(files):
+        return any(f.lower() in evidence or f.lower().endswith(
+            (".mergepoints.events.mat", ".pulses.events.mat", ".digitalin.events.mat", ".rhd", ".rhs")
+        ) for f in files)
+
+    if output != base and output.is_dir() and has_signals(p.name for p in output.iterdir()):
+        return True
+    from .wildx_np import _has_stream_marker, walk_acquisition_directories
+
+    video = False
+    unreadable = []
+    for root, _dirs, files in walk_acquisition_directories(base, onerror=unreadable.append):
+        if has_signals(files) or _has_stream_marker(files):
+            return True
+        if Path(root) == base or Path(root).parent == base:
+            video |= any(f.lower().endswith(VIDEO_SUFFIXES) for f in files)
+    return not video or bool(unreadable)
+
+
+def _tracking_folders(basepath, foldernames, preview_order):
     if foldernames:
         return [(name, basepath / name) for name in foldernames]
-    return [(child.name, child) for child in sorted(basepath.iterdir()) if child.is_dir()]
+    if preview_order:
+        # The GUI can inspect tracking before the user creates MergePoints.
+        folders = []
+        for entry in preview_order:
+            path = _resolve_subsession_entry(entry, basepath)
+            if not path.is_relative_to(basepath):
+                raise ValueError("Tracking selection is outside this basepath")
+            if path.is_dir():
+                name = _openephys_subsession_name(path)
+                folders.append((name, next(p for p in (path, *path.parents) if p.name == name)))
+            elif path.name == "neuropixels_ap.dat" and path.parent.name.startswith("segment_"):
+                segment = path.parent
+                name = f"{segment.parent.name}/{segment.name}"
+                folders.extend([(name, segment), (name, segment.parent)])
+            else:
+                folders.append((path.parent.name, path.parent))
+        return folders
+    return [(basepath.name, basepath)] + [(p.name, p) for p in sorted(basepath.iterdir()) if p.is_dir()]
 
 
 def _find_video_file(folder: Path) -> Path | None:
@@ -132,45 +243,147 @@ def _find_video_file(folder: Path) -> Path | None:
     return None
 
 
+def _tracking_csv(path: Path) -> bool:
+    # Probe only the header. A capture may also contain very large sensor/event logs.
+    with path.open(encoding="utf-8-sig", errors="replace") as stream:
+        header = stream.read(8192).lower()
+    return "likelihood" in header and ("coords" in header or "_x" in header)
+
+
+def _tracking_candidate(path: Path) -> bool:
+    name = path.name.lower()
+    # Only the finalized KinoMorph table belongs in the tracking pipeline.
+    if name in {"yolo.csv", "keypoints_raw.csv", "bbox-source.h5", "keypoints.h5", "yolo.h5"} or name.endswith(".raw.h5"):
+        return False
+    if path.suffix.lower() == ".csv":
+        return _tracking_csv(path)
+    # Inspect HDF5 metadata without loading an entire tracking table during discovery.
+    import tables
+    try:
+        with tables.open_file(path, mode="r") as store:
+            if "/df_with_missing" in store:
+                return True
+            if "dlc" in name or _FILTERED_TRACKING.search(path.stem):
+                groups = list(store.root._v_groups.values())
+                return len(groups) == 1 and getattr(groups[0]._v_attrs, "pandas_type", "") in ("frame", "frame_table")
+            return False
+    except (OSError, tables.HDF5ExtError):
+        return False
+
+
+def _tracking_result(entries: list[Path], video_only: bool) -> tuple[Path, int] | None:
+    """Rank files within one location. Only probe lower ranks if no supported file matched."""
+    ranked: dict[int, list[Path]] = {}
+    for path in entries:
+        suffix = path.suffix.lower()
+        if suffix not in (".csv", ".h5"):
+            continue
+        # Preserve the video-only preference for finalized KinoMorph keypoints.
+        csv = int(suffix == ".csv")
+        if path.name.lower() == "keypoints.csv":
+            rank = 0 if video_only else 4
+        elif _FILTERED_TRACKING.search(path.stem):
+            rank = int(video_only) + csv
+        elif "dlc" in path.stem.lower():
+            rank = int(video_only) + 2 + csv
+        else:
+            rank = 5 + csv
+        ranked.setdefault(rank, []).append(path)
+    for rank in sorted(ranked):
+        matches = [path for path in ranked[rank] if path.is_file() and _tracking_candidate(path)]
+        if len(matches) > 1:
+            raise ValueError(f"Multiple tracking candidates in {matches[0].parent}. Select one source.")
+        if matches:
+            return matches[0], rank
+    return None
+
+
 def discover_dlc_files(
     basepath: Path,
     *,
     output_dir: Path | None = None,
     basename: str | None = None,
     video_only: bool = False,
+    preview_order: list[str] | None = None,
 ) -> list[DlcFile]:
-    """Discover tracking beside videos, or in the existing merged recording order."""
+    """Prefer the matching Local work folder while keeping the recording as the video and timing source."""
     basepath = Path(basepath).resolve()
     basename = basename or _basename(basepath)
-    foldernames = None
+    foldernames, epochs = None, []
     if not video_only:
-        foldernames, _timestamps = _load_mergepoints(basepath, basename, output_dir)
-    folders = _candidate_subsession_folders(basepath, foldernames)
-    if video_only:
-        folders.insert(0, (basepath.name, basepath))
-    patterns = DLC_DISCOVERY_PATTERNS
-    if video_only:
-        patterns = ("keypoints.csv",) + tuple(p for p in patterns if p != "keypoints.csv")
+        try:
+            foldernames, _ = _load_mergepoints(basepath, basename, output_dir)
+            if foldernames:
+                epochs = session_epochs(basepath, output_dir or basepath, basename)
+        except (OSError, ValueError, KeyError):
+            if preview_order is None:
+                raise
+            # The source editor may open raw keypoints without a usable neural timeline.
+            # Trigger matching and export always rediscover without preview_order.
+            foldernames = None
+    folders = _tracking_folders(basepath, foldernames, None if video_only else preview_order)
+    ranges = {e.name: e.frame_range for e in epochs}
+    counts = {e.name: e.camera_frames for e in epochs}
+    if epochs:
+        folders = []
+        for epoch in epochs:
+            folders.append((epoch.name, epoch.folder))
+            if epoch.capture != epoch.folder:
+                folders.append((epoch.name, epoch.capture))
+    output = Path(output_dir).resolve() if output_dir is not None else basepath
+    # A WILDX recording can reference both a segment and its parent capture.
+    # Search both local counterparts before considering either original folder.
+    recordings: dict[str, list[Path]] = {}
+    for name, folder in folders:
+        if folder != output or output == basepath:
+            recordings.setdefault(name, []).append(folder)
+
     found: list[DlcFile] = []
-    for folder_name, folder_path in folders:
-        if not folder_path.exists() or not folder_path.is_dir():
-            continue
-        video_path = _find_video_file(folder_path) if video_only else None
-        if video_only and video_path is None:
-            continue
-        for priority, pattern in enumerate(patterns):
-            matches = sorted(p for p in folder_path.glob(pattern) if p.is_file())
-            if matches:
-                found.append(
-                    DlcFile(
-                        folder_name=folder_name,
-                        folder_path=folder_path,
-                        path=matches[0],
-                        priority=priority,
-                        video_path=video_path if video_only else _find_video_file(folder_path),
-                    )
-                )
+    for name, paths in recordings.items():
+        original = {}
+        local = {}
+        for folder in dict.fromkeys(paths):
+            if not folder.is_dir():
+                continue
+            entries = list(folder.iterdir())
+            videos = [p for p in entries if p.suffix.lower() in VIDEO_SUFFIXES and p.is_file()]
+            if video_only and not videos:
+                continue
+            original[folder] = (videos, entries)
+            if output != basepath and folder.is_relative_to(basepath):
+                mirror = (output / folder.relative_to(basepath)).resolve()
+                if mirror.is_relative_to(output) and mirror.is_dir():
+                    local[folder] = (videos, list(mirror.iterdir()))
+
+        for locations in (local, original):
+            selected = []
+            for folder, (videos, entries) in locations.items():
+                result = _tracking_result(entries, video_only)
+                if result is None:
+                    continue
+                if len(videos) > 1:
+                    raise ValueError(f"Multiple video sources for {name}")
+                path, priority = result
+                selected.append(DlcFile(
+                    folder_name=name, folder_path=folder, path=path, priority=priority,
+                    video_path=videos[0] if videos else None,
+                    frame_range=ranges.get(name), camera_frames=counts.get(name),
+                ))
+            if selected:
                 break
+        if not selected:
+            continue
+        if len(selected) > 1:
+            raise ValueError(f"Provide one tracking source per recording for {name}.")
+        item = selected[0]
+        for previous in found:
+            if previous.path.resolve() == item.path.resolve():
+                other, span = previous.frame_range, item.frame_range
+                if previous.camera_frames != item.camera_frames:
+                    raise ValueError("Conflicting cameraFrameCount values for one shared video")
+                if not span or not other or max(span[0], other[0]) < min(span[1], other[1]):
+                    raise ValueError("Shared video requires disjoint cameraFrameRange values")
+        found.append(item)
     return found
 
 
@@ -241,7 +454,7 @@ def _load_keypoints_csv(path: Path) -> DlcTrackingTable:
     if header.iloc[:, 0].tolist() != ["scorer", "bodyparts", "coords"]:
         raise ValueError(f"{path} must have scorer/bodyparts/coords headers")
     # Read values separately so an all-missing first frame remains a data row.
-    values = pd.read_csv(path, header=None, skiprows=3)
+    values = pd.read_csv(path, header=None, skiprows=3, float_precision="round_trip")
     df = values.iloc[:, 1:].copy()
     df.columns = pd.MultiIndex.from_arrays(
         [header.iloc[level, 1:].tolist() for level in (1, 2)],
@@ -261,7 +474,7 @@ def _load_dlc_csv(path: Path) -> DlcTrackingTable:
     last_error: Exception | None = None
     for header_rows in range(1, 51):
         try:
-            df = pd.read_csv(path, header=list(range(header_rows)))
+            df = pd.read_csv(path, header=list(range(header_rows)), nrows=1)
         except Exception as exc:
             last_error = exc
             continue
@@ -270,6 +483,9 @@ def _load_dlc_csv(path: Path) -> DlcTrackingTable:
         y_cols = _coord_columns(field_names, "y")
         likelihood_cols = _coord_columns(field_names, "likelihood")
         if x_cols and y_cols and likelihood_cols:
+            df = pd.read_csv(path, header=list(range(header_rows)), float_precision="round_trip")
+            if 0 not in x_cols + y_cols + likelihood_cols:
+                df.index = df.iloc[:, 0]
             return _table_from_dataframe(df, field_names, x_cols, y_cols, likelihood_cols)
     if last_error is not None:
         raise ValueError(f"{path} is not a readable DLC CSV file: {last_error}") from last_error
@@ -294,23 +510,44 @@ def _table_from_dataframe(
     y_cols: list[int],
     likelihood_cols: list[int],
 ) -> DlcTrackingTable:
-    n_points = min(len(x_cols), len(y_cols), len(likelihood_cols))
-    x_cols = x_cols[:n_points]
-    y_cols = y_cols[:n_points]
-    likelihood_cols = likelihood_cols[:n_points]
+    if df.empty:
+        raise ValueError("Tracking input has no frames")
+    if df.columns.nlevels > 3 or "individuals" in df.columns.names:
+        raise ValueError("Select one animal and export a 2D tracking table before synchronization")
+    n_points = len(x_cols)
+    # Standard DLC CSVs put the header labels in the frame-number column.
+    # HDF5 uses named levels. A scorer need not have a DLC-prefixed name.
+    columns = df.columns
+    header = ("scorer", "bodyparts", "coords")
+    if columns.nlevels == 3 and (tuple(columns.names) == header or columns[0] == header):
+        if len({columns[i][0] for i in x_cols + y_cols + likelihood_cols}) != 1:
+            raise ValueError("Select a single tracking scorer before processing.")
+        columns = columns.droplevel(0)
+    names = [_point_name_from_column(columns[i], "x") for i in x_cols]
+    if len(set(names)) != n_points or _coord_columns(field_names, "z"):
+        raise ValueError("Require unique 2D keypoints")
+    def aligned(indices, axis):
+        order = {_point_name_from_column(columns[i], axis): i for i in indices}
+        if set(order) != set(names) or len(indices) != n_points:
+            raise ValueError(f"Ambiguous {axis} columns for these keypoints")
+        return [order[n] for n in names]
+    y_cols = aligned(y_cols, "y")
+    likelihood_cols = aligned(likelihood_cols, "likelihood")
     x = df.iloc[:, x_cols].apply(pd.to_numeric, errors="coerce").to_numpy(dtype=np.float64)
     y = df.iloc[:, y_cols].apply(pd.to_numeric, errors="coerce").to_numpy(dtype=np.float64)
     likelihood = df.iloc[:, likelihood_cols].apply(pd.to_numeric, errors="coerce").to_numpy(dtype=np.float64)
 
     frame_index = pd.to_numeric(pd.Series(df.index), errors="coerce").to_numpy(dtype=np.float64)
-    if not np.all(np.isfinite(frame_index)) or frame_index.size != x.shape[0]:
-        frame_index = np.arange(x.shape[0], dtype=np.float64)
+    if (not np.all(np.isfinite(frame_index)) or frame_index.size != x.shape[0]
+            or np.any(frame_index < 0) or np.any(frame_index != np.floor(frame_index))
+            or np.any(np.diff(frame_index) <= 0)):
+        raise ValueError("Tracking input needs explicit numeric source frame IDs")
     return DlcTrackingTable(
         frame_index=frame_index,
         x=x,
         y=y,
         likelihood=likelihood,
-        point_names=[_point_name_from_column(df.columns[i], "x") for i in x_cols],
+        point_names=names,
         x_field_names=[field_names[i] for i in x_cols],
         y_field_names=[field_names[i] for i in y_cols],
         likelihood_field_names=[field_names[i] for i in likelihood_cols],
@@ -326,6 +563,18 @@ def load_dlc_tracking(path: Path) -> DlcTrackingTable:
             return _load_keypoints_csv(path)
         return _load_dlc_csv(path)
     raise ValueError(f"Unsupported DLC file type: {path}")
+
+
+def load_tracking_rows(item: DlcFile) -> DlcTrackingTable:
+    table = load_dlc_tracking(item.path)
+    if item.frame_range is not None:
+        start, stop = item.frame_range
+        take = (table.frame_index >= start) & (table.frame_index < stop)
+        if not take.any():
+            raise ValueError(f"No tracking frames in the requested range for {item.folder_name}")
+        table.frame_index = table.frame_index[take]
+        table.x, table.y, table.likelihood = table.x[take], table.y[take], table.likelihood[take]
+    return table
 
 
 def resolve_dlc_primary_index(table: DlcTrackingTable, primary_coords: int = 1, primary_point: str | None = None) -> int:
@@ -370,10 +619,14 @@ def reorder_dlc_primary(table: DlcTrackingTable, primary_idx: int) -> DlcTrackin
     )
 
 
+def low_confidence(likelihood: np.ndarray, threshold: float) -> np.ndarray:
+    return ~np.isfinite(likelihood) | (likelihood < float(threshold))
+
+
 def _apply_likelihood_filter(table: DlcTrackingTable, threshold: float) -> DlcTrackingTable:
     x = table.x.copy()
     y = table.y.copy()
-    bad = table.likelihood < float(threshold)
+    bad = low_confidence(table.likelihood, threshold)
     x[bad] = np.nan
     y[bad] = np.nan
     return DlcTrackingTable(
@@ -416,16 +669,24 @@ def _read_video_fps(video_path: Path | None) -> float | None:
 
 
 def load_representative_frame(video_path: Path) -> np.ndarray:
+    return load_video_preview(video_path)[0]
+
+
+def load_video_preview(video_path: Path, *, frame_index: int = 0) -> tuple[np.ndarray, float | None]:
+    """Read the calibration frame and its FPS in one capture on the common path."""
     try:
         import cv2  # type: ignore
 
         capture = cv2.VideoCapture(str(video_path))
         try:
+            if frame_index and not capture.set(cv2.CAP_PROP_POS_FRAMES, frame_index):
+                raise ValueError("Cannot seek to the first frame of the selected range.")
             ok, frame = capture.read()
+            fps = float(capture.get(cv2.CAP_PROP_FPS))
         finally:
             capture.release()
         if ok and frame is not None:
-            return cv2.cvtColor(np.asarray(frame), cv2.COLOR_BGR2RGB)
+            return cv2.cvtColor(np.asarray(frame), cv2.COLOR_BGR2RGB), fps if fps > 0 else _read_video_fps(video_path)
     except Exception:
         pass
     try:
@@ -433,10 +694,28 @@ def load_representative_frame(video_path: Path) -> np.ndarray:
     except Exception as exc:
         raise RuntimeError("Reading video frames requires OpenCV or imageio.") from exc
     try:
-        frame = iio.imread(video_path, index=0)
+        frame = iio.imread(video_path, index=frame_index)
     except Exception as exc:
-        raise RuntimeError(f"Could not load first frame from {video_path}: {exc}") from exc
-    return np.asarray(frame)
+        raise RuntimeError(f"Could not load frame {frame_index} from {video_path}: {exc}") from exc
+    return np.asarray(frame), _read_video_fps(video_path)
+
+
+def tracking_background(video_path: Path, frame_ids: np.ndarray, shape: tuple[int, int]) -> np.ndarray | None:
+    """Sample the selected recording in source pixels for a display-only background."""
+    import imageio.v2 as iio
+
+    samples = []
+    with iio.get_reader(str(video_path), format="FFMPEG") as reader:
+        for frame_id in frame_ids:
+            try:
+                frame = np.asarray(reader.get_data(int(frame_id)))
+            except (IndexError, OSError, RuntimeError):
+                continue
+            if frame.shape[:2] == shape:
+                samples.append(frame[..., :3].mean(axis=2, dtype=np.float32).astype(np.uint8))
+    if len(samples) < 3:
+        return None
+    return np.median(np.stack(samples), axis=0, overwrite_input=True).astype(np.uint8)
 
 
 def _cell_lengths(cell: Any) -> list[int]:
@@ -460,34 +739,6 @@ def _cell_item(cell: Any, idx: int) -> np.ndarray:
     return np.empty((0,), dtype=np.float64)
 
 
-def _load_digital_in_timestamps(path: Path) -> np.ndarray:
-    loaded = loadmat(path, simplify_cells=True)
-    digital = loaded.get("digitalIn")
-    if not isinstance(digital, dict):
-        raise ValueError(f"Invalid digitalIn structure in {path}")
-    timestamps_on = digital.get("timestampsOn")
-    if timestamps_on is None:
-        raise ValueError(f"digitalIn.timestampsOn is missing in {path}")
-    lengths = _cell_lengths(timestamps_on)
-    if not lengths or max(lengths) == 0:
-        return np.empty((0,), dtype=np.float64)
-    idx = int(np.argmax(lengths))
-    return _cell_item(timestamps_on, idx)
-
-
-def _digitalin_edges_from_dat(path: Path, sampling_rate: float) -> np.ndarray:
-    raw = np.fromfile(path, dtype=np.uint16)
-    if raw.size == 0:
-        return np.empty((0,), dtype=np.float64)
-    best_edges = np.empty((0,), dtype=np.int64)
-    for bit_idx in range(16):
-        bit = ((raw & np.uint16(1 << bit_idx)) != 0).astype(np.int8)
-        edges = np.flatnonzero(np.diff(bit) == 1).astype(np.int64)
-        if edges.size > best_edges.size:
-            best_edges = edges
-    return best_edges.astype(np.float64) / float(sampling_rate)
-
-
 def _sampling_rate_from_xml(basepath: Path, basename: str) -> float:
     xml_path = basepath / f"{basename}.xml"
     if not xml_path.exists():
@@ -495,26 +746,9 @@ def _sampling_rate_from_xml(basepath: Path, basename: str) -> float:
     return float(load_xml_metadata(xml_path).sr)
 
 
-def _load_analog_camera_timestamps(path: Path, channel: int) -> np.ndarray:
-    pulses = loadmat(path, simplify_cells=True).get("pulses")
-    if not isinstance(pulses, dict):
-        raise ValueError(f"Invalid pulses structure in {path}")
-    timestamps = np.asarray(pulses.get("timestamps", []), dtype=np.float64)
-    channels = np.asarray(pulses.get("analogChannel", []), dtype=np.float64).reshape(-1)
-    if timestamps.ndim == 1 and timestamps.size == 2:
-        timestamps = timestamps.reshape(1, 2)
-    if timestamps.ndim != 2 or timestamps.shape[1] != 2 or timestamps.shape[0] != channels.size:
-        raise ValueError(f"pulses.timestamps must be N x 2 with N analogChannel values in {path}")
-    onsets = timestamps[channels == channel, 0]
-    if not onsets.size:
-        available = sorted(set(channels.tolist()))
-        raise ValueError(f"No camera pulses on ADC channel {channel} in {path}; available channels: {available}")
-    return onsets
-
-
 def camera_sync_candidates(
     *, basepath: Path, basename: str, output_dir: Path | None,
-    dlc_file: DlcFile, merge_interval: np.ndarray | None,
+    dlc_file: DlcFile, merge_interval: np.ndarray | None, gpio: dict | None = None,
 ) -> list[CameraSyncCandidate]:
     """Read existing sync events on each input, preserving recorded timestamps."""
     candidates: list[CameraSyncCandidate] = []
@@ -522,22 +756,47 @@ def camera_sync_candidates(
     def add(source: str, channel: int, timestamps: np.ndarray, is_global: bool) -> None:
         timestamps = np.asarray(timestamps, dtype=np.float64).reshape(-1)
         if is_global and merge_interval is not None:
-            timestamps = timestamps[(timestamps >= merge_interval[0]) & (timestamps <= merge_interval[1])]
+            timestamps = timestamps[(timestamps >= merge_interval[0]) & (timestamps < merge_interval[1])]
         if timestamps.size:
             candidates.append(CameraSyncCandidate(source, channel, timestamps, is_global))
 
     local_digital = dlc_file.folder_path / "digitalIn.events.mat"
-    global_digital = ([output_dir / "digitalIn.events.mat"] if output_dir is not None else []) + [
-        basepath / "digitalIn.events.mat", basepath / f"{basename}.DigitalIn.events.mat",
-    ]
-    digital_path = local_digital if local_digital.exists() else next((p for p in global_digital if p.exists()), None)
+    if gpio is not None:
+        if local_digital.is_file() and dlc_file.folder_path not in (basepath, output_dir):
+            raise ValueError(f"Conflicting epoch-local digital events: {local_digital}")
+        records = np.atleast_1d(gpio["processinginfo"]["recordings"]).reshape(-1)
+        for rec in records:
+            if rec["recording"] != dlc_file.folder_name:
+                continue
+            lines = np.atleast_1d(rec["channel"])
+            for line in np.unique(lines).astype(int):
+                take = lines == line
+                times = np.atleast_1d(rec["sessionSeconds"])[take]
+                if not np.isfinite(times).any():
+                    continue
+                evidence = dict(ticks=np.atleast_1d(rec["deviceRtcMs"])[take],
+                                eventIDs=np.atleast_1d(rec["eventIndex"])[take],
+                                extrapolated=np.atleast_1d(rec["extrapolated"])[take].astype(bool),
+                                times=times, driftEstimated=bool(rec["driftEstimated"]))
+                candidates.append(CameraSyncCandidate("digital", line + 1, times[np.isfinite(times)], True, evidence))
+        return candidates
+    locations = ([output_dir] if output_dir is not None else []) + [dlc_file.folder_path, basepath]
+    digital_path = next((path for folder in dict.fromkeys(locations)
+                         for path in (folder / "digitalIn.events.mat", folder / f"{basename}.DigitalIn.events.mat")
+                         if path.is_file()), None)
     if digital_path is not None:
         digital = loadmat(digital_path, simplify_cells=True).get("digitalIn")
         if not isinstance(digital, dict) or "timestampsOn" not in digital:
             raise ValueError(f"Invalid digitalIn.timestampsOn in {digital_path}")
+        if digital.get("processinginfo", {}).get("sourceFormat") == "wildx_gpio":
+            raise ValueError("WILDX digital input requires the matching AP clock and session layout")
+        declared = digital.get("processinginfo", {}).get("timeReference")
+        if declared and declared not in ("neural_session_seconds", "merged_neural_ap"):
+            raise ValueError(f"Unsupported digital clock in {digital_path}")
+        global_time = bool(declared) or digital_path != local_digital
         onsets = digital["timestampsOn"]
         for channel, _length in enumerate(_cell_lengths(onsets), start=1):
-            add("digital", channel, _cell_item(onsets, channel - 1), digital_path != local_digital)
+            add("digital", channel, _cell_item(onsets, channel - 1), global_time)
     else:
         local_dat = dlc_file.folder_path / "digitalin.dat"
         global_dat = ([output_dir / "digitalin.dat"] if output_dir is not None else []) + [basepath / "digitalin.dat"]
@@ -579,109 +838,166 @@ def discover_camera_sync_candidates(
     by_folder = dict(zip(names, intervals, strict=True)) if names is not None and intervals is not None else {}
     found: dict[str, tuple[list[CameraSyncCandidate], list[CameraSyncCandidate]]] = {}
     files = dlc_files if dlc_files is not None else discover_dlc_files(basepath, output_dir=output_dir, basename=basename)
+    gpio = prepare_gpio(basepath, output_dir or basepath, basename)
     for item in files:
-        table = load_dlc_tracking(item.path)
+        table = load_tracking_rows(item)
         fps = _read_video_fps(item.video_path) or fallback_video_fps
         candidates = camera_sync_candidates(
             basepath=basepath, basename=basename, output_dir=output_dir,
-            dlc_file=item, merge_interval=by_folder.get(item.folder_name),
+            dlc_file=item, merge_interval=by_folder.get(item.folder_name), gpio=gpio,
         )
-        matching = [c for c in candidates if c.matches_video(fps, len(table.frame_index), pulses_delta_range)]
+        n = item.frame_range[1] - item.frame_range[0] if item.frame_range else int(table.frame_index[-1]) + 1
+        matching = [match for c in candidates if (match := c.for_video(fps, n, pulses_delta_range)) is not None]
         found[item.folder_name] = (candidates, matching)
     return found
 
 
-def _load_local_or_global_ttl(
-    *,
-    basepath: Path,
-    basename: str,
-    output_dir: Path | None,
-    dlc_file: DlcFile,
-    merge_interval: np.ndarray | None,
-    camera_adc_channel: int | None = None,
-    camera_sync_selection: str | None = None,
-    fps: float | None = None,
-    n_frames: int | None = None,
-    pulses_delta_range: float = 0.01,
-) -> tuple[np.ndarray, bool]:
-    if camera_sync_selection is not None:
-        candidates = camera_sync_candidates(
-            basepath=basepath, basename=basename, output_dir=output_dir,
-            dlc_file=dlc_file, merge_interval=merge_interval,
-        )
-        if camera_sync_selection == "auto":
-            if fps is None or n_frames is None:
-                raise ValueError("Automatic camera sync requires video FPS and tracking frame count")
-            matching = [c for c in candidates if c.matches_video(fps, n_frames, pulses_delta_range)]
-        else:
-            matching = [c for c in candidates if c.key == camera_sync_selection]
-        if len(matching) == 1:
-            return matching[0].timestamps, matching[0].is_global
-        if len(matching) > 1:
-            raise ValueError("Multiple camera sync inputs match this video: " + ", ".join(c.label for c in matching) + ". Select Camera sync input.")
-        if candidates:
-            raise ValueError("No camera sync input matches this video. Check frame counts or select Camera sync input explicitly.")
-        raise FileNotFoundError("No camera sync events found. Export analog/digital input events into this session before processing behavior.")
-    if camera_adc_channel is not None:
-        if camera_adc_channel < 1:
-            raise ValueError("camera_adc_channel must be a 1-based pulses.analogChannel value")
-        local_pulses = _find_existing_mat(
-            dlc_file.folder_path, dlc_file.folder_name, None, ".pulses.events.mat",
-        )
-        if local_pulses is None:
-            generic_local = dlc_file.folder_path / "pulses.events.mat"
-            if generic_local.exists():
-                local_pulses = generic_local
-        if local_pulses is not None:
-            return _load_analog_camera_timestamps(local_pulses, camera_adc_channel), False
-        global_pulses = _find_existing_mat(basepath, basename, output_dir, ".pulses.events.mat")
-        if global_pulses is not None:
-            ttl = _load_analog_camera_timestamps(global_pulses, camera_adc_channel)
-            if merge_interval is not None:
-                start, stop = float(merge_interval[0]), float(merge_interval[1])
-                ttl = ttl[(ttl >= start) & (ttl <= stop)]
-            return ttl, True
-        raise FileNotFoundError(
-            f"Camera sync uses ADC channel {camera_adc_channel}, but no pulses.events.mat was found. "
-            "Export analog input pulses with analog_inputs enabled before running behavior processing."
-        )
+def _camera_trigger_mask(candidate: CameraSyncCandidate, fps: float, tolerance: float, *, leading_extra=False) -> np.ndarray:
+    """Use identical repeat and cadence rules for channel selection and frame alignment."""
+    gpio = candidate.gpio
+    raw = candidate.timestamps if gpio is None else gpio["ticks"]
+    if leading_extra:
+        raw = raw[1:]
+    if not raw.size or not np.isfinite(raw).all() or np.any(np.diff(raw) < 0):
+        raise ValueError("Empty or reversed camera clock")
+    profile = gpio is not None and fps == 40
+    # Only one-tick repeats are covered by the explicitly confirmed 40 Hz profile.
+    minimum = 2 if profile else (1 - tolerance) / fps
+    keep = np.ones(len(raw), dtype=bool)
+    if (profile or gpio is None) and np.any(np.diff(raw) < minimum):
+        last = 0
+        for index in range(1, len(raw)):
+            if raw[index] - raw[last] < minimum:
+                keep[index] = False
+            else:
+                last = index
+    selected = np.flatnonzero(keep)
+    if profile:
+        cadence = np.isin(np.diff(raw[selected]), [24, 25, 26])
+    else:
+        cycles = np.diff(raw[selected]) * fps / (1000 if gpio is not None else 1)
+        # Wired tolerance controls short repeats. Reject gaps compatible with missed frames.
+        cadence = (cycles >= 1 - tolerance) & (cycles < 1.5)
+    if not np.all(cadence):
+        bad = int(np.flatnonzero(~cadence)[0])
+        raise ValueError(f"Ambiguous camera correspondence near trigger {selected[bad]}. Check missing or extra pulses.")
+    return np.r_[False, keep] if leading_extra else keep
 
-    local_events = dlc_file.folder_path / "digitalIn.events.mat"
-    if local_events.exists():
-        return _load_digital_in_timestamps(local_events), False
 
-    local_dat = dlc_file.folder_path / "digitalin.dat"
-    if local_dat.exists():
-        return _digitalin_edges_from_dat(local_dat, _sampling_rate_from_xml(basepath, basename)), False
+def _pair_frames(candidate: CameraSyncCandidate, frames, fps, tolerance, *, terminal_extra=False,
+                 leading_extra=False, span=None):
+    """Match ordinals only on an unbroken trigger train. Retain original source IDs."""
+    frames = np.asarray(frames, float).reshape(-1)
+    if (not frames.size or not np.isfinite(frames).all() or np.any(frames != np.floor(frames))
+            or np.any(frames < 0) or np.any(np.diff(frames) <= 0) or not np.isfinite(fps)
+            or fps <= 0 or not 0 <= tolerance < 1):
+        raise ValueError("Require increasing 0-based frame IDs, valid FPS and a fractional tolerance below 1")
+    gpio = candidate.gpio
+    ttl = candidate.timestamps if gpio is None else gpio["times"]
+    if leading_extra and terminal_extra:
+        raise ValueError("Only one extra camera trigger can be excluded")
+    keep = _camera_trigger_mask(candidate, fps, tolerance, leading_extra=leading_extra)
+    selected = np.flatnonzero(keep)
+    start, stop = span or (0, int(frames[-1]) + 1)
+    count = stop - start
+    if len(selected) != count + int(terminal_extra):
+        raise ValueError(f"Camera expects {count} frame triggers, found {len(selected)}. "
+                         "Check source IDs and terminal trigger settings.")
+    if terminal_extra:
+        selected = selected[:-1]
+    chosen = selected[frames.astype(np.int64) - start]
+    ids = np.arange(len(ttl)) if gpio is None else gpio["eventIDs"]
+    notes = []
+    repeated = ~keep
+    if leading_extra:
+        repeated[0] = False
+        notes.append("Excluded one initial camera trigger")
+    if repeated.any():
+        notes.append(f"Ignored {int(repeated.sum())} closely repeated triggers")
+    if terminal_extra:
+        notes.append("Excluded one terminal camera trigger")
+    mapped = np.isfinite(ttl[chosen])
+    if not mapped.any():
+        raise ValueError("No video frame has a supported neural time")
+    if not mapped.all():
+        notes.append(f"Unmapped frames outside clock support: {int((~mapped).sum())}")
+    if gpio is not None and not gpio["driftEstimated"]:
+        notes.append("AP clock uses nominal rate. Drift not measured.")
+    edge = gpio["extrapolated"][chosen] if gpio is not None else np.zeros(len(chosen), bool)
+    if edge.any():
+        notes.append(f"{int(edge.sum())} frames use the clock fit outside its observed span")
+    audit = dict(timeExtrapolated=edge, frameIndex=frames, triggerIndex=ids[chosen], nativeTime=frames / fps,
+                 timestamps=ttl[chosen], timeMapped=mapped, input=candidate.key,
+                 rejectedTriggerIndex=ids[repeated], terminalExtra=terminal_extra,
+                 leadingExtra=leading_extra, leadingTriggerIndex=int(ids[0]) if leading_extra else -1,
+                 terminalTriggerIndex=int(ids[np.flatnonzero(keep)[-1]]) if terminal_extra else -1,
+                 ordinalMatch=True, timingAccuracy="unmeasured")
+    return audit, notes
 
-    global_candidates: list[Path] = []
-    if output_dir is not None:
-        global_candidates.append(output_dir / "digitalIn.events.mat")
-    global_candidates.extend([basepath / "digitalIn.events.mat", basepath / f"{basename}.DigitalIn.events.mat"])
-    for candidate in global_candidates:
-        if candidate.exists():
-            ttl = _load_digital_in_timestamps(candidate)
-            if merge_interval is not None and ttl.size:
-                start, stop = float(merge_interval[0]), float(merge_interval[1])
-                ttl = ttl[(ttl >= start) & (ttl <= stop)]
-            return ttl, True
 
-    global_dat_candidates: list[Path] = []
-    if output_dir is not None:
-        global_dat_candidates.append(output_dir / "digitalin.dat")
-    global_dat_candidates.append(basepath / "digitalin.dat")
-    for candidate in global_dat_candidates:
-        if candidate.exists():
-            ttl = _digitalin_edges_from_dat(candidate, _sampling_rate_from_xml(basepath, basename))
-            if merge_interval is not None and ttl.size:
-                start, stop = float(merge_interval[0]), float(merge_interval[1])
-                ttl = ttl[(ttl >= start) & (ttl <= stop)]
-            return ttl, True
-
-    raise FileNotFoundError(
-        f"No digitalIn.events.mat or digitalin.dat found for {dlc_file.folder_path}. "
-        "If camera sync is recorded on ADC, set the Behavior camera ADC channel and export analog input pulses."
+def _match_recording(basepath, basename, output_dir, item, interval, table, fps, tolerance,
+                     selection, adc, gpio, terminal_extra, first_trigger_confirmed, decision=None):
+    candidates = camera_sync_candidates(
+        basepath=basepath, basename=basename, output_dir=output_dir,
+        dlc_file=item, merge_interval=interval, gpio=gpio,
     )
+    if selection is None and adc is not None:
+        selection = f"adc:{adc}"
+    leading_extra = False
+    if decision is not None:
+        start, stop = item.frame_range or (0, int(table.frame_index[-1]) + 1)
+        count = stop - start
+        if item.frame_range is None and item.camera_frames is not None and count != item.camera_frames:
+            raise ValueError(f"{item.folder_name}: tracking frame count disagrees with camera metadata.")
+        if (len(table.frame_index) != count or table.frame_index[0] != start
+                or np.any(np.diff(table.frame_index) != 1)):
+            raise ValueError(f"{item.folder_name}: missing frame IDs. Review the source frame log.")
+        matches = [m for c in candidates if (m := c.for_video(fps, count, tolerance)) is not None]
+        if decision.authority == "lab" and len(matches) != 1:
+            raise ValueError(f"{item.folder_name}: camera input is no longer unique")
+        candidates = [m for m in matches if m.key == decision.signal and m.timing_stamp() == decision.stamp]
+        leading_extra = decision.trim == "first"
+        terminal_extra = decision.trim == "last"
+        if decision.trim not in ("first", "last", "none") or decision.authority not in ("lab", "manual"):
+            raise ValueError("Unknown camera timing decision")
+        if (leading_extra and start) or (terminal_extra and item.frame_range and item.camera_frames != stop):
+            raise ValueError("Cannot discard a trigger at an internal video boundary")
+        first_trigger_confirmed = decision.authority == "manual"
+    elif selection in ("auto", None):
+        count = item.frame_range[1] - item.frame_range[0] if item.frame_range else int(table.frame_index[-1]) + 1
+        candidates = [c for c in candidates if c.matches_video(fps, count, tolerance)]
+    else:
+        candidates = [c for c in candidates if c.key == selection]
+    if len(candidates) != 1:
+        raise ValueError(f"{item.folder_name}: expected one camera input, got {len(candidates)}. "
+                         "Check events, camera FPS and the selected line.")
+    chosen = candidates[0]
+    if decision is not None:
+        if decision.authority == "lab" and decision.trim != chosen.lab_trim:
+            raise ValueError("Camera triggers changed during processing")
+    elif chosen.gpio is not None and not first_trigger_confirmed:
+        raise ValueError("Confirm that the first GPIO trigger matches the first source frame.")
+    if terminal_extra and item.frame_range:
+        # A selection may omit the end of the original recording.
+        if item.camera_frames is None:
+            raise ValueError("Set cameraFrameCount on the shared recording to identify its final trigger")
+        terminal_extra = item.frame_range[1] == item.camera_frames
+    audit, notes = _pair_frames(chosen, table.frame_index, fps, tolerance,
+                                terminal_extra=terminal_extra, leading_extra=leading_extra, span=item.frame_range)
+    times = audit["timestamps"]
+    if interval is not None:
+        start, stop = interval
+        if not chosen.is_global:
+            times += start
+        valid = audit["timeMapped"]
+        if np.any(times[valid] < start) or np.any(times[valid] >= stop):
+            raise ValueError(f"{item.folder_name}: camera outside its AP interval")
+    audit.update(recording=item.folder_name, tracking=str(item.path), video=str(item.video_path or ""),
+                 firstTriggerConfirmed=bool(first_trigger_confirmed and not leading_extra),
+                 alignmentAuthority=decision.authority if decision else "explicit_options",
+                 timeInterpolated=False,
+                 unavailableReason="unmapped clock or outside AP rows" if not audit["timeMapped"].all() else "")
+    return audit, [f"{item.folder_name}: {note}" for note in notes]
 
 
 def match_frames_to_ttl(
@@ -693,127 +1009,14 @@ def match_frames_to_ttl(
     pulses_delta_range: float = 0.01,
     context: str | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, str, list[str]]:
-    ttl = np.asarray(ttl, dtype=np.float64).reshape(-1)
-    x = np.asarray(x, dtype=np.float64)
-    y = np.asarray(y, dtype=np.float64)
-    warnings_out: list[str] = []
-    if ttl.size == 0:
-        raise ValueError("No camera TTL pulses were found.")
-    if fps <= 0:
-        raise ValueError(f"Video FPS must be positive, got {fps}")
-
-    def _with_context(message: str) -> str:
-        return f"{context}: {message}" if context else message
-
-    def _warn(message: str) -> None:
-        full_message = _with_context(message)
-        warnings_out.append(full_message)
-
-    def _format_indices(indices: np.ndarray) -> str:
-        indices = np.asarray(indices, dtype=np.int64).reshape(-1)
-        if indices.size == 0:
-            return "none"
-        if indices.size == 1:
-            return str(int(indices[0]))
-        if np.all(np.diff(indices) == 1):
-            return f"{int(indices[0])}-{int(indices[-1])}"
-        shown = ", ".join(str(int(value)) for value in indices[:10])
-        if indices.size > 10:
-            shown += f", ... ({indices.size} total)"
-        return shown
-
-    def _mismatch_details() -> str:
-        seconds = abs(diff) / float(fps)
-        n_common = min(n_ttl, n_frames)
-        parts = [
-            f"TTL pulses={n_ttl}",
-            f"video frames={n_frames}",
-            f"fps={float(fps):.6g} Hz",
-            f"approx mismatch={seconds:.6g} s",
-        ]
-        if diff > 0:
-            truncated = np.arange(n_common + 1, n_ttl + 1, dtype=np.int64)
-            parts.append(f"current alignment truncates TTL pulse indices {_format_indices(truncated)}")
-        elif diff < 0:
-            truncated = np.arange(n_common + 1, n_frames + 1, dtype=np.int64)
-            parts.append(f"current alignment truncates video frame indices {_format_indices(truncated)}")
-        return "; ".join(parts)
-
-    expected_frame_interval = 1.0 / float(fps)
-    ttl_intervals = np.diff(ttl)
-    extra_pulses = ttl_intervals < (
-        expected_frame_interval - expected_frame_interval * float(pulses_delta_range)
-    )
-    if np.any(extra_pulses):
-        removed_indices = np.flatnonzero(extra_pulses).astype(np.int64) + 2
-        short_intervals = ttl_intervals[extra_pulses]
-        msg = (
-            f"Removed {int(np.sum(extra_pulses))} camera TTL pulses shorter than possible "
-            f"(removed TTL pulse indices {_format_indices(removed_indices)}; "
-            f"min interval={float(np.nanmin(short_intervals)):.6g} s; "
-            f"expected frame interval={expected_frame_interval:.6g} s)."
-        )
-        _warn(msg)
-        keep = np.ones(ttl.size, dtype=bool)
-        keep[1:][extra_pulses] = False
-        ttl = ttl[keep]
-
-    n_ttl = int(ttl.size)
-    n_frames = int(x.shape[0])
-    diff = n_ttl - n_frames
-    note: str
-    if diff == 0:
-        note = "N of frames match."
-    elif abs(diff) <= 2:
-        note = (
-            f"{abs(diff)} frame TTL mismatch within tolerance; "
-            f"aligned by truncating to common length. {_mismatch_details()}."
-        )
-        _warn(note)
-        n = min(n_ttl, n_frames)
-        ttl = ttl[:n]
-        x = x[:n, :]
-        y = y[:n, :]
-    elif diff > 0 and abs(diff) < fps:
-        note = (
-            f"{abs(diff)} extra TTL pulses; probably at the end of the recording. "
-            f"Truncated TTL. {_mismatch_details()}."
-        )
-        _warn(note)
-        ttl = ttl[:n_frames]
-    elif diff < 0 and abs(diff) < fps:
-        note = (
-            f"{abs(diff)} extra video frames; probably at the beginning/end of recording. "
-            f"Truncated tracking. {_mismatch_details()}."
-        )
-        _warn(note)
-        x = x[:n_ttl, :]
-        y = y[:n_ttl, :]
-    elif abs(diff) > 60 * fps:
-        note = f"More than 1 minute frame/TTL mismatch; interpolated timestamps over TTL span. {_mismatch_details()}."
-        _warn(note)
-        ttl = np.linspace(float(np.nanmin(ttl)), float(np.nanmax(ttl)), n_frames)
-    elif abs(diff) > 2 * fps:
-        note = f"More than 2 seconds frame/TTL mismatch; truncated the longer stream. {_mismatch_details()}."
-        _warn(note)
-        n = min(n_ttl, n_frames)
-        ttl = ttl[:n]
-        x = x[:n, :]
-        y = y[:n, :]
-    elif diff > 0 and ttl[0] > 1.0:
-        note = f"{diff} extra TTL pulses and first TTL > 1 s; assuming mismatch is at the end. {_mismatch_details()}."
-        _warn(note)
-        ttl = ttl[:n_frames]
-    else:
-        note = f"Unclassified camera/Intan mismatch; truncated to common length. {_mismatch_details()}."
-        _warn(note)
-        n = min(n_ttl, n_frames)
-        ttl = ttl[:n]
-        x = x[:n, :]
-        y = y[:n, :]
-
-    n_final = min(ttl.size, x.shape[0], y.shape[0])
-    return ttl[:n_final], x[:n_final, :], y[:n_final, :], note, warnings_out
+    """Public wired-camera helper. Unidentified missing pulses cannot be repaired by truncation."""
+    if len(x) != len(y):
+        raise ValueError("Tracking rows disagree")
+    candidate = CameraSyncCandidate("digital", 1, np.asarray(ttl, float).reshape(-1), False)
+    audit, notes = _pair_frames(candidate, np.arange(len(x)), fps, pulses_delta_range)
+    if context:
+        notes = [f"{context}: {note}" for note in notes]
+    return audit["timestamps"], np.asarray(x, float), np.asarray(y, float), "Matched frame IDs.", notes
 
 
 def inspect_dlc_ttl_sync(
@@ -826,6 +1029,8 @@ def inspect_dlc_ttl_sync(
     fallback_video_fps: float = 40.0,
     camera_adc_channel: int | None = None,
     camera_sync_selection: str | None = None,
+    terminal_extra: bool = False,
+    first_trigger_confirmed: bool = False,
 ) -> list[str]:
     """Check DLC row counts against camera TTL pulses without producing behavior output."""
     if camera_sync_selection == "video":
@@ -847,32 +1052,19 @@ def inspect_dlc_ttl_sync(
                 merge_by_folder[name] = merge_timestamps[idx, :]
 
     warnings_out: list[str] = []
+    gpio = prepare_gpio(basepath, output_dir or basepath, basename)
     for dlc_file in files:
-        table = load_dlc_tracking(dlc_file.path)
+        table = load_tracking_rows(dlc_file)
         fps = _read_video_fps(dlc_file.video_path) or fallback_video_fps
         if fps is None or fps <= 0:
             raise ValueError(
                 f"Could not determine video FPS for {dlc_file.folder_name}. "
                 "Set the Behavior tab fallback video FPS."
             )
-        ttl, _ttl_is_global = _load_local_or_global_ttl(
-            basepath=basepath,
-            basename=basename,
-            output_dir=output_dir,
-            dlc_file=dlc_file,
-            merge_interval=merge_by_folder.get(dlc_file.folder_name),
-            camera_adc_channel=camera_adc_channel,
-            camera_sync_selection=camera_sync_selection, fps=fps, n_frames=len(table.frame_index),
-            pulses_delta_range=pulses_delta_range,
-        )
-        _matched_t, _matched_x, _matched_y, _note, warn = match_frames_to_ttl(
-            ttl,
-            table.x,
-            table.y,
-            fps=fps,
-            pulses_delta_range=pulses_delta_range,
-            context=dlc_file.folder_name,
-        )
+        _, warn = _match_recording(basepath, basename, output_dir, dlc_file,
+                                   merge_by_folder.get(dlc_file.folder_name), table, fps,
+                                   pulses_delta_range, camera_sync_selection, camera_adc_channel,
+                                   gpio, terminal_extra, first_trigger_confirmed)
         warnings_out.extend(warn)
     return warnings_out
 
@@ -982,6 +1174,7 @@ def _build_behavior_struct(
     y_cm: np.ndarray,
     z_cm: np.ndarray,
     speed: np.ndarray,
+    acceleration: np.ndarray,
     trials: np.ndarray,
     epochs: Any,
     notes: list[str],
@@ -998,6 +1191,9 @@ def _build_behavior_struct(
         "linearized": np.empty((1, 0), dtype=np.float64),
         "units": "cm",
     }
+    keys = [_matlab_field_name(f"{name}_point") for name in x_field_names + y_field_names]
+    if len(set(keys)) != len(keys) or any(not k[0].isalpha() for k in keys):
+        raise ValueError("Keypoint labels collide or are invalid in MAT output")
     for idx, name in enumerate(x_field_names):
         if idx < x_cm.shape[1]:
             position[_matlab_field_name(f"{name}_point")] = _as_row(x_cm[:, idx])
@@ -1010,7 +1206,7 @@ def _build_behavior_struct(
         "timestamps": _as_row(timestamps),
         "position": position,
         "speed": _as_row(speed),
-        "acceleration": _as_row(np.concatenate(([0.0], np.diff(speed))) if speed.size else speed),
+        "acceleration": _as_row(acceleration),
         "trials": np.asarray(trials, dtype=np.float64).reshape(-1, 2) if np.asarray(trials).size else np.empty((0, 2)),
         "trialID": np.empty((0, 0), dtype=np.float64),
         "states": np.empty((1, 0), dtype=np.float64),
@@ -1035,6 +1231,70 @@ def _build_behavior_struct(
     }
 
 
+def tracking_source_stamp(files: list[DlcFile]) -> tuple:
+    """Bind GUI calibration and row masks to the input selection shown to the user."""
+    return tuple((item.folder_name, item.frame_range, item.camera_frames, source_stamp(item.path),
+                  source_stamp(item.video_path) if item.video_path else None) for item in files)
+
+
+def _tracking_receipt(base, output, name, recordings, video_only, gpio):
+    files = [] if video_only else [
+        _find_existing_mat(base, name, output, ".MergePoints.events.mat"),
+        _find_existing_mat(base, name, output, ".session.mat"),
+    ]
+    for record in recordings:
+        files.extend([record.path, record.video_path])
+        if not video_only and gpio is None:
+            for directory in dict.fromkeys([record.folder_path, output, base]):
+                for pattern in ("digitalIn.events.mat", "digitalin.dat", f"{name}.DigitalIn.events.mat",
+                                f"{name}.pulses.events.mat", f"{record.folder_name}.pulses.events.mat",
+                                "pulses.events.mat", f"{name}.xml"):
+                    path = directory / pattern
+                    if path.is_file():
+                        files.append(path)
+    return fingerprint([[(f.folder_name, str(f.path)) for f in recordings],
+                        [source_stamp(p) for p in dict.fromkeys(files) if p is not None],
+                        [gpio["processinginfo"][key] for key in ("inputFingerprint", "eventDigest")]
+                        if gpio is not None else None])
+
+
+def load_saved_behavior(path: Path) -> BehaviorProcessingResult:
+    """Open a saved track for display without treating its inputs as revalidated."""
+    saved = loadmat(path, simplify_cells=True)["behavior"]
+    t = np.asarray(saved["timestamps"], float).reshape(-1)
+    if (not len(t) or not np.isfinite(t).all() or np.any(np.diff(t) <= 0)
+            or any(np.size(saved["position"][k]) != len(t) for k in ("x", "y"))):
+        raise ValueError("Existing tracking is inconsistent")
+    info = saved.get("processinginfo", {})
+    args = info.get("varargin", {})
+    sync = info.get("synchronization", {})
+    result = BehaviorProcessingResult(saved, path)
+    if info.get("producer") != "PreprocessPipeline" or sync.get("schema") != 1:
+        result.warnings.append("Legacy behavior. Timing source is unverified.")
+        return result
+    records = np.atleast_1d(sync["recordings"]).reshape(-1)
+    mask = np.asarray(args["subSessionMask"]).reshape(-1)
+    indices = np.asarray(sync["standardRowToSourceRow"]).reshape(-1)
+    source_t = np.concatenate([np.atleast_1d(rec["timestamps"]) for rec in records])
+    recording_id = np.concatenate([np.full(np.size(rec["frameIndex"]), i + 1) for i, rec in enumerate(records)])
+    if sync["clock"] == "video":
+        expected = np.arange(len(source_t))
+    elif sync["clock"] == "neural_session_seconds":
+        expected = np.flatnonzero(np.concatenate([np.atleast_1d(rec["timeMapped"]) for rec in records]))
+    else:
+        raise ValueError("Unknown saved behavior clock")
+    if (not np.array_equal(indices, expected) or len(recording_id) != len(source_t)
+            or not np.array_equal(mask, recording_id[expected]) or not np.array_equal(t, source_t[expected])
+            or np.size(saved["speed"]) != len(t) or np.size(saved["acceleration"]) != len(t)
+            or bool(args["synchronized_to_ephys"]) != (sync["clock"] != "video")):
+        raise ValueError("Saved behavior disagrees with its frame correspondence")
+    result.sub_session_mask = mask
+    for rec in records:
+        source = Path(str(rec["tracking"]))
+        result.dlc_files.append(DlcFile(str(rec["recording"]), source.parent, source, 0))
+    return result
+
+
 def process_dlc_behavior(
     *,
     basepath: Path,
@@ -1057,26 +1317,32 @@ def process_dlc_behavior(
     overwrite: bool = False,
     save_mat: bool = True,
     export_dir: Path | None = None,
+    terminal_extra: bool = False,
+    first_trigger_confirmed: bool = False,
+    camera_decisions: dict[str, CameraDecision] | None = None,
+    expected_tracking: tuple | None = None,
+    excluded_frame_ids: dict[str, np.ndarray] | None = None,
 ) -> BehaviorProcessingResult:
     basepath = Path(basepath).resolve()
     basename = basename or _basename(basepath)
     if output_dir is None:
         raise ValueError("output_dir is required for behavior processing.")
     output_dir = Path(output_dir).resolve()
+    from .behavior_output import require_local
+    require_local(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     export_dir = Path(export_dir).resolve() if export_dir is not None else output_dir
     out_path = export_dir / f"{basename}.animal.behavior.mat"
-    if out_path.exists() and not overwrite and save_mat:
-        return BehaviorProcessingResult(
-            behavior=loadmat(out_path, simplify_cells=True).get("behavior", {}),
-            output_path=out_path,
-        )
-
     video_time = camera_sync_selection == "video"
+    if save_mat and not video_time:
+        from .mergepoints import prepare_behavior_timeline
+        prepare_behavior_timeline(basepath, output_dir, basename)
     foldernames, merge_timestamps = (
         (None, None) if video_time else _load_mergepoints(basepath, basename, output_dir)
     )
     dlc_files = discover_dlc_files(basepath, output_dir=output_dir, basename=basename, video_only=video_time)
+    if expected_tracking is not None and tracking_source_stamp(dlc_files) != expected_tracking:
+        raise ValueError("Tracking files, videos or recording order changed. Select the basepath again and recalibrate.")
     if not dlc_files:
         raise FileNotFoundError(f"No keypoint tracking CSV/H5 files found under {basepath}")
 
@@ -1128,23 +1394,68 @@ def process_dlc_behavior(
     all_y: list[np.ndarray] = []
     all_ratio_rows: list[np.ndarray] = []
     all_subsession_mask: list[np.ndarray] = []
-    all_trials: list[np.ndarray] = []
     notes: list[str] = []
     warnings_out: list[str] = []
     x_field_names: list[str] = []
     y_field_names: list[str] = []
     video_offset = 0.0
     video_timing: list[dict[str, Any]] = []
+    audits = []
+    landmark_order = []
+    gpio = None if video_time else prepare_gpio(basepath, output_dir, basename, overwrite=overwrite)
+    receipt = _tracking_receipt(basepath, output_dir, basename, dlc_files, video_time, gpio)
+    # GUI edits refer to original video frames. Legacy clean_mask refers to output rows.
+    rejected = {}
+    recording_names = {item.folder_name for item in dlc_files}
+    for name, ids in (excluded_frame_ids or {}).items():
+        ids = np.asarray(ids)
+        if (ids.ndim != 1 or not np.issubdtype(ids.dtype, np.integer) or np.any(ids < 0)
+                or name not in recording_names):
+            raise ValueError(f"Invalid source frame exclusions for {name}")
+        rejected[name] = np.unique(ids.astype(np.int64))
+    mask_key = hashlib.sha256(np.asarray(clean_mask, bool).tobytes()).hexdigest() if clean_mask is not None else None
+    if rejected:
+        mask_key = [mask_key, {name: hashlib.sha256(ids.tobytes()).hexdigest() for name, ids in rejected.items()}]
+    if camera_decisions is not None and (video_time or set(camera_decisions) != recording_names):
+        raise ValueError("Camera timing decisions do not match the recording selection")
+    option_values = [
+        int(primary_coords), primary_point, float(likelihood), float(pulses_delta_range),
+        ratio_values.tolist(), float(interpolate_gap_sec), fallback_video_fps, camera_adc_channel,
+        camera_sync_selection, bool(terminal_extra), bool(first_trigger_confirmed),
+        mask_key,
+    ]
+    if camera_decisions:
+        option_values.append({name: vars(item) for name, item in camera_decisions.items()})
+    options = fingerprint(option_values)
+    if out_path.is_file() and not overwrite and save_mat:
+        result = load_saved_behavior(out_path)
+        info = result.behavior.get("processinginfo", {})
+        sync = info.get("synchronization", {})
+        if (info.get("product") != "behavior" or info.get("basename") != basename
+                or sync.get("inputFingerprint") != receipt or sync.get("optionsFingerprint") != options
+                or sync.get("clock") != ("video" if video_time else "neural_session_seconds")):
+            raise ValueError("Saved behavior differs from the requested inputs or settings. Use Load to inspect.")
+        result.warnings.append("Reused matching tracking output")
+        return result
+    version = output_version(out_path, "behavior", overwrite=overwrite) if save_mat else None
     if video_time:
         notes.append(
             "Video time uses frame index / FPS. Videos are concatenated in folder-name order; "
             "recording gaps are unknown and timestamps are not synchronized to electrophysiology."
         )
 
+    source_masks = []
     for dlc_file in dlc_files:
-        table = _apply_likelihood_filter(load_dlc_tracking(dlc_file.path), likelihood)
+        table = _apply_likelihood_filter(load_tracking_rows(dlc_file), likelihood)
         primary_idx = resolve_dlc_primary_index(table, primary_coords=primary_coords, primary_point=primary_point)
-        table = reorder_dlc_primary(table, primary_idx)
+        if not landmark_order:
+            table = reorder_dlc_primary(table, primary_idx)
+            landmark_order = table.point_names
+        else:
+            if set(landmark_order) != set(table.point_names):
+                raise ValueError(f"Inconsistent tracking landmarks in {dlc_file.path}")
+            order = [table.point_names.index(n) for n in landmark_order]
+            table.x, table.y = table.x[:, order], table.y[:, order]
         recorded_fps = _read_video_fps(dlc_file.video_path)
         fps = recorded_fps or fallback_video_fps
         if fps is None or fps <= 0:
@@ -1166,6 +1477,9 @@ def process_dlc_behavior(
                 )
             matched_t = frames / fps + video_offset
             matched_x, matched_y = table.x, table.y
+            audit = dict(frameIndex=frames, nativeTime=frames / fps, timestamps=matched_t,
+                         recording=dlc_file.folder_name, input="video", timeMapped=np.zeros(frames.size, bool),
+                         video=str(dlc_file.video_path), tracking=str(dlc_file.path))
             note = f"video time, {fps:g} Hz, offset={video_offset:g} s"
             warn = []
             video_timing.append({
@@ -1180,26 +1494,23 @@ def process_dlc_behavior(
             if matched_t.size:
                 video_offset = float(matched_t[-1] + 1.0 / fps)
         else:
-            ttl, ttl_is_global = _load_local_or_global_ttl(
-                basepath=basepath,
-                basename=basename,
-                output_dir=output_dir,
-                dlc_file=dlc_file,
-                merge_interval=merge_interval,
-                camera_adc_channel=camera_adc_channel,
-                camera_sync_selection=camera_sync_selection, fps=fps, n_frames=len(table.frame_index),
-                pulses_delta_range=pulses_delta_range,
-            )
-            matched_t, matched_x, matched_y, note, warn = match_frames_to_ttl(
-                ttl,
-                table.x,
-                table.y,
-                fps=fps,
-                pulses_delta_range=pulses_delta_range,
-                context=dlc_file.folder_name,
-            )
-            if not ttl_is_global and merge_interval is not None:
-                matched_t = matched_t + float(merge_interval[0])
+            audit, warn = _match_recording(basepath, basename, output_dir, dlc_file,
+                                           merge_interval, table, fps, pulses_delta_range,
+                                           camera_sync_selection, camera_adc_channel, gpio, terminal_extra,
+                                           first_trigger_confirmed, camera_decisions[dlc_file.folder_name]
+                                           if camera_decisions is not None else None)
+            take = audit["timeMapped"]
+            matched_t = audit["timestamps"][take]
+            matched_x, matched_y = table.x[take], table.y[take]
+            note = f"{audit['input']}, {len(matched_t)} of {len(take)} frames mapped"
+        if rejected:
+            ids = rejected.get(dlc_file.folder_name, np.empty(0, dtype=np.int64))
+            drop = np.isin(audit["frameIndex"], ids)
+            if np.count_nonzero(drop) != ids.size:
+                raise ValueError(f"Excluded frames are outside the selected tracking data for {dlc_file.folder_name}")
+            audit["excludedFrameIndex"] = ids
+            source_masks.append(~drop)
+        audits.append(audit)
         all_t.append(matched_t)
         all_x.append(matched_x)
         all_y.append(matched_y)
@@ -1207,11 +1518,6 @@ def process_dlc_behavior(
             np.full(matched_t.shape, ratio_by_folder[dlc_file.folder_name], dtype=np.float64)
         )
         all_subsession_mask.append(np.full(matched_t.shape, len(all_subsession_mask) + 1, dtype=np.int32))
-        if matched_t.size:
-            if merge_interval is not None:
-                all_trials.append(np.asarray(merge_interval, dtype=np.float64).reshape(1, 2))
-            else:
-                all_trials.append(np.asarray([[float(matched_t[0]), float(matched_t[-1])]], dtype=np.float64))
         notes.append(f"{dlc_file.folder_name}: {note}")
         warnings_out.extend(warn)
         if not x_field_names or len(table.x_field_names) > len(x_field_names):
@@ -1232,35 +1538,49 @@ def process_dlc_behavior(
         y_pixels[row : row + n_rows, :n_cols] = y_arr
         row += n_rows
 
-    order = np.argsort(timestamps)
-    timestamps = timestamps[order]
-    pixel_to_cm_rows = pixel_to_cm_rows[order]
-    sub_session_mask = sub_session_mask[order]
-    x_cm = x_pixels[order, :] / pixel_to_cm_rows[:, None]
-    y_cm = y_pixels[order, :] / pixel_to_cm_rows[:, None]
+    if not timestamps.size or not np.isfinite(timestamps).all() or np.any(np.diff(timestamps) <= 0):
+        raise ValueError("Tracking time must increase in the saved recording order")
+    source_rows = np.concatenate([a["frameIndex"] for a in audits])
+    mapped_rows = (np.arange(len(timestamps)) if video_time else
+                   np.flatnonzero(np.concatenate([a["timeMapped"] for a in audits])))
+    boundaries = np.r_[True, (np.diff(sub_session_mask) != 0) | (np.diff(source_rows[mapped_rows]) != 1)]
+    runs = boundaries.cumsum()
+    x_cm = x_pixels / pixel_to_cm_rows[:, None]
+    y_cm = y_pixels / pixel_to_cm_rows[:, None]
     z_cm = np.empty((timestamps.size, 0), dtype=np.float64)
 
+    # Long scorer prefixes can truncate the landmark and axis in MATLAB.
+    fields = [_matlab_field_name(f"{name}_point") for name in x_field_names + y_field_names]
+    if len(set(fields)) != len(fields):
+        x_field_names = [f"{name}_x" for name in landmark_order]
+        y_field_names = [f"{name}_y" for name in landmark_order]
+
+    mask = np.ones(timestamps.size, dtype=bool)
+    if rejected:
+        # Match within each recording before discarding unmapped rows. Frame IDs can
+        # repeat across recordings and can be sparse within a shared video range.
+        mask = np.concatenate(source_masks)[mapped_rows]
     if clean_mask is not None:
-        mask = np.asarray(clean_mask, dtype=bool).reshape(-1)
-        if mask.size != timestamps.size:
-            raise ValueError(f"clean_mask length {mask.size} does not match tracking length {timestamps.size}")
+        rows = np.asarray(clean_mask, dtype=bool).reshape(-1)
+        if rows.size != timestamps.size:
+            raise ValueError(f"clean_mask length {rows.size} does not match tracking length {timestamps.size}")
+        mask &= rows
+    if rejected or clean_mask is not None:
         x_cm[~mask, :] = np.nan
         y_cm[~mask, :] = np.nan
         notes.append(f"outlier_clean_mask: rejected_frames={int(np.sum(~mask))}")
-    else:
-        mask = np.ones(timestamps.size, dtype=bool)
 
     if interpolate_gap_sec > 0:
         before_nan = int(np.sum(~np.isfinite(x_cm)) + np.sum(~np.isfinite(y_cm)))
-        x_cm = interpolate_short_gaps_by_epoch(x_cm, timestamps, interpolate_gap_sec, sub_session_mask)
-        y_cm = interpolate_short_gaps_by_epoch(y_cm, timestamps, interpolate_gap_sec, sub_session_mask)
+        x_cm = interpolate_short_gaps_by_epoch(x_cm, timestamps, interpolate_gap_sec, runs)
+        y_cm = interpolate_short_gaps_by_epoch(y_cm, timestamps, interpolate_gap_sec, runs)
         after_nan = int(np.sum(~np.isfinite(x_cm)) + np.sum(~np.isfinite(y_cm)))
         notes.append(f"interpolated_short_gaps: filled_values={before_nan - after_nan}, threshold_sec={interpolate_gap_sec}")
 
     speed = _speed_from_xy(timestamps, x_cm[:, 0], y_cm[:, 0])
-    if video_time:
-        speed[np.flatnonzero(np.diff(sub_session_mask)) + 1] = np.nan
-    trials = np.vstack(all_trials) if all_trials else np.empty((0, 2), dtype=np.float64)
+    speed[boundaries] = np.nan
+    acceleration = np.r_[np.nan, np.diff(speed) / np.diff(timestamps)]
+    trials = np.empty((0, 2), dtype=np.float64)  # Recording intervals are not task trials.
     epochs = np.empty((0,), dtype=object) if video_time else _session_epochs(basepath, basename, output_dir)
     settings = {
         "basepath": str(basepath),
@@ -1274,12 +1594,15 @@ def process_dlc_behavior(
         "synchronized_to_ephys": not video_time,
         "pulses_delta_range": float(pulses_delta_range),
         "pixel_to_cm_ratio": summary_pixel_to_cm_ratio,
-        "pixel_to_cm_ratios_by_folder": {folder: float(ratio) for folder, ratio in ratio_by_folder.items()},
+        "calibrationNames": np.asarray(list(ratio_by_folder), dtype=object),
+        "calibrationRatios": np.asarray(list(ratio_by_folder.values()), dtype=float),
         "interpolate_gap_sec": float(interpolate_gap_sec),
-        "fallback_video_fps": None if fallback_video_fps is None else float(fallback_video_fps),
+        "fallback_video_fps": np.nan if fallback_video_fps is None else float(fallback_video_fps),
         "subSessionMask": sub_session_mask.reshape(1, -1),
         "subSessionNames": np.asarray([item.folder_name for item in dlc_files], dtype=object),
     }
+    if all(re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,62}", k) for k in ratio_by_folder):
+        settings["pixel_to_cm_ratios_by_folder"] = ratio_by_folder
     if video_time:
         settings["timebase"] = "concatenated_video"
         settings["video_timing"] = np.asarray(video_timing, dtype=object)
@@ -1290,6 +1613,7 @@ def process_dlc_behavior(
         y_cm=y_cm,
         z_cm=z_cm,
         speed=speed,
+        acceleration=acceleration,
         trials=trials,
         epochs=epochs,
         notes=notes,
@@ -1302,9 +1626,20 @@ def process_dlc_behavior(
         y_field_names=y_field_names,
         pixel_to_cm_ratio=summary_pixel_to_cm_ratio,
     )
+    behavior["processinginfo"]["synchronization"] = dict(
+        schema=1, clock="video" if video_time else "neural_session_seconds",
+        recordings=np.asarray(audits, dtype=object), standardRowToSourceRow=mapped_rows,
+        inputFingerprint=receipt, optionsFingerprint=options, indexBase=0, cleanMask=mask,
+        accelerationUnits="cm/s^2", terminalExtra=any(r.get("terminalExtra", False) for r in audits),
+        gpioFingerprint=gpio["processinginfo"]["inputFingerprint"] if gpio is not None else "",
+    )
     if save_mat:
-        export_dir.mkdir(parents=True, exist_ok=True)
-        savemat(out_path, {"behavior": behavior}, do_compression=True, long_field_names=True)
+        if receipt != _tracking_receipt(basepath, output_dir, basename, dlc_files, video_time, gpio):
+            raise ValueError("Tracking inputs changed while exporting")
+        if gpio is not None:
+            prepare_gpio(basepath, output_dir, basename, save=True, overwrite=overwrite,
+                         expected=gpio["processinginfo"]["inputFingerprint"])
+        publish(out_path, "behavior", behavior, version)
     return BehaviorProcessingResult(
         behavior=behavior,
         output_path=out_path,

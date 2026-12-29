@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "preprocess-pipeline"
-version = "0.1.0"
+version = "0.2.0"
 description = "Preprocessing and postprocessing pipeline for spike sorting and neural data analysis."
 readme = "README.md"
 requires-python = ">=3.10,<3.13"
@@ -51,4 +51,5 @@ where = ["."]
 include = ["src", "src.*"]
 
 [tool.setuptools.package-data]
+"src.preprocess" = ["wildx_clock_bridge.cs"]
 "src.preprocess.gui" = ["assets/*.svg"]

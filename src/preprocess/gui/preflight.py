@@ -232,7 +232,7 @@ def run_preflight(settings: PipelineGuiSettings, mode: RunMode) -> list[CheckRes
     checks: list[CheckResult] = []
     basepath = settings.basepath_path
     output_dir = settings.local_output_dir
-    if mode in ("all", "preprocess"):
+    if mode in ("all", "preprocess", "preprocess_postprocess"):
         from ..segments import validate_settings
         try:
             validate_settings(settings)
@@ -247,9 +247,18 @@ def run_preflight(settings: PipelineGuiSettings, mode: RunMode) -> list[CheckRes
         chanmap_path = None
         checks.append(CheckResult("Recording metadata", "error", str(exc)))
 
+    prior = None
+    if mode in ("sorting", "sorting_postprocess"):
+        from ..products import sorting_input
+
+        try:
+            prior = sorting_input(settings)
+            checks.append(CheckResult("Existing spike DAT", "ok", str(prior.dat_path)))
+        except (OSError, KeyError, TypeError, ValueError) as exc:
+            checks.append(CheckResult("Existing spike DAT", "error", str(exc)))
     checks.append(_check_path("Basepath", basepath, must_be_dir=True))
     if (
-        mode in ("all", "preprocess")
+        mode in ("all", "preprocess", "preprocess_postprocess")
         and settings.existing_session_dir
         and settings.preprocess_source_path is None
     ):
@@ -262,7 +271,7 @@ def run_preflight(settings: PipelineGuiSettings, mode: RunMode) -> list[CheckRes
             )
         )
     source = settings.preprocess_source_path
-    if mode in ("all", "preprocess") and output_dir is not None:
+    if mode in ("all", "preprocess", "preprocess_postprocess") and output_dir is not None:
         from src.preprocess.multiday import _common_parent, _safe_name, active_multi_day_sessions, check_multiday_outputs
 
         try:
@@ -284,7 +293,7 @@ def run_preflight(settings: PipelineGuiSettings, mode: RunMode) -> list[CheckRes
         checks.append(CheckResult("Local output", "ok" if output_dir.parent.exists() else "warn", str(output_dir)))
 
     selected_paths = None
-    if mode in ("all", "preprocess") and not settings.multi_day_enabled and source is not None and (
+    if mode in ("all", "preprocess", "preprocess_postprocess") and not settings.multi_day_enabled and source is not None and (
         settings.subsession_order or settings.subsession_exclusions
     ):
         try:
@@ -301,7 +310,7 @@ def run_preflight(settings: PipelineGuiSettings, mode: RunMode) -> list[CheckRes
     np_recordings = []
     if basepath is not None:
         acquisition_root = source or basepath
-        if mode in ("all", "preprocess") and has_wildx_np_marker(acquisition_root):
+        if mode in ("all", "preprocess", "preprocess_postprocess") and has_wildx_np_marker(acquisition_root):
             try:
                 np_recordings = session_recordings(selected_paths if selected_paths is not None else discover_subsessions(
                     acquisition_root, sort_files=True, alt_sort=None, ignore_folders=[],
@@ -331,15 +340,15 @@ def run_preflight(settings: PipelineGuiSettings, mode: RunMode) -> list[CheckRes
                     checks.append(CheckResult("NP sorter", "error", "Select kilosort4; NP uses independent probe partitions"))
                 if pp.remove_ttl_artifacts or pp.remove_highamp_artifacts:
                     checks.append(CheckResult("NP artifact interpolation", "error", "Disable artifact removal for this NP route"))
-                if settings.preprocess.analog_inputs or settings.preprocess.digital_inputs:
-                    checks.append(CheckResult("WILDX NP sensor export", "error",
-                                              "Disable analog/digital export; the mixed sensor stream needs its own decoder"))
+                if settings.preprocess.analog_inputs:
+                    checks.append(CheckResult("WILDX NP analog export", "error",
+                                              "Disable analog inputs. Use Behavior for WILDX IMU."))
                 if settings.preprocess.state_score:
                     checks.append(CheckResult("WILDX NP state scoring", "error",
                                               "Disable state scoring until AP/LF time alignment is verified"))
             except (OSError, ValueError, KeyError, TypeError, IndexError) as exc:
                 checks.append(CheckResult("WILDX NP metadata", "error", str(exc)))
-        xml = settings.resolved_xml_path()
+        xml = prior.dat_path.with_suffix(".xml") if prior is not None else settings.resolved_xml_path()
         checks.append(
             CheckResult(
                 "Session XML",
@@ -366,7 +375,7 @@ def run_preflight(settings: PipelineGuiSettings, mode: RunMode) -> list[CheckRes
                 )
             )
 
-    if mode in ("all", "preprocess", "postprocess"):
+    if mode != "noise_label":
         workspace_text = settings.execution.workspace.strip()
         if workspace_text:
             workspace = Path(workspace_text).expanduser()
@@ -422,7 +431,7 @@ def run_preflight(settings: PipelineGuiSettings, mode: RunMode) -> list[CheckRes
                         + f", GPU={resource.gpu_count}",
                     )
                 )
-        if mode in ("all", "preprocess"):
+        if mode in ("all", "preprocess", "preprocess_postprocess"):
             if chanmap_path is None:
                 checks.append(CheckResult("chanMap", "warn", "not set"))
             else:
@@ -442,14 +451,14 @@ def run_preflight(settings: PipelineGuiSettings, mode: RunMode) -> list[CheckRes
             settings,
             apply_preprocess=settings.postprocess.apply_preprocess if mode == "postprocess" else None,
         )
-        if local_cmr is not None and (
+        if mode not in ("sorting", "sorting_postprocess") and local_cmr is not None and (
             mode == "postprocess" or settings.preprocess.save_concatenated_dat
             or settings.preprocess.remove_ttl_artifacts or settings.preprocess.remove_highamp_artifacts
         ):
             checks.append(local_cmr)
         sorter = (
             settings.preprocess.sorter
-            if mode in ("all", "preprocess") and settings.preprocess.run_sorter
+            if mode in ("all", "preprocess", "sorting", "sorting_postprocess") and settings.preprocess.run_sorter
             else None
         )
         if sorter and sorter.lower() != "disabled":
@@ -466,6 +475,12 @@ def run_preflight(settings: PipelineGuiSettings, mode: RunMode) -> list[CheckRes
                 else:
                     checks.append(CheckResult("MATLAB path", "ok", "auto-detect from PATH"))
 
+    if mode == "preprocess_postprocess":
+        try:
+            target = settings.postprocess_sorting_folder()
+            checks.append(_check_path("Existing sorting result", target, must_be_dir=True))
+        except (OSError, ValueError) as exc:
+            checks.append(CheckResult("Existing sorting result", "error", str(exc)))
     if mode in ("postprocess", "noise_label"):
         phy = settings.postprocess.sorting_phy_folder.strip()
         try:
@@ -571,7 +586,7 @@ def run_preflight(settings: PipelineGuiSettings, mode: RunMode) -> list[CheckRes
                     )
         else:
             checks.append(CheckResult("basename.dat", "error", "basepath is required to resolve local_root/<basename>/<basename>.dat"))
-    elif mode == "all" and settings.preprocess.save_concatenated_dat:
+    elif mode in ("all", "sorting_postprocess"):
         checks.append(CheckResult("Postprocess target", "ok", "will use sorter output from this run"))
 
     if settings.preprocess.overwrite or settings.postprocess.overwrite:

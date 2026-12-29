@@ -278,6 +278,7 @@ def build_session_struct(
     bad_channels_1based: list[int],
     merge_data: MergePointsData,
     xml_meta: SessionXmlMeta,
+    detect_sorting: bool = True,
 ) -> dict[str, Any]:
     if session_basepath_mode not in {"local", "source"}:
         raise ValueError(
@@ -315,7 +316,9 @@ def build_session_struct(
 
     chan_coords: dict[str, Any] = {"layout": "poly2", "verticalSpacing": 10}
     kilosort_setdiff_channels: np.ndarray | None = None
-    chan_coords_from_kilosort, kilosort_group_count = _extract_kilosort_metadata(source_basepath, n_channels)
+    chan_coords_from_kilosort, kilosort_group_count = (
+        _extract_kilosort_metadata(source_basepath, n_channels) if detect_sorting else (None, None)
+    )
     if chan_coords_from_kilosort is not None:
         chan_coords = chan_coords_from_kilosort
     physical_coords_path = local_basepath / f"{basename}.chanCoords.channelInfo.mat"
@@ -375,7 +378,7 @@ def build_session_struct(
     if kilosort_setdiff_channels is not None:
         session["channelTags"]["KiloSort_setdiff"] = {"channels": kilosort_setdiff_channels}
 
-    spike_sorting = _detect_spike_sorting(source_basepath, basename, n_channels)
+    spike_sorting = _detect_spike_sorting(source_basepath, basename, n_channels) if detect_sorting else None
     if spike_sorting is not None:
         session["spikeSorting"] = np.asarray([spike_sorting], dtype=object)
 

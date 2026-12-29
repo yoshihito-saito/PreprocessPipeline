@@ -120,3 +120,83 @@ def prepare_preprocess_settings(settings: Any) -> dict[str, Any]:
     print(f"Bad channels: {bad_channels}", flush=True)
     settings.chanmap_path = str(chanmap_path)
     return payload
+
+
+def prepare_session_products(settings, *, merged_ap=None, refresh_session=False) -> list[Path]:
+    """Prepare session and signal products independently of spike sorting."""
+    from .behavior_output import require_local
+    from .paths import reject_links
+    from .products import existing_product
+    from .wildx_np import ensure_separate_output
+
+    source, output = settings.preprocess_source_path, settings.local_output_dir
+    if settings.multi_day_enabled or source is None or output is None or source.name != output.name:
+        raise ValueError("Select one original Basepath and its matching Local work directory.")
+    require_local(output)
+    ensure_separate_output(output, source)
+    p = settings.preprocess
+    name = settings.basename
+    session = output / f"{name}.session.mat"
+    merge = output / f"{name}.MergePoints.events.mat"
+    for path in (session, merge, output / "chanMap.mat", output / f"{name}.lfp",
+                 output / "analogin.dat", output / "digitalin.dat", output / "digitalIn.events.mat"):
+        reject_links(path)
+    if merged_ap is not None:
+        prior = existing_product(output, source, session.name, overwrite=p.overwrite and refresh_session)
+        if prior is not None:
+            session = prior
+            merge = session.parent / merge.name
+        from .astersort import prepare_local_session
+        from .channel_layout import assert_channel_map_geometry, load_channel_layout
+        from .gpio import prepare_gpio
+        from .segments import read_segments
+
+        paths, chanmap, scale, unconfirmed = merged_ap
+        if p.make_lfp or p.state_score or p.analog_inputs:
+            raise ValueError("Merged WILD-X AP supports Session & Events with Digital. Use Behavior for IMU.")
+        if session.exists():
+            info = read_segments(session.parent, require_omitted=True)
+            if [Path(row["path"]).resolve() for row in info["segments"]] != paths:
+                raise ValueError("The local session uses different WILD-X segments or a different order.")
+            layout = load_channel_layout(chanmap, info["channels"])
+            assert_channel_map_geometry(
+                layout, load_channel_layout(session.parent / "chanMap.mat", info["channels"]), context="WILD-X session",
+            )
+            bad = set(p.reject_channels) | set(layout["chanMap0ind"][~layout["connected"]])
+            if not (p.overwrite and refresh_session) and set(info["bad_channels"]) != bad:
+                raise ValueError("The local WILD-X session uses a different bad-channel selection.")
+        if not session.exists() or (p.overwrite and refresh_session):
+            if scale is None:
+                raise ValueError("The local session changed. Review the WILD-X recording again.")
+            prepare_local_session(output, source.resolve(), paths, [], chanmap, p.reject_channels,
+                                  scale, unconfirmed=unconfirmed, refresh=p.overwrite and refresh_session)
+        files = [session, merge, session.parent / "chanMap.mat"]
+        if p.digital_inputs:
+            if prepare_gpio(source, output, name, save=True, overwrite=p.overwrite,
+                            require_local=p.overwrite) is None:
+                raise ValueError("Missing WILD-X recording order for digital export.")
+            files.append(existing_product(output, source, "digitalIn.events.mat"))
+        return files
+
+    from copy import deepcopy
+
+    from .pipeline import run_preprocess_session
+    from .products import saved_session_products
+
+    reusable = saved_session_products(settings)
+    if reusable is not None:
+        return reusable
+
+    # Use the same channel selection, epoch order, event readers and LF writer as sorting.
+    # Keep the verified preview paths intact for a following Postprocess step.
+    job = deepcopy(settings)
+    refresh_metadata = p.overwrite and refresh_session and not (output / f"{name}.dat").exists()
+    job.preprocess.overwrite = refresh_metadata
+    job.preprocess.run_sorter = False
+    prepare_preprocess_settings(job)
+    config = job.to_preprocess_config()
+    config.overwrite = p.overwrite
+    result = run_preprocess_session(config, session_products_only=True, refresh_metadata=refresh_metadata)
+    return [result.session_mat_path, result.mergepoints_mat_path, output / "chanMap.mat",
+            *result.intermediate_dat_paths.values(), *result.digital_event_paths, *result.analog_event_paths,
+            *([result.lfp_path] if result.lfp_path else []), *result.state_score_paths]

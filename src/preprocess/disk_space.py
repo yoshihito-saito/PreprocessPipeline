@@ -113,7 +113,8 @@ def preprocess_space_components(
         pending("sleep scoring", f"{basename}.SleepState.states.mat", 4 * lfp_bytes)
 
     ttl = str(config.artifact_ttl_group_mode).lower() != "none"
-    if config.export_intermediate_dat or config.analog_inputs or config.digital_inputs or ttl:
+    sidecars = getattr(catalog, "source_type", None) != "wildx_np"
+    if sidecars and (config.export_intermediate_dat or config.analog_inputs):
         # Conservative for mixed acquisitions and missing epochs that are
         # materialized as zeros. Use the output ADC width, not source size.
         analog_samples = max(
@@ -121,6 +122,7 @@ def preprocess_space_components(
             sum(int(value or 0) for value in catalog.analog_sample_counts_by_subsession),
         )
         pending("analog sidecar", "analogin.dat", analog_samples * max(1, catalog.board_adc_channels) * 2)
+    if sidecars and (config.export_intermediate_dat or config.digital_inputs or ttl):
         pending("digital sidecar", "digitalin.dat", samples * max(1, catalog.board_digital_word_channels) * 2)
     if config.export_intermediate_dat:
         for name, paths in (

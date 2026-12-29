@@ -114,6 +114,7 @@ class PostprocessConfig:
     # Appended to preserve positional construction of older configurations.
     xml_path: Path | None = None
     binary_offset: int = 0
+    local_output_root: Path | None = None
 
 
 @dataclass
