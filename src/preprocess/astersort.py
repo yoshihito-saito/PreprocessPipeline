@@ -2,8 +2,9 @@
 import csv
 import hashlib
 import json
+import posixpath
 import re
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import numpy as np
 from scipy.io import savemat
@@ -34,7 +35,47 @@ def _same_inputs(actual, expected):
 
 
 def _export_name(name):
-    return bool(re.fullmatch(r"all|probe_-?\d+", name))
+    return bool(re.fullmatch(r"all|probe_-?\d+|Astersort_(?:probe\d+|all)_\d{8}_\d{6}_\d+", name, re.I))
+
+
+def discover_runs(local, storage):
+    """Look one level below each session. Prefer the working copy of a given run."""
+    seen = set()
+    for location, root in (("Local", local), ("Storage", storage)):
+        if root is None or not root.is_dir():
+            continue
+        candidates = [root] if (root / "sorting_run.toml").is_file() else sorted(
+            p for p in root.iterdir() if p.name.casefold() not in seen and p.is_dir()
+            and (p / "sorting_run.toml").is_file()
+        )
+        for run in candidates:
+            key = run.name.casefold()
+            if key not in seen:
+                seen.add(key)
+                yield location, run
+
+
+def _stored(path):
+    return PurePosixPath(str(path).replace("\\", "/"))
+
+
+def _old_run(run, report):
+    """A relocated run must bind each export to one original directory."""
+    previous = report.get("work_directory")
+    if not previous or _same_inputs([previous], [run]):
+        return None
+    old = _stored(previous)
+    if (old.name != run.name or ".." in old.parts
+            or _stored(report.get("configuration_snapshot", "")) != old / "configuration.toml"
+            or not (run / "configuration.toml").is_file()):
+        raise ValueError(f"Cannot identify relocated AsterSort run: {run}")
+    return old
+
+
+def _matches_export(folder, recorded, old):
+    if old is None:
+        return _same_inputs([recorded], [folder])
+    return _stored(recorded) == old / folder.name
 
 
 def exports(folder):
@@ -60,17 +101,25 @@ def exports(folder):
     if individual and not direct:
         raise ValueError(f"Incomplete AsterSort export: missing {folder / 'native_sorting.toml'}")
     paths = [folder] if direct else children
+    old = None
     if final.exists():
-        results = _toml(final).get("results", [])
+        report = _toml(final)
+        old = _old_run(run, report)
+        results = report.get("results", [])
         expected = {}
         for item in results:
-            target = Path(item["output_directory"])
+            # Pass an absolute native path to samefile on Windows. Converting a
+            # PurePosixPath via its parts can turn C:/... into drive-relative C:...
+            recorded = item["output_directory"]
+            target = _stored(recorded) if old is not None else Path(recorded)
             if individual and target.name != folder.name:
                 continue
-            if target.name in expected or not any(p.name == target.name and p.samefile(target) for p in paths):
+            if target.name in expected or not any(
+                    p.name == target.name and _matches_export(p, recorded, old) for p in paths):
                 raise ValueError(f"Missing or mismatched AsterSort output {target} in {final}")
             expected[target.name] = set(item["selected_probe_ids"])
-        if not individual and jobs and jobs != set(expected):
+        planned = {f"probe_{p}" for ids in expected.values() for p in ids}
+        if not individual and jobs and jobs != planned:
             raise ValueError(f"Planned probe jobs disagree with completed outputs: {final}")
         if not expected or set(expected) != {p.name for p in paths}:
             raise ValueError(f"Incomplete AsterSort results or unexpected exports: {final}")
@@ -81,10 +130,11 @@ def exports(folder):
         if not receipt.is_file():
             raise ValueError(f"Incomplete AsterSort export: missing {receipt}")
         native = _toml(receipt)
-        if "output_directory" in native and not path.samefile(native["output_directory"]):
+        if ("output_directory" in native or old is not None) and not _matches_export(
+                path, native.get("output_directory", ""), old):
             raise ValueError(f"Wrong output_directory in {receipt}")
-        if path.name.startswith("probe_") and _export_name(path.name) and (
-                native.get("selected_probe_ids") != [int(path.name[6:])]):
+        port = re.fullmatch(r"probe_(-?\d+)|Astersort_probe(\d+)_\d{8}_\d{6}_\d+", path.name, re.I)
+        if port and native.get("selected_probe_ids") != [int(port[1] or port[2])]:
             raise ValueError(f"Probe selection disagrees with directory: {receipt}")
         if native.get("algorithm") != "AsterSort":
             raise ValueError(f"Not an AsterSort receipt: {receipt}")
@@ -104,7 +154,7 @@ def _vector(folder, name):
     return data.astype(np.int64, copy=False)
 
 
-def _validate_contacts(folder, run, columns, channels, probes, geometry, width, tables, native, retained_map):
+def _validate_contacts(folder, run, columns, channels, probes, geometry, width, tables, native, retained_map, archive):
     # Native channel_map is indexed by active contact; its values are DAT columns.
     report = run / "sorting_run.toml"
     verified = (folder / "channel_probe.npy").is_file() or any("probe_ids" in t for _, t in tables)
@@ -131,7 +181,7 @@ def _validate_contacts(folder, run, columns, channels, probes, geometry, width, 
     if not effective and len(set(probes)) > 1 and not verified:
         effective = next((table["chanmap"] for _, table in tables if table.get("chanmap")), None)
     if effective:
-        path = Path(effective)
+        path = archive.resolve(effective) if archive else Path(effective)
         layout = load_channel_layout(path, width)
         index = {int(c): i for i, c in enumerate(layout["chanMap0ind"])}
         if not set(columns).issubset(index):
@@ -160,21 +210,84 @@ def _validate_contacts(folder, run, columns, channels, probes, geometry, width, 
         raise ValueError(f"Cannot verify probe identity per DAT column. Restore saved probe IDs or metadata grouping: {run}")
 
 
+def _matches_time(actual_ns, ns, relocated):
+    # BioHPC archive copies preserve microseconds. Require the exact truncated
+    # value, never a time window around an arbitrary changed file.
+    return isinstance(ns, int) and (actual_ns == ns or (relocated and actual_ns == ns // 1000 * 1000))
+
+
+class _Archive:
+    """Resolve only receipt-bound files within a moved run and the chosen session."""
+
+    def __init__(self, run, old, report, info):
+        self.run, self.old = run, old
+        self.paths = {}
+        source = Path(info["sourceRoot"]).resolve()
+        proof = run / "preprocessing" / "retained_recording.toml"
+        if (_stored(report.get("retained_source", "")) != old / "preprocessing" / proof.name
+                or not proof.is_file()):
+            raise ValueError(f"Cannot verify moved sources. Restore the original retained_recording.toml in {run}.")
+        saved = _toml(proof)
+        inputs = saved["source_input"]
+        original = _stored(inputs["path"])
+        rows = info["segments"]
+        refs = [saved["source"], *saved.get("additional_sources", [])]
+        if (saved.get("format") != "astersort_upstream_recording_1"
+                or not saved.get("producer_version") or original.name != source.name
+                or len(refs) != len(rows) or len(refs) != len(inputs["paths"])
+                or saved["samples"] != rows[-1]["stop"]):
+            raise ValueError(f"Incompatible archived AsterSort session: {proof}")
+        for row, ref, recorded in zip(rows, refs, inputs["paths"], strict=True):
+            actual = Path(row["path"]).resolve()
+            # Bind the full original session-relative path, not just the DAT name.
+            stored = original.joinpath(*actual.relative_to(source).parts)
+            if (_stored(ref["path"]) != stored or _stored(recorded) != stored or stored in self.paths):
+                raise ValueError(f"Archived source order or directory mismatch: {actual}")
+            self.paths[stored] = actual
+        self.proof = proof
+        self.saved = saved
+        retained = _stored(saved["retained"]["path"])
+        if retained.parent == old.parent and retained.name == source.name + ".dat":
+            # A local result folder can refer to a retained DAT still on Storage.
+            payload = run.parent / retained.name
+            self.paths[retained] = payload if payload.is_file() else source / retained.name
+        self.paths[old.parent / "chanMap.mat"] = Path(info["mapPath"])
+
+    def resolve(self, recorded):
+        old = _stored(recorded)
+        if old in self.paths:
+            return self.paths[old]
+        if not old.is_relative_to(self.old) or ".." in old.parts:
+            raise ValueError(f"Unbound path in moved AsterSort output: {recorded}")
+        candidate = self.run.joinpath(*old.relative_to(self.old).parts).resolve()
+        if not candidate.is_relative_to(self.run):
+            raise ValueError(f"Linked AsterSort path leaves the selected run: {candidate}")
+        return candidate
+
+    def param(self, folder, path):
+        return self.resolve(posixpath.normpath(str(self.old / folder.name / _stored(path))))
+
+
 def _source_columns(folder, receipt, info, geometry):
     segments = info["segments"]
     width = segments[0]["width"]
     rate = info["rate"]
     params = read_phy_params(folder / "params.py")
-    if receipt["sample_rate_hz"] != rate or not receipt.get("producer_version"):
+    run = folder.parent if _export_name(folder.name) and not (folder / "sorting_run.toml").exists() else folder
+    report = run / "sorting_run.toml"
+    manifest = _toml(report) if report.exists() else {}
+    old = _old_run(run, manifest)
+    archive = _Archive(run, old, manifest, info) if old else None
+    resolve = archive.resolve if archive else Path
+    if receipt["sample_rate_hz"] != rate or (not receipt.get("producer_version") and not archive):
         raise ValueError(f"Invalid AsterSort rate or producer version: {folder}")
     if (params.get("sample_rate") != rate or params.get("n_channels_dat") != width
             or params.get("offset", 0) != 0 or params.get("dtype") not in ("int16", "float32", "<i2", "<f4")):
         raise ValueError(f"Incompatible AsterSort rate, width, dtype or byte offset: {folder / 'params.py'}")
     source_paths = [Path(s["path"]) for s in segments]
-    run = folder.parent if _export_name(folder.name) and not (folder / "sorting_run.toml").exists() else folder
     sample_map = run / "source_segments.json"
     selection = run / "selected_input.json"
-    tables = []
+    tables = [(archive.proof, archive.saved["source_input"])] if archive else []
     config = run / "configuration.toml"
     if config.is_file():
         tables.append((config, _toml(config)["input"]))
@@ -187,10 +300,10 @@ def _source_columns(folder, receipt, info, geometry):
         if len(data["segments"]) != len(segments):
             raise ValueError(f"Source segment count mismatch: {sample_map}")
         for saved, row in zip(data["segments"], segments):
-            if (not _same_inputs([saved["path"]], [row["path"]])
+            if (not _same_inputs([resolve(saved["path"])], [row["path"]])
                     or saved["start_sample"] != row["start"] or saved["stop_sample"] != row["stop"]
                     or saved.get("file_bytes") != (row["stop"] - row["start"]) * width * 2
-                    or saved.get("mtime_ns") != row["mtime_ns"]):
+                    or not _matches_time(row["mtime_ns"], saved.get("mtime_ns"), archive is not None)):
                 raise ValueError(f"Source segment order, identity or coverage mismatch: {sample_map}")
     if selection.exists():
         selected = json.loads(selection.read_text(encoding="utf-8"))
@@ -198,7 +311,7 @@ def _source_columns(folder, receipt, info, geometry):
         if sample_map.exists() and hashlib.sha256(encoded.encode()).hexdigest() != data["selection_sha256"]:
             raise ValueError(f"Stale source selection: {selection}")
         tables.append((selection, selected["input"]))
-        if not _same_inputs([s["path"] for s in selected["segments"]], source_paths):
+        if not _same_inputs([resolve(s["path"]) for s in selected["segments"]], source_paths):
             raise ValueError(f"AsterSort input order mismatch: {selection}")
     for receipt_path, table in tables:
         calibration = table.get("calibration")
@@ -208,11 +321,11 @@ def _source_columns(folder, receipt, info, geometry):
         if (table["n_channels_dat"] != width or table["sample_rate_hz"] != rate
                 or table.get("byte_offset", 0) or table["byte_order"] != "little"
                 or np.dtype(table["dtype"]) != np.dtype("<i2")
-                or not _same_inputs(table.get("paths") or [table["path"]], source_paths)):
+                or not _same_inputs([resolve(p) for p in (table.get("paths") or [table["path"]])], source_paths)):
             raise ValueError(f"AsterSort input mismatch: {receipt_path}")
     paths = params.get("dat_path", [])
     paths = [paths] if isinstance(paths, str) else paths
-    resolved = [(folder / path).resolve() for path in paths]
+    resolved = [archive.param(folder, path) if archive else (folder / path).resolve() for path in paths]
     retained = False
     retained_map = None
     sidecar = folder / "retained_zarr.toml"
@@ -234,30 +347,31 @@ def _source_columns(folder, receipt, info, geometry):
             if (zarr["samples"] != segments[-1]["stop"] or zarr["channels"] != width
                     or zarr["sample_rate_hz"] != rate or np.dtype(zarr["dtype"]) != np.dtype(params["dtype"])):
                 raise ValueError(f"Retained Zarr coverage mismatch: {sidecar}")
-            payload = Path(zarr["path"]) / "astersort.complete"
+            payload = resolve(zarr["path"]) / "astersort.complete"
             retained = True
         else:
             raise ValueError(f"Missing AsterSort recording: {folder / 'params.py'}")
-        report = run / "sorting_run.toml"
         proof = run / "preprocessing" / "retained_recording.toml"
-        source_receipt = _toml(report).get("retained_source") if report.exists() else None
+        source_receipt = manifest.get("retained_source")
         if source_receipt:
-            proof = Path(source_receipt)
+            proof = resolve(source_receipt)
         if not proof.is_file():
             raise ValueError(f"Cannot identify retained recording in {folder / 'params.py'}. Restore {proof}.")
-        saved = _toml(proof)
+        saved = archive.saved if archive else _toml(proof)
         refs = [saved["source"], *saved.get("additional_sources", []), saved["retained"]]
         if (saved["samples"] != segments[-1]["stop"]
                 or np.dtype(saved["retained_dtype"]) != np.dtype(params["dtype"])
-                or not _same_inputs([ref["path"] for ref in refs], [*source_paths, payload])):
+                or not _same_inputs([resolve(ref["path"]) for ref in refs], [*source_paths, payload])):
             raise ValueError(f"Retained recording source mismatch: {proof}")
         for ref in refs:
-            stat = Path(ref["path"]).stat()
-            if (stat.st_size != ref["bytes"] or divmod(stat.st_mtime_ns, 10**9)
-                    != (ref["modified_seconds"], ref["modified_nanoseconds"])):
+            stat = resolve(ref["path"]).stat()
+            ns = ref["modified_seconds"] * 10**9 + ref["modified_nanoseconds"]
+            if stat.st_size != ref["bytes"] or not _matches_time(stat.st_mtime_ns, ns, archive is not None):
                 raise ValueError(f"Changed recording in {proof}: {ref['path']}")
         if saved.get("preprocessing", {}).get("grouping") == "metadata":
             retained_map = saved["geometry"]
+    elif archive:
+        raise ValueError(f"The archived run requires its retained DAT reference: {folder}")
     elif np.dtype(params["dtype"]) != np.dtype("<i2"):
         raise ValueError(f"Original DAT dtype mismatch: {folder / 'params.py'}")
     columns = _vector(folder, "channel_map.npy")
@@ -285,8 +399,8 @@ def _source_columns(folder, receipt, info, geometry):
             or ((folder / "channel_probe.npy").exists()
                 and not np.array_equal(probes, _vector(folder, "channel_probe.npy")))):
         raise ValueError(f"Probe mapping disagrees with chanMap: {folder}")
-    _validate_contacts(folder, run, columns, channels, probes, geometry, width, tables, receipt, retained_map)
-    return channels, probes, retained
+    _validate_contacts(folder, run, columns, channels, probes, geometry, width, tables, receipt, retained_map, archive)
+    return channels, probes, retained, archive
 
 
 def _check_pending(folder):
@@ -299,7 +413,7 @@ def _check_pending(folder):
             raise ValueError(f"Interrupted AsterSort save. Recover in AsterSort first: {transaction}")
 
 
-def _check_sources(folder, sources):
+def _check_sources(folder, sources, archive=None):
     # Same reference fields as AsterSort curation_records.file_reference.
     roles = {"params": "params.py", "spike_samples": "spike_times.npy",
              "channel_map": "channel_map.npy", "amplitudes": "amplitudes.npy",
@@ -312,9 +426,10 @@ def _check_sources(folder, sources):
     params = read_phy_params(folder / "params.py")
     paths = params.get("dat_path", [])
     for index, path in enumerate([paths] if isinstance(paths, str) else paths):
-        roles[f"raw_recording/{index}"] = path
+        roles[f"raw_recording/{index}"] = archive.param(folder, path) if archive else path
+    resolve = archive.resolve if archive else Path
     if "retained_zarr/sidecar" in sources:
-        zarr = Path(_toml(folder / "retained_zarr.toml")["path"])
+        zarr = resolve(_toml(folder / "retained_zarr.toml")["path"])
         roles.update({"retained_zarr/metadata": zarr / "zarr.json",
                       "retained_zarr/manifest": zarr / "astersort.complete"})
     if {key for key in sources if key.startswith("raw_recording/")} != {
@@ -323,12 +438,12 @@ def _check_sources(folder, sources):
     for role, name in roles.items():
         expected = folder / name
         if role in sources or expected.is_file():
-            if role not in sources or not expected.samefile(sources[role]["path"]):
+            if role not in sources or not expected.samefile(resolve(sources[role]["path"])):
                 raise ValueError(f"Missing or mismatched AsterSort review source: {expected}")
     for ref in sources.values():
-        source = Path(ref["path"])
+        source = resolve(ref["path"])
         stat = source.stat()
-        if stat.st_size != ref["size"] or stat.st_mtime_ns != ref["mtime_ns"]:
+        if stat.st_size != ref["size"] or not _matches_time(stat.st_mtime_ns, ref["mtime_ns"], archive is not None):
             raise ValueError(f"Changed AsterSort review source: {source}")
         if source.suffix == ".npy":
             array = np.load(source, mmap_mode="r", allow_pickle=False)
@@ -336,7 +451,7 @@ def _check_sources(folder, sources):
                 raise ValueError(f"Changed AsterSort review source shape: {source}")
 
 
-def _alignment(folder, assignments, times, groups, rows, boundaries):
+def _alignment(folder, assignments, times, groups, rows, boundaries, archive=None):
     """Mirror viewer phase.restore, including the original-row binding."""
     directory = folder / "curation_recordings"
     review = directory / "review_order.json"
@@ -349,7 +464,7 @@ def _alignment(folder, assignments, times, groups, rows, boundaries):
                   or {int(k): v for k, v in state["metadata"]["group"].items()} != groups):
         raise ValueError(f"Stale AsterSort assignments or labels: {review}")
     if review.exists():
-        _check_sources(folder, state["sources"])
+        _check_sources(folder, state["sources"], archive)
         if "order" in state and sorted(state["order"]) != sorted(rows):
             raise ValueError(f"Stale AsterSort review order: {review}")
         curated = state.get("curated", [])
@@ -417,7 +532,7 @@ def _alignment(folder, assignments, times, groups, rows, boundaries):
 
 def _units(folder, info, geometry, labels):
     native = _toml(folder / "native_sorting.toml")
-    channels, channel_probes, retained = _source_columns(folder, native, info, geometry)
+    channels, channel_probes, retained, archive = _source_columns(folder, native, info, geometry)
     probes = set(channel_probes)
     times = _vector(folder, "spike_times.npy")
     assignments = _vector(folder, "spike_clusters.npy")
@@ -450,12 +565,7 @@ def _units(folder, info, geometry, labels):
                 label = "unclassified"
             if label in labels:
                 selected.add(unit)
-    # A lower bound before allocating per-unit sorted copies. Each spike
-    # always has ts, times, ids, phase, original segment and crossing flag.
-    fields = 6 + int(detection is not None) + int((folder / "amplitudes.npy").exists())
-    if len(times) * fields * 8 >= 2**31:
-        count = np.count_nonzero(np.isin(assignments, list(selected)))
-        _check_handoff_bytes(int(count) * fields * 8)
+    # Large imports are split between units, never within an aligned spike train.
     order = np.argsort(assignments, kind="stable")
     rows = {int(assignments[r[0]]): r for r in np.split(order, np.flatnonzero(
         np.diff(assignments[order])) + 1) if len(r)}
@@ -464,7 +574,7 @@ def _units(folder, info, geometry, labels):
     # The viewer sees one physical axis for a retained stream, otherwise
     # each original DAT is a separate axis for manual phase validation.
     state, offsets = _alignment(folder, assignments, times, groups, rows,
-                                boundaries[[0, -1]] if retained else boundaries)
+                                boundaries[[0, -1]] if retained else boundaries, archive)
     context = state.get("native_context", {})
     amps = folder / "amplitudes.npy"
     amplitudes = np.load(amps, mmap_mode="r") if amps.exists() else None
@@ -483,7 +593,7 @@ def _units(folder, info, geometry, labels):
             origin = {"source": "unknown" if state else "export"}
         record = dict(cluID=unit, ts=ts[:, None], times=ts[:, None] / info["rate"],
                       ids=indices[:, None] + 1, total=len(ts), asterSortExport=str(folder),
-                      asterSortVersion=native["producer_version"], asterSortLabel=groups[unit],
+                      asterSortVersion=native.get("producer_version", "unreported"), asterSortLabel=groups[unit],
                       asterSortOrigin=json.dumps(origin, sort_keys=True),
                       asterSortCurated=int(unit in state.get("curated", [])),
                       asterSortReviewed=context.get("reviewed_labels", {}).get(str(unit), ""),
@@ -572,17 +682,251 @@ def _waveforms(samples, channels, info, raw):
     return result
 
 
-def _check_handoff_size(units, channels, rate):
-    # One uncompressed level-5 struct, with all numeric cells converted to double.
-    # Reserve tag/field space for the struct and each unit, including cell headers.
-    size = 65536
+# SpikeGLX IMROTbl.cpp dispatches these revisions to T2003 and T2013.
+# Both use maxVolts=0.62 V, maxInt=2048 and AP gain=100.
+_NP2_IMRO_FAMILY = {
+    "NP2003": 2003, "NP2004": 2003, "NP2005": 2003, "NP2006": 2003,
+    "NP2013": 2013, "NP2014": 2013,
+}
+
+
+def voltage_scale(paths, folders, ports):
+    """Return µV/count, offset and provenance for the selected WILD-X AP session."""
+    from .wildx_np import _read_key_values
+    from .wildx_sync import metadata
+
+    calibrations = set()
+    for run in {folder.parent for folder in folders}:
+        config = run / "configuration.toml"
+        selected = run / "selected_input.json"
+        retained = run / "preprocessing" / "retained_recording.toml"
+        tables = []
+        if config.is_file():
+            tables.append(_toml(config).get("input", {}))
+        if selected.is_file():
+            tables.append(metadata(selected).get("input", {}))
+        if retained.is_file():
+            tables.append(_toml(retained).get("source_input", {}))
+        for table in tables:
+            calibration = table.get("calibration")
+            if calibration:
+                calibrations.add((float(calibration["gain_to_uv"]), float(calibration["offset_to_uv"])))
+    if len(calibrations) > 1:
+        raise ValueError("Selected exports disagree on voltage calibration.")
+    if calibrations:
+        gain, offset = calibrations.pop()
+        if not np.isfinite([gain, offset]).all() or gain <= 0:
+            raise ValueError("Invalid AsterSort voltage calibration.")
+        return gain, offset, "AsterSort input calibration"
+
+    # Probe identity is session-wide. Encoding belongs to each individual DAT.
+    # The preview already compares the IMRO contents and known serials across epochs.
+    models = {}
+    reference = None
+    for dat in paths:
+        root = dat.parent
+        status = root / ("np2_sd_export_status.txt" if (root / "dat_merge.json").exists()
+                         else "neuropixels_np2usb_status.txt")
+        if not status.is_file() or (root / "adc_calibration.json").exists():
+            return None
+        encoding = _read_key_values(status)
+        if (encoding.get("sample_encoding") != "np2_signed_nominal_v1"
+                or encoding.get("sample_transform") != "2048 - raw12"
+                or encoding.get("sample_range") != "-2047..2048"):
+            return None
+        info = root / "probe_info.json"
+        if not info.is_file():
+            continue
+        for probe in metadata(info)["probes"]:
+            if not probe["active"]:
+                continue
+            port = probe["physical_port"]
+            identity = probe.get("identity") or {}
+            if not identity.get("available"):
+                continue
+            part = identity.get("part") or identity.get("model")
+            if not part:
+                continue
+            if port not in ports or models.setdefault(port, part) != part:
+                raise ValueError(f"Conflicting WILD-X probe identity on port {port} in {root}")
+            if part not in _NP2_IMRO_FAMILY:
+                return None
+            if reference is None:
+                reference = root
+    if reference is None:
+        return None
+    for port in ports:
+        with (reference / f"probe_{port}.imro").open(encoding="utf-8-sig") as stream:
+            header = re.match(r"\((\d+),384\)", stream.read(32).lstrip())
+        if header is None:
+            return None
+        family = _NP2_IMRO_FAMILY.get("NP" + header[1])
+        if family is None:
+            return None
+        if port in models and family != _NP2_IMRO_FAMILY[models[port]]:
+            raise ValueError(f"IMRO and hardware model disagree on WILD-X port {port}.")
+    parts = ", ".join(sorted(set(models.values())))
+    return 0.62e6 / 2048 / 100, 0., (
+        f"{parts} nominal (SpikeGLX 0.62 V / 2048 / 100), session reference {reference.name}"
+    )
+
+
+def _import_geometry(base, info, source_root):
+    path = base / "chanMap.mat"
+    layout = load_channel_layout(path, info["channels"])
+    geometry = channel_map_geometry(layout)
+    geometry["connected"] = layout["connected"][np.argsort(layout["chanMap0ind"])]
+    geometry["connected"][info["bad_channels"]] = False
+    if geometry["chanMap0ind"] != list(range(info["channels"])):
+        raise ValueError("chanMap must cover every session channel.")
+    info["mapPath"] = str(path)
+    if source_root is not None:
+        info["sourceRoot"] = str(source_root)
+    return geometry
+
+
+def _protect_results(base):
+    if (list(base.glob(f"{base.name}.*.cellinfo.mat"))
+            or any((base / f"{name}.mat").exists() for name in ("cell_metrics", "spikes", "mono_res"))):
+        raise ValueError("Existing CellExplorer results left untouched. Use a fresh processed session.")
+
+
+def prepare_local_session(base, source, paths, folders, map_path, bad_channels, scale, *,
+                          unconfirmed=False, refresh=False, defer_refresh=False):
+    """Stage missing WILD-X merged AP metadata beside local Behavior results, without copying DATs."""
+    import os
+    import shutil
+    import tempfile
+
+    from .behavior_output import require_local
+    from .mergepoints import _merged_ap_timeline, merged_ap_layout, save_mergepoints_events_mat
+    from .metafile import SessionXmlMeta
+    from .paths import reject_links, require_separate_paths
+    from .segments import encode_segments
+    from .session import build_session_struct, save_session_mat
+
+    require_local(base)
+    require_separate_paths(base, source)
+    reject_links(base)
+    _protect_results(base)
+    if base.name != source.name or not paths or any(p.name != "neuropixels_ap.dat" for p in paths):
+        raise ValueError("Use the original WILD-X session and a matching Local work folder.")
+    existing_session = base / f"{base.name}.session.mat"
+    reject_links(existing_session)
+    prior = existing_session.read_bytes() if refresh and existing_session.is_file() else None
+    if (base / f"{base.name}.dat").exists() or (existing_session.exists() and prior is None):
+        raise ValueError("Use a fresh local session for the segmented WILD-X import.")
+    lfp_rate = None
+    if prior is not None and (base / f"{base.name}.lfp").is_file():
+        from scipy.io import loadmat
+        existing = loadmat(existing_session, simplify_cells=True, variable_names=["session"])["session"]
+        old = existing["extracellular"].get("srLfp")
+        if old is not None and np.size(old) and str(old).strip():
+            lfp_rate = float(old)
+    ap = merged_ap_layout(paths)
+    rate, width, counts, _ = ap
+    merge = _merged_ap_timeline(paths, layout=ap)
+    name = base.name
+    gain, offset, basis = scale
+    if not np.isfinite([gain, offset]).all() or gain <= 0:
+        raise ValueError("A positive voltage calibration in µV/count is required.")
+    base.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".cell-explorer-", dir=base) as tmp:
+        stage = Path(tmp) / name
+        stage.mkdir()
+        session_name = f"{name}.session.mat"
+        merge_name = f"{name}.MergePoints.events.mat"
+        for key in ("chanMap.mat", merge_name, session_name):
+            reject_links(base / key)
+        existing = base / "chanMap.mat"
+        shutil.copyfile(existing if existing.exists() else map_path, stage / "chanMap.mat")
+        layout = load_channel_layout(stage / "chanMap.mat", width)
+        geometry = channel_map_geometry(layout)
+        if geometry["chanMap0ind"] != list(range(width)) or "probe_ids" not in geometry:
+            raise ValueError("A full probe-labelled session chanMap is required.")
+        from .channel_layout import assert_channel_map_geometry
+        assert_channel_map_geometry(layout, load_channel_layout(map_path, width), context="Selected WILD-X session")
+        bad = sorted(set(bad_channels) | set(layout["chanMap0ind"][~layout["connected"]]))
+        if not set(bad) <= set(range(width)):
+            raise ValueError("Bad channel outside session chanMap")
+        groups = {}
+        for column, group in enumerate(zip(geometry["probe_ids"], geometry["kcoords"], strict=True)):
+            groups.setdefault(group, []).append(column)
+        ordered = list(groups.values())
+        xml = SessionXmlMeta(None, None, "Original WILD-X AP segments", "AsterSort", ordered, ordered, bad)
+        session = build_session_struct(
+            source_basepath=source, local_basepath=base, session_basepath_mode="local", basename=name,
+            dat_path=None, sr=rate, sr_lfp=lfp_rate, n_channels=width, bad_channels_1based=[c+1 for c in bad],
+            merge_data=merge, xml_meta=xml, detect_sorting=False,
+        )
+        n = len(paths)
+        encoded = encode_segments(paths, merge, rate, width, [None]*n, [width]*n, (
+            (count, np.full(width, gain), np.full(width, offset)) for count in counts
+        ))
+        coords = {k: np.array(geometry[k+"coords"]) for k in "xyz" if k+"coords" in geometry}
+        session["extracellular"].update(
+            recordingSegments=encoded, segmentedOnly=True, leastSignificantBit=float(gain),
+            chanCoords=dict(coords, source="PreprocessPipeline chanMap.mat"),
+            voltageCalibrationSource=basis, voltageOffsetUV=offset,
+            unconfirmedProbeSettings=bool(unconfirmed),
+        )
+        if (base / merge_name).exists():
+            shutil.copyfile(base / merge_name, stage / merge_name)
+        save_mergepoints_events_mat(stage / merge_name, merge, overwrite=False)
+        save_session_mat(stage / session_name, session, overwrite=False)
+        info = read_segments(stage, require_omitted=True)
+        geometry = _import_geometry(stage, info, source)
+        seen = set()
+        for folder in folders:
+            native = _toml(folder / "native_sorting.toml")
+            _, probes, _, archive = _source_columns(folder, native, info, geometry)
+            if seen.intersection(probes):
+                raise ValueError("Select each probe once, without overlapping combined exports.")
+            seen.update(probes)
+            review = folder / "curation_recordings" / "review_order.json"
+            if review.exists():
+                _check_sources(folder, json.loads(review.read_text(encoding="utf-8"))["sources"], archive)
+        # The map and timeline remain immutable. Publish session metadata last.
+        for key in ("chanMap.mat", merge_name, session_name):
+            target = base / key
+            if key != session_name and target.is_file():
+                if target.read_bytes() != (stage / key).read_bytes():
+                    raise ValueError(f"Local metadata changed during import: {target}")
+                continue
+            if key == session_name and prior is not None:
+                if target.read_bytes() != prior:
+                    raise ValueError(f"Local session changed during refresh: {target}")
+                if defer_refresh:
+                    # The caller will publish the session with the matching LFP.
+                    return prior, (stage / key).read_bytes(), info
+                os.replace(stage / key, target)
+            else:
+                os.link(stage / key, target)
+
+
+def _unit_bytes(unit, channels, rate):
+    # MAT v5 numeric cells are double. Reserve room for each cell header.
     keep, wide = int(np.ceil(.0008 * rate)), int(np.ceil(.0012 * rate))
-    for unit in units:
-        values = sum(v.size for v in unit.values() if isinstance(v, np.ndarray))
-        text = sum(len(v.encode("utf-8")) for v in unit.values() if isinstance(v, str))
-        waves = 4 * wide * channels + 10 * keep + 2 * wide + 2 * channels
-        size += 16384 + text + 8 * (values + waves)
-    _check_handoff_bytes(size)
+    values = sum(v.size for v in unit.values() if isinstance(v, np.ndarray))
+    text = sum(len(v.encode("utf-8")) for v in unit.values() if isinstance(v, str))
+    waves = 4 * wide * channels + 10 * keep + 2 * wide + 2 * channels
+    return 16384 + text + 8 * (values + waves)
+
+
+def _check_handoff_size(units, channels, rate):
+    _check_handoff_bytes(65536 + sum(_unit_bytes(u, channels, rate) for u in units))
+
+
+def _handoff_parts(units, channels, rate):
+    size, start = 65536, 0
+    for index, unit in enumerate(units):
+        added = _unit_bytes(unit, channels, rate)
+        if size + added >= 2**31 and index > start:
+            yield units[start:index]
+            size, start = 65536, index
+        size += added
+        _check_handoff_bytes(size)
+    yield units[start:]
 
 
 def _check_handoff_bytes(size):
@@ -591,13 +935,25 @@ def _check_handoff_bytes(size):
                          "Select a smaller probe or label set in a fresh session.")
 
 
-def prepare_import(base, folders, output, labels=("good",), *, channel_regions=None, source_paths=None):
+def _spike_fields(units, fields):
+    spikes = {}
+    for key in fields:
+        values = [u.get(key, np.empty((0, 1))) for u in units]
+        if np.isscalar(values[0]) and not isinstance(values[0], str):
+            spikes[key] = np.asarray(values, dtype=float)
+        else:
+            cells = np.empty(len(units), dtype=object)
+            for i, value in enumerate(values):
+                cells[i] = value.astype(float, copy=False) if isinstance(value, np.ndarray) else value
+            spikes[key] = cells
+    return spikes
+
+
+def prepare_import(base, folders, output, labels=("good",), *, channel_regions=None, source_paths=None, source_root=None):
     """Write only a private MATLAB handoff after validating all selected exports."""
     if len(folders) > 1 and any(folder.name == "all" for folder in folders):
         raise ValueError("Select each probe once, without overlapping combined exports.")
-    if (list(base.glob(f"{base.name}.*.cellinfo.mat"))
-            or any((base / f"{name}.mat").exists() for name in ("cell_metrics", "spikes", "mono_res"))):
-        raise ValueError("Existing CellExplorer results left untouched. Use a fresh processed session.")
+    _protect_results(base)
     session_path = base / f"{base.name}.session.mat"
     continuity = make_aster_continuity(session_path)
     info = read_segments(base)
@@ -606,12 +962,7 @@ def prepare_import(base, folders, output, labels=("good",), *, channel_regions=N
             "The processed session uses different source segments or a different order. "
             "Select the processed session matching the current acquisition before importing AsterSort."
         )
-    layout = load_channel_layout(base / "chanMap.mat", info["channels"])
-    geometry = channel_map_geometry(layout)
-    geometry["connected"] = layout["connected"][np.argsort(layout["chanMap0ind"])]
-    geometry["connected"][info["bad_channels"]] = False
-    if geometry["chanMap0ind"] != list(range(info["channels"])):
-        raise ValueError("chanMap must cover every session channel.")
+    geometry = _import_geometry(base, info, source_root)
     handoff = {"coordinates": {axis: np.asarray(geometry[axis + "coords"], dtype=float)
                                for axis in "xyz" if axis + "coords" in geometry}}
     if channel_regions is not None:
@@ -633,30 +984,35 @@ def prepare_import(base, folders, output, labels=("good",), *, channel_regions=N
             raise ValueError("Select each probe once, without overlapping combined exports.")
         seen.update(probes)
         units.extend(records)
-    _check_handoff_size(units, info["channels"], info["rate"])
-    raw = [np.memmap(s["path"], dtype="<i2", mode="r", shape=(s["stop"]-s["start"], s["width"]))
-           for s in info["segments"]]
-    for unit in units:
-        eligible = unit["ts"][~unit["asterSortCrossedBoundary"]]
-        if not eligible.size:
-            raise ValueError(f"All waveform centers cross original boundaries for cluster {unit['cluID']}")
-        unit.update(_waveforms(eligible, unit["asterSortPeakCandidates"] - 1, info, raw))
     if not units:
         raise ValueError("No units matched the selected AsterSort labels.")
+    parts = list(_handoff_parts(units, info["channels"], info["rate"]))
+    raw = [np.memmap(s["path"], dtype="<i2", mode="r", shape=(s["stop"]-s["start"], s["width"]))
+           for s in info["segments"]]
     spikes = dict(UID=np.arange(1, len(units)+1, dtype=float), sr=info["rate"],
                   numcells=float(len(units)), basename=base.name,
                   processinginfo=dict(function="AsterSort", params=dict(WaveformsSource="original segments")))
-    for key in units[0].keys() | {"amplitudes"}:
-        if key == "amplitudes" and not any(key in u for u in units):
-            continue
-        values = [u.get(key, np.empty((0, 1))) for u in units]
-        if np.isscalar(values[0]) and not isinstance(values[0], str):
-            spikes[key] = np.asarray(values, dtype=float)
+    has_amplitudes = any("amplitudes" in u for u in units)
+    if len(parts) > 1:
+        handoff["spikePartCount"] = len(parts)
+    for i, batch in enumerate(parts, 1):
+        for unit in batch:
+            eligible = unit["ts"][~unit["asterSortCrossedBoundary"]]
+            if not eligible.size:
+                raise ValueError(f"All waveform centers cross original boundaries for cluster {unit['cluID']}")
+            unit.update(_waveforms(eligible, unit["asterSortPeakCandidates"] - 1, info, raw))
+        fields = set(batch[0])
+        if has_amplitudes:
+            fields.add("amplitudes")
+        payload = _spike_fields(batch, sorted(fields))
+        if len(parts) == 1:
+            spikes.update(payload)
         else:
-            cells = np.empty(len(units), dtype=object)
-            for i, value in enumerate(values):
-                cells[i] = value.astype(float) if isinstance(value, np.ndarray) else value
-            spikes[key] = cells
+            with Path(f"{output}.{i}.mat").open("xb") as stream:
+                savemat(stream, {"unitFields": payload}, appendmat=False)
+            del payload
+            for unit in batch:
+                unit.clear()
     with Path(output).open("xb") as stream:
         if source_stamp(session_path) != continuity["beforeStamp"]:
             raise ValueError("Session metadata changed while preparing native AsterSort import.")

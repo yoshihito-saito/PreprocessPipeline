@@ -268,29 +268,36 @@ settings during preprocessing, but do **not** run behavior export.
 | `primary_point` | `""` | Tracking bodypart/keypoint name; when set, takes precedence over `primary_coords`. |
 | `primary_coords` | `2` | Fallback 1-based point index, not the number of spatial dimensions. |
 | `likelihood` | `0.0` | Minimum tracking confidence; low-confidence samples are treated as invalid. |
-| `pulses_delta_range` | `0.01` | Allowed camera pulse-interval deviation, seconds. |
+| `pulses_delta_range` | `0.01` | Fractional tolerance on the median camera interval and on wired short repeats. |
 | `calibration_distance_cm` | `100.0` | Known physical distance between calibration endpoints, cm. |
 | `calibration_pixel_distance` | `0.0` | Corresponding endpoint separation, pixels. GUI calibration also keeps per-epoch ratios. |
 | `interpolate_gap_sec` | `0.0` | Maximum missing-position gap to interpolate, seconds; zero disables gap filling. |
 | `fallback_video_fps` | `40.0` | Frame rate used when video metadata is unavailable. |
 | `clean_tracker_jumps` | `true` | GUI tracking-jump cleanup setting. |
-| `dlc_batch_path` | `""` | GUI batch directory for discovering tracking files. |
+| `tracking` | `true` | Automatically load existing DLC or KinoMorph results in Behavior and include tracking in the selected steps. |
 | `overwrite` | `false` | Replace existing behavior export when true. |
-| `camera_sync_selection` | `"auto"` | Synchronize to recorded camera events by default; explicit `adc:N`/`ttl:N` use 1-based suffixes. Select `"video"` explicitly for unsynchronized frame/FPS timing. |
+| `lab_camera` | `false` | Select the lab one-pulse-per-frame convention for this recording. Cleared on a new recording and excluded from startup defaults. |
+| `camera_sync_selection` | `"auto"` | Match camera triggers by cadence and frame count. Explicit `adc:N` and `digital:N` use 1-based suffixes. The GUI maps legacy `ttl:N` to `digital:N`. `"video"` selects frame/FPS timing. |
 | `camera_adc_channel` | `0` | ADC channel for acquisition/export handling, 1-based; zero becomes unspecified. When selecting `adc:N`, keep this equal to `N`. |
 
+The GUI ignores legacy external tracking script paths. It reads finalized 2D keypoints without launching analysis.
 The exported file is `<basename>.animal.behavior.mat`, with position in cm and
-speed in cm/s. By default, timestamps are aligned using the recording's exported
-camera events. Enable the corresponding `preprocess.analog_inputs` or
-`digital_inputs` export before selecting that synchronization source. Missing or
-ambiguous inputs stop synchronized export; they do not select video timing.
+speed in cm/s. **Sync camera to neural time** uses the camera triggers. WILDX
+GPIO is prepared automatically, independently of the Ephys digital input setting.
+For wired recordings the GUI reads existing digital events, supported digital
+data or exported analog pulses. Use Ephys input processing if the required
+events are missing. Missing or ambiguous signals never select video timing.
 
 The output field `behavior.processinginfo.varargin.synchronized_to_ephys` is
-`true` for camera-event timing and `false` for explicitly selected video timing.
-It records the timing method used, not an independent validation of physical
-synchronization accuracy. Loading behavior preserves the current timing selection;
-video-only operation requires an explicit `"video"` choice. Existing behavior MAT
-files retain their original timestamps until explicitly regenerated.
+`true` for camera-event timing and `false` for frame/FPS timing. This flag alone
+cannot establish physical accuracy. **Tracking** contains the camera setup
+and wired trigger tolerance. **Synchronization** shows saved results only.
+Lab timing requires a unique signal, continuous frame IDs and valid cadence.
+A single surplus pulse is treated as terminal unless an isolated WILDX startup
+pulse precedes a complete 40 Hz train. Field or uncertain timing needs manual
+confirmation. Each saved recording identifies the timing authority, retained
+trigger IDs, repeated pulses and any initial or terminal exclusion.
+Existing behavior MAT files retain their saved timestamps until regenerated.
 
 ## Persistent execution resources
 

@@ -39,6 +39,7 @@ def test_worker_preserves_stage_progress_setting(
         run_id="run-progress", stage=stage, attempt=1, backend=backend,
         resources=ResourceSpec(2, 1024, 10, gpu_count=int(stage == StageName.SORTING)),
         analysis_sha256="test",
+        upstream_attempts={StageName.PREPROCESS.value: 1} if stage == StageName.SORTING else {},
     )
     captured: dict = {}
 

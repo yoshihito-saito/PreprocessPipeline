@@ -217,12 +217,14 @@ aligned to the rational grid preserve resampling phase across write chunks.
 
 The LFP sidecar and `wildx_np_metadata.json` retain native and output sample
 counts, exact rate ratio, processing recipe, source/output gains and per-segment
-half-open ranges. Each output segment contains `ceil(N_source * up / down)`
-samples; its nominal duration can exceed the native duration by less than one
-output sample. XML and `session.extracellular.srLfp` describe the output rate.
-Resampling does not establish AP/LF synchronization: each segment retains its
-own first saved LF row as its time origin. The AP mapping remains available for
-future per-segment time models without reindexing spikes or altering originals.
+half-open ranges. Each boundary uses `ceil(cumulative LF rows * up / down)`.
+Individual segments are filtered separately while sharing one sampling phase.
+Only the final duration can exceed the native duration by less than one output
+sample. Older files rounded per segment and need regeneration to use the
+cumulative grid. XML and `session.extracellular.srLfp` describe the output rate.
+Resampling does not establish AP/LF synchronization. The NP1 time origin is
+the first saved row of its own LF clock. Merged NP2 uses the full-band AP
+clock throughout.
 
 Pipeline filtering and referencing use independent segment/probe views.
 Kilosort4's internal processing can still filter across concatenation edges.

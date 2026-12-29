@@ -63,6 +63,8 @@ def stage_fingerprints(analysis: Any) -> dict[str, str]:
     preprocess = dict(settings.get("preprocess", {}))
     if preprocess.get("save_concatenated_dat") is True:
         preprocess.pop("save_concatenated_dat")  # preserve legacy fingerprints
+    if preprocess.get("export_intermediate_dat") is True:
+        preprocess.pop("export_intermediate_dat")  # default before selective input export
     sorting_keys = {
         "run_sorter",
         "sorter",
@@ -96,6 +98,8 @@ def stage_fingerprints(analysis: Any) -> dict[str, str]:
         if key in preprocess
     }
     sorting_payload["sorter_config_sha256"] = artifacts.get("sorter_config", "")
+    if "existing_spike_input" in artifacts:
+        sorting_payload["existing_spike_input"] = artifacts["existing_spike_input"]
     postprocess = dict(settings.get("postprocess", {}))
     for key in (
         "overwrite",
@@ -1053,6 +1057,38 @@ def prepare_preprocess_output_contract(
     contract_path = session_dir / _PREPROCESS_CONTRACT_NAME
     basename = str(getattr(settings, "basename", session_dir.name))
     existing_outputs = _known_preprocess_outputs(session_dir, basename)
+    if overwrite and not getattr(settings.preprocess, "export_intermediate_dat", True):
+        # The shared Run control authorizes only the selected products. Preserve
+        # unrelated LFP, state, input and user-curated outputs in place.
+        from src.preprocess.events import ANALOG_FIGURE, DIGITAL_FIGURE
+        p = settings.preprocess
+        selected = {f"{basename}{suffix}" for suffix in (
+            ".xml", ".rhd", ".session.mat", ".MergePoints.events.mat", ".chanCoords.channelInfo.mat",
+        )}
+        selected.update(("chanMap.mat", "wildx_np_metadata.json", "preprocessSession_manifest.json",
+                         "preprocessSession_params.json"))
+        if p.save_concatenated_dat:
+            selected.add(f"{basename}.dat")
+        if p.save_raw:
+            selected.add(f"{basename}_raw.dat")
+        if p.make_lfp:
+            selected.update((f"{basename}.lfp", f"{basename}.lfp_metadata.json"))
+        if p.state_score:
+            from src.preprocess.state_scoring import _expected_state_score_outputs
+            *_, states = _expected_state_score_outputs(
+                basepath=session_dir, basename=basename, save_lfp_mat=p.state_save_lfp_mat,
+            )
+            selected.update(path.name for path in states)
+        if p.analog_inputs:
+            selected.update(("analogin.dat", f"{basename}.analogInput.behavior.mat",
+                             f"{basename}.pulses.events.mat", ANALOG_FIGURE))
+        if p.digital_inputs or p.remove_ttl_artifacts:
+            selected.update(("digitalIn.events.mat", "digitalin.dat", DIGITAL_FIGURE))
+        if p.remove_ttl_artifacts:
+            selected.add(f"{basename}.artifactTTL.events.mat")
+        if p.remove_highamp_artifacts:
+            selected.add(f"{basename}.artifactHigh.events.mat")
+        existing_outputs = [path for path in existing_outputs if path.name.removesuffix(".layout.json") in selected]
     existing: dict[str, Any] | None = None
     if contract_path.exists():
         try:
@@ -1941,6 +1977,20 @@ def adopt_existing_outputs(store: RunStore) -> dict[str, str]:
     if previous is not None and not previous_fingerprints:
         previous_fingerprints = stage_fingerprints(previous.load_analysis())
 
+    def current_digital_inputs(result: dict) -> bool:
+        if not settings.preprocess.digital_inputs or result.get("recording_format") != "wildx_np":
+            return True
+        from src.preprocess.gpio import validate_saved_gpio
+
+        source = settings.preprocess_source_path or settings.basepath_path
+        path = session_dir / "digitalIn.events.mat"
+        if source is None or path.resolve() not in {
+            Path(p).resolve() for p in result.get("digital_event_paths", [])
+        }:
+            return False
+        validate_saved_gpio(source, session_dir, result["basename"])
+        return True
+
     def previous_compatible(stage: StageName) -> bool:
         if previous is None:
             return False
@@ -1989,7 +2039,9 @@ def adopt_existing_outputs(store: RunStore) -> dict[str, str]:
         and previous is not None
     ):
         adopted_previous = _completed_previous_result(previous, StageName.PREPROCESS)
-        if adopted_previous is not None:
+        if adopted_previous is not None and current_digital_inputs(
+            adopted_previous[0]["outputs"]["preprocess_result"]
+        ):
             prior_result, validated = adopted_previous
             _write_adopted_result(
                 store,
@@ -2011,7 +2063,7 @@ def adopt_existing_outputs(store: RunStore) -> dict[str, str]:
         and compatible(StageName.PREPROCESS)
     ):
         adopted = _legacy_preprocess_result(session_dir, settings)
-        if adopted is not None:
+        if adopted is not None and current_digital_inputs(adopted[0]):
             preprocess_result, validated = adopted
             _write_adopted_result(
                 store,
@@ -2060,18 +2112,31 @@ def adopt_existing_outputs(store: RunStore) -> dict[str, str]:
                 )
             ]
             decisions[StageName.SORTING.value] = "reuse"
-    if (
-        StageName.SORTING in enabled
-        and sorting_attempt
-        and decisions[StageName.SORTING.value] != "reuse"
-        and not settings.preprocess.overwrite
-        and compatible(StageName.SORTING)
-        and (
-            StageName.PREPROCESS not in enabled
-            or decisions.get(StageName.PREPROCESS.value) == "reuse"
-        )
-    ):
-        candidates, manifest_path = _sorting_outputs(session_dir)
+    reusable_sorting_root = None
+    if (StageName.SORTING in enabled and sorting_attempt
+            and decisions[StageName.SORTING.value] != "reuse" and not settings.preprocess.overwrite):
+        if StageName.PREPROCESS in enabled:
+            if compatible(StageName.SORTING) and decisions.get(StageName.PREPROCESS.value) == "reuse":
+                reusable_sorting_root = session_dir
+        else:
+            # A full Run binds the sorter to its upstream preprocessing. A sorting-only
+            # Run instead fingerprints the saved DAT. Check both before crossing modes.
+            from src.preprocess.products import matches_saved_dat, sorting_input, sorting_input_identity
+
+            prior = sorting_input(settings)
+            root = prior.dat_path.parent
+            analysis = store.load_analysis()
+            artifacts = dict(analysis.artifact_sha256)
+            expected = artifacts.pop("existing_spike_input", None)
+            full = stage_fingerprints({"settings": analysis.settings, "artifact_sha256": artifacts})
+            saved = _prior_stage_fingerprints(root) or {}
+            if (expected and expected == sorting_input_identity(prior)
+                    and saved.get("sorting") == full["sorting"]
+                    and matches_saved_dat(prior, require_sorting=True)):
+                reusable_sorting_root = root
+                preprocess_result = _json_safe(asdict(prior))
+    if reusable_sorting_root is not None:
+        candidates, manifest_path = _sorting_outputs(reusable_sorting_root)
         from src.sorting_manifest import all_partitions_skipped
         try:
             validated = [item for path in candidates for item in _validate_phy_output(path)]
@@ -2118,7 +2183,7 @@ def adopt_existing_outputs(store: RunStore) -> dict[str, str]:
         and previous_compatible(StageName.POSTPROCESS)
         and previous is not None
         and (
-            StageName.SORTING not in enabled
+            (StageName.SORTING not in enabled and StageName.PREPROCESS not in enabled)
             or decisions.get(StageName.SORTING.value) == "reuse"
         )
     ):
@@ -2139,15 +2204,24 @@ def adopt_existing_outputs(store: RunStore) -> dict[str, str]:
         and post_attempt
         and decisions[StageName.POSTPROCESS.value] != "reuse"
         and not settings.postprocess.overwrite
-        and compatible(StageName.POSTPROCESS)
         and (
-            StageName.SORTING not in enabled
+            (StageName.SORTING not in enabled and StageName.PREPROCESS not in enabled)
             or decisions.get(StageName.SORTING.value) == "reuse"
         )
     ):
         if not sorting_outputs:
-            sorting_outputs, _ = _sorting_outputs(session_dir)
-        post_outputs = [path.parent / f"{path.name}_spi" for path in sorting_outputs]
+            target = settings.postprocess_sorting_folder()
+            sorting_outputs = [target] if target is not None else []
+        from src.preprocess.gui.config_model import postprocess_output_folder_for_sorting
+
+        post_outputs = [postprocess_output_folder_for_sorting(path) for path in sorting_outputs]
+        post_outputs = [session_dir / path.name if (session_dir / path.name).exists() else path
+                        for path in post_outputs]
+        # Validate at the actual output location. A local receipt cannot
+        # establish the provenance of an unrelated Storage export.
+        if any((_prior_stage_fingerprints(path.parent) or {}).get(StageName.POSTPROCESS.value)
+               != current_fingerprints[StageName.POSTPROCESS.value] for path in post_outputs):
+            post_outputs = []
         try:
             validated = [item for output in post_outputs for item in _validate_post_output(output)]
         except (OSError, RuntimeError, ValueError):
@@ -2442,7 +2516,12 @@ def finalize_successful_run(store: RunStore) -> dict[str, Any] | None:
         prior_settings = prior_analysis["settings"]
         current_settings = dict(current_analysis.get("settings") or {})
         if isinstance(prior_settings.get("preprocess"), dict):
-            current_settings["preprocess"] = dict(prior_settings["preprocess"])
+            saved_pre = dict(prior_settings["preprocess"])
+            if StageName.SORTING.value in enabled_stage_names:
+                for key, value in current_settings.get("preprocess", {}).items():
+                    if key.startswith("sorter") or key == "run_sorter":
+                        saved_pre[key] = value
+            current_settings["preprocess"] = saved_pre
         for name in (*_SUBSESSION_SELECTION_KEYS, "subsession_order_is_default"):
             if name in prior_settings:
                 current_settings[name] = prior_settings[name]
@@ -2450,7 +2529,7 @@ def finalize_successful_run(store: RunStore) -> dict[str, Any] | None:
                 current_settings.pop(name, None)
         current_analysis["settings"] = current_settings
         prior_artifacts = prior_analysis.get("artifact_sha256")
-        if isinstance(prior_artifacts, dict):
+        if isinstance(prior_artifacts, dict) and StageName.SORTING.value not in enabled_stage_names:
             artifacts = dict(current_analysis.get("artifact_sha256") or {})
             for name in ("sorter_config",):
                 if name in prior_artifacts:
@@ -2517,6 +2596,19 @@ def finalize_successful_run(store: RunStore) -> dict[str, Any] | None:
         warnings_found=warnings_found,
         errors_found=errors_found,
     )
+    from src.preprocess.transfer import COPY_RECORD, finish_output_changes
+
+    if (session_dir / COPY_RECORD).is_file():
+        try:
+            finish_output_changes(
+                session_dir, settings.basename, run_id=record["run_id"],
+                stages=[stage_results[key] for key in enabled_stage_names],
+            )
+        except (OSError, TypeError, KeyError, ValueError) as exc:
+            # Failure to record an optional GUI selection cannot invalidate
+            # completed analysis. Pending records never auto-select outputs.
+            import warnings
+            warnings.warn(f"Review storage copy manually. Could not freeze the output list: {exc}")
     atomic_write_json(final_path, _json_safe(record))
     release_session_claim(store)
     return record

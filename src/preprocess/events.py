@@ -648,6 +648,10 @@ def _save_digital_plot(output_dir: Path, digital_in: dict[str, Any], *, overwrit
     y = 0
     for i in range(16):
         periods = np.asarray(ints_periods[0, i]) if isinstance(ints_periods, np.ndarray) else np.empty((0, 2))
+        if not periods.size and "timestampsOn" in digital_in:
+            points = np.asarray(digital_in["timestampsOn"][0, i]).reshape(-1)
+            if points.size:
+                ax.plot(points, np.full(points.shape, y), "|", color="k", markersize=4)
         if periods.size:
             for start, stop in periods:
                 if np.isnan(stop):

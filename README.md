@@ -48,13 +48,15 @@ Kilosort4 source in `sorter/Kilosort4`; keep the repository checkout available.
 
 ### Single-day session
 
-1. Click **Browse basepath** and select the raw recording directory.
-2. Click **Browse local** and choose a **Local working dir** for processed outputs.
-3. Under **Ephys > Preprocess**, review the channel map, exclusions, filtering,
-   reference, LFP, events, and Sorting settings.
-4. Configure unit processing under **Ephys > Postprocess**.
-5. Under **Ephys > Run**, select **Local** or **Slurm**, set Stage resources,
-   and start the Run.
+1. Choose the original recording folder on storage as **Basepath**.
+2. Set **Local work** to the parent of local sessions. The GUI adds the session
+   name automatically and remembers the local parent for the next launch.
+3. Review **XML and channel map** under **Resume local session**. Open
+   **Ephys > Sorting** for Preprocess, Postprocess and Curation. Open Phy
+   and Run CellExplorer are in Curation.
+4. Set LFP generation and sleep scoring under **LFP & State**. Configure detectors
+   and channel roles under **LFP Analysis**.
+5. In the shared **Run** panel, select the work and click **Process selected**.
 
 ### Subsession order
 
@@ -77,9 +79,54 @@ a single folder using **Basepath → Browse…**. Review the channel map and set
 
 ### Run options
 
-- **Run all:** preprocess, sort when enabled, and postprocess.
-- **Preprocess only:** preprocess and also sort when `run_sorter` is enabled.
-- **Postprocess only:** process an existing Kilosort/Phy result.
+The top-level choices start unchecked. Select any combination on one recording.
+
+- **Session & Events** prepares the local session, channel map and MergePoints.
+  Leave **Digital** and **Analog** clear for metadata only. Select either input to
+  prepare its available DAT and event files. Open Ephys can use recorded TTL events.
+  WILD-X reads GPIO into `digitalIn.events.mat` directly. Use Behavior for its IMU.
+- Select **Preprocess**, **Sorting** and **Postprocess** independently. There
+  is no parent checkbox. Preprocess alone prepares the spike signal and stops.
+  Enabling Sorting without Preprocess requires a matching existing DAT, session,
+  XML, channel map and MergePoints. An absent or inconsistent input blocks the
+  run. The selected DAT and metadata are checked again in the worker.
+- In **Ephys > Sorting > Preprocess > Amplifier files**, **Save processed raw DAT**
+  is on by default and writes `<basename>.dat` with the selected signal options.
+  **Save concatenated raw DAT** is off by default. Enable it to also save
+  `<basename>_raw.dat` before filtering and referencing. Both use the selected epoch order.
+- With Sorting off, Postprocess accepts a specific Phy result or uses the
+  existing search order, Local work followed by Basepath. With Sorting on,
+  Postprocess uses the result of this Run. Selecting Preprocess and Postprocess
+  without Sorting requires the original Phy DAT. The worker compares the full
+  prepared DAT with its original digest before using the existing spike times.
+  Keep the original DAT separate from a local overwrite. Reuse of postprocessing
+  requires matching Run evidence for the analysis settings and sorting inputs.
+- **Filter and reference spike signals** controls waveform processing. TTL
+  artifact removal requests digital input automatically.
+- **LFP and State scoring** uses the options under **LFP & State**. State scoring
+  prepares a missing local LFP. For merged WILD-X NP2, select **Make LFP**
+  and/or **Run state scoring** under **LFP & State**, then check **LFP and
+  State scoring** under **Run**. Keep **Analog** off. NP1 uses its recorded
+  LF stream and requires separate AP/LF alignment evidence for state scoring.
+- **LFP Analysis** uses a compatible saved LFP or requests one. Select
+  the detectors and assign channels first.
+  If combined with a spike Run, keep the GUI open on this recording until
+  detection starts. A failed or cancelled Run does not start detection.
+
+Compatible saved results are preferred in Local work and then on Storage.
+Changing selection, recording order, channel layout or analysis settings can
+make a saved result incompatible. If a required producer is skipped, supply a
+compatible input or enable that step. **Overwrite local results** asks for
+confirmation and recomputes selected steps in Local work. Sorting uses a new
+run folder. The GUI uses a local working copy for low-rate Phy labels so the
+input curation stays intact. **Copy to storage** is a separate operation.
+
+Spike preprocessing includes the necessary session preparation and any selected
+inputs and LFP work. Without spike preprocessing, session and LF preparation runs
+locally on one original Basepath. This path skips
+spike DAT creation. Use a separate Local work root to switch from a segmented
+session to a new concatenated spike Run. Multi-day runs use the spike workflow.
+Behavior keeps its own **Run selected steps** button.
 
 Save and restore settings with **Save config** and **Load config**.
 **Open config** edits a session-local copy of the sorter configuration.
@@ -105,28 +152,60 @@ sorting. Enable `apply_preprocess` for raw inputs that need filtering/reference.
 ### Original segments and AsterSort
 
 1. Choose the raw session and a separate, fresh local output root. Check the
-   segment order and channel map. Under **Inputs** clear **Save concatenated
-   electrophysiology DAT** (default on, JSON key `preprocess.save_concatenated_dat`).
-   Clear **save raw dat** and **Run sorter**. Leave **Make LFP** on for LFP.
-   Signal preprocessing can be turned off when artifact removal is off.
-2. Run **Preprocess only**. In this mode **Run all** also stops after preprocessing.
+   segment order and channel map.
+2. Choose **Session & Events** and optionally **LFP and State scoring**,
+   then **Process selected**. Leave all three spike stages off.
    Event and timing sidecars may still include DAT files. The source files must
    remain accessible and unchanged. The session's `extracellular.recordingSegments`
    JSON records absolute paths, zero-based half-open samples, raw frame widths,
    source columns in session order and per-channel microvolt gains and offsets.
 3. Run and save AsterSort independently against the same ordered original inputs.
-   In **Select results…**, add the run or individual `probe_<ID>` or `all` exports.
-   Choose labels (Good by default, optionally MUA or Unclassified), **Register
-   checked**, then **Run CellExplorer**. The current acquisition selection and
-   order must match the prepared session. Keep the original run receipts and any
+   Open **Run CellExplorer**. The table lists runs with a `sorting_run.toml`
+   directly under the session. Local work takes priority over a same-named
+   Storage run. Select a run for all probes or use **Add folder** for an
+   individual export with `native_sorting.toml`. Choose labels (Good by
+   default, optionally MUA or Unclassified) and press **Run**.
+   The acquisition selection and order must match. Keep all receipts and any
    `curation_recordings` alongside the export. No Phy or Postprocess pass is needed.
 
 This route supports headerless little-endian int16 segments from one session.
-WILDX NP and multi-day staging require the existing DAT workflow. AsterSort
-imports require a consistent input layout across segments and a session prepared
-with the segment metadata above. If source paths, clocks or curation evidence
-disagree, restore the matching originals. Use a separate processed copy if
-CellExplorer results already exist.
+For merged WILD-X NP2 AP recordings the viewer can prepare a missing local
+session, MergePoints and channel map during import. This uses the original AP
+segments and the selected session map, without concatenating or copying the DAT.
+Keep the verified preview open. **Session & Events** can also prepare this
+metadata ahead of import. Merged NP2 recordings use the original full-band
+`neuropixels_ap.dat` for LFP and sleep scoring. The default 1,250 Hz LFP uses a
+fifth-order 450 Hz Butterworth low-pass in both directions, then polyphase
+resampling. Filtering stays inside each recording and the output grid follows
+merged AP sample zero. The first output row in an epoch is the first sample
+on or after its start. Boundary waveforms can be affected by edge padding.
+The separate NP1 path reads the recorded LF rate and resamples to the same
+default. Neither path changes the acquisition files. Use an external sorter
+for merged NP2 AP.
+Other acquisitions require a prepared session. Existing analysis results are
+protected. Choose a separate output folder for a new analysis.
+
+A relocated run must retain its named run directory, configuration, probe
+exports, preprocessing receipt, referenced DAT and curation records. Original
+session-relative paths, order, sizes, saved precision of modification times and
+electrode layouts must agree. Manual phase bindings remain tied to the original
+references. Archived timestamps may be truncated to whole microseconds.
+Large MATLAB transfers are split between complete units in a private folder.
+
+For new WILD-X NP2 sessions an explicit AsterSort voltage calibration takes
+priority. Otherwise the importer uses one identified probe reference in the
+selected session. For signed `2048 - raw12` counts with compatible
+[NP2003](https://github.com/billkarsh/SpikeGLX/blob/master/Src-imro/IMROTbl_T2003.h)
+or [NP2013](https://github.com/billkarsh/SpikeGLX/blob/master/Src-imro/IMROTbl_T2013.h)
+family settings, the automatic nominal scale is 0.62 × 10⁶ / (2048 × 100) =
+3.02734375 µV/count. The same probes are assumed to remain in place. The
+preview checks the port layout, electrode selections and any available serial
+numbers. Each AP stream must have a compatible stored encoding. Missing device
+confirmation remains visible in the log and session. The reference recording
+and conversion basis are saved in `session.extracellular.voltageCalibrationSource`.
+Unknown scales require manual entry. Conflicting calibrations or identities
+stop import. Existing sessions keep their stored conversion. NP1 preprocessing
+continues to use the applied AP and LF gains separately.
 
 AsterSort import supplies aligned spikes and waveforms directly to
 `ProcessCellMetrics` for waveform and autocorrelogram metrics. `spikes.UID` is
@@ -173,29 +252,103 @@ a fresh output session. The adapter does not split or truncate spike trains.
 
 ### Behavior
 
-Select the **Behavior** tab before browsing a recording folder to skip ephys
-discovery and channel-map loading. **Timing source** defaults to **Auto detect**,
-which synchronizes tracking to recorded Digital/Analog camera events and uses
-MergePoints offsets for local recording epochs. **Load behavior from basepath**
-loads tracking and video previews while preserving the selected timing source.
-Export camera events first; if automatic selection is ambiguous, choose the
-recorded input explicitly. Missing or ambiguous synchronization inputs stop
-synchronized export without falling back to video time.
+Select **Behavior** and choose the original recording under **Basepath**.
+For each product, the GUI checks `Local work/<basename>` first and falls
+back to the source session if the file is missing. Timing checks still reject
+conflicting event files. The original videos and acquisition logs stay on storage.
+No spike Run record is required. With **Tracking** enabled, the
+GUI automatically reads available tracking results and video previews in the
+background. No tracking script runs. The source label identifies DLC or KinoMorph.
+Hover over the label for the paths, video dimensions and frame rates. Saved `<basename>.animal.behavior.mat`
+trajectories open for viewing first. Enable **Overwrite existing results** to
+load the original tracking for reprocessing. Opening the tab does not write results.
 
-Select a bodypart and calibrate the video before previewing or exporting positions
-in centimeters and speed in centimeters per second. **Export Behavior** saves
-`<basename>.animal.behavior.mat` directly in the selected basepath. Enable
-**Overwrite existing Behavior output** to replace an existing file there.
-`processinginfo.varargin.synchronized_to_ephys` records `true` for event-based
-timing and `false` for explicit video timing. Changing the default does not
-recompute an existing behavior file.
+Tracking results may stay beside the video or live in **Local work**. For each
+recording, mirror the video's folder relative to Basepath under the local session
+folder. For example, for `Basepath/Task/video.mp4`, put `keypoints.csv` or a DLC
+result such as `filtered.h5` in `Local work/<basename>/Task/`. For a video directly
+in Basepath, use `Local work/<basename>/`. Keep the full relative path for nested
+recordings. Video previews, timestamps and recording-specific events still use
+the original recording. Local tracking takes precedence per recording, falling
+back to the original folder when there is no supported local result.
 
-For behavior-only recordings, explicitly select **Video time (frame / FPS)** before
-loading behavior. This reads videos and keypoint tracking CSV/H5 files directly
+Within a folder, discovery prefers filtered DLC (including `filtered.csv`,
+`filtered.h5` and `*_filtered.*`), then named DLC H5/CSV, then the final KinoMorph
+`keypoints.csv` and compatible generic tracking files. Video-only discovery
+prefers `keypoints.csv` within each location. Equally ranked
+candidates or multiple videos require disambiguation. Export a single animal's 2D
+points with explicit frame IDs before loading. Raw KinoMorph and bounding-box files
+are excluded.
+
+Under **Tracking**, the GUI keeps a valid selection and otherwise defaults
+to **Head** when it is common to all loaded recordings. If absent, choose a point
+manually. The center **Tracking** tab opens the source positions in pixels
+before calibration or synchronization. Select the recording and point to edit.
+**Background** toggles the video behind the trajectory. The first frame appears
+while the GUI samples up to nine frames from that recording for a grayscale
+median. If sampling fails the first frame stays visible. Without video the
+trajectory can still be edited. Backgrounds are display-only.
+
+- **Keep area** adds polygon corners in click order. Use at least three corners.
+  The boundary is kept. **Exclude area** removes points inside each dragged rectangle.
+- **Undo** removes the last corner or rectangle. **Reset** clears this recording's
+  areas for the selected point. Edits stay in memory across tab and clock changes.
+- **Apply** previews cleanup and optional gap filling on video time. **Edit areas**
+  restores the editable view. **Run selected steps** uses the current complete
+  areas for the selected point, even if the preview is closed. Rejected frames
+  are masked across all landmarks before optional interpolation. Saved trajectories
+  open read-only. Area drawings are not restored after reopening the session.
+
+Use **Set scale** in **Tracking** for each recording. Click two endpoints on the
+background, enter the known distance in cm and choose **Apply scale**. This updates
+**Spatial scale** and the axis labels while preserving the original pixel positions
+and areas. **Cancel** discards the draft. **Reset scale** clears only that recording's
+scale. **Fill gaps up to** is in seconds and defaults to off.
+The final export uses the chosen clock, so gap filling can differ from the preview.
+Recording boundaries and discontinuous frame IDs split interpolation runs.
+
+**Sync camera to neural time** starts enabled for neural recordings. Under
+**Tracking → Camera setup**, select **Lab · 1 trigger/frame** only for a known
+one-pulse-per-frame acquisition. The same rule applies to WILDX, Intan and
+Open Ephys. A unique, regular train with continuous source frame IDs uses the
+first valid pulse for the first frame. One extra pulse is assigned to the end
+by the lab convention. A single isolated WILDX startup pulse is excluded
+instead when removing it restores the complete 40 Hz train. Counts alone
+cannot locate a dropped video frame. Use **Field / unknown** if unsure.
+
+**Run selected steps** prepares the timeline, resolves camera inputs and
+processes Tracking and IMU independently. A timing question appears inline
+during the run for field data, ambiguous inputs or a suspect first interval.
+Choose **Continue** to proceed immediately or **Skip Tracking** to leave the
+camera unresolved. Missing frame IDs and broken cadence block automatic
+alignment. With a valid timeline IMU can finish even if Tracking cannot.
+Check **Progress** for each step. **Synchronization** shows saved coverage,
+extrapolation and gaps on the neural time axis.
+
+WILD-X camera sync prepares and reuses digital events automatically.
+Select **Session & Events** and **Digital** to export events even when
+**Filter and reference spike signals** is off. WILD-X records GPIO onsets in
+`digitalIn.events.mat` without creating a synthetic `digitalin.dat`.
+
+**Run selected steps** writes positions in cm and speed in cm/s to
+`<basename>.animal.behavior.mat` under `Local work/<basename>`.
+For neural timing, standard timestamps and coordinates contain mapped rows
+only. The original frame IDs, mapping flags and exclusions stay in the same
+MAT file. Progress reports unmapped rows excluded from analysis and retained
+clock extrapolations separately. Use **Copy to storage** to transfer results.
+`processinginfo.varargin.synchronized_to_ephys` records whether the
+camera was aligned to neural time. When manual exclusions are present,
+`processinginfo.synchronization.recordings[].excludedFrameIndex` lists original
+zero-based frame IDs within each recording. The existing `cleanMask` stays aligned
+with output rows after dropping frames without a supported neural timestamp.
+
+For video-only recordings with no neural or event files, the GUI initially clears
+**Sync camera to neural time**. You can also turn it off manually. This reads videos
+and keypoint tracking CSV/H5 files directly
 in the basepath or its immediate subfolders, skipping folders without videos.
 Electrophysiology preprocessing is not required in this mode. Video timestamps
-use tracking frame indices divided by video FPS; the configured fallback FPS is
-used when video metadata is unavailable. Missing tracking rows remain missing.
+use tracking frame indices divided by video FPS. The GUI requests a fallback
+FPS only when video metadata is unavailable. Missing tracking rows remain missing.
 Multiple videos are concatenated in folder-name order, with no speed calculation
 across video boundaries. This timebase does not preserve recording gaps or
 establish neural synchronization. The export records video paths, frame indices,
@@ -221,22 +374,28 @@ itself. The GUI restores saved settings; browsing does not submit a job.
 With `overwrite=False`, compatible completed outputs are reused. Review settings
 before restarting; incompatible outputs require an explicit overwrite.
 
-Use **Copy outputs to storage** for final storage. **Browse save dir** changes
-only the copy destination. Enable **Overwrite copied files** to update known
-session products. An existing DAT can be replaced only when its content matches
-the digest recorded by a previous transfer. An identical older binary can stay
-in place. Generated figures are updated individually. Repeated transfers reuse
-matching sorting files and stop on conflicts with edits such as manual curation.
-Existing epoch folders, session XML and unrelated files are preserved.
+Open **Copy to storage** and click **Review files…**. The local session keeps
+`.preprocess-copy.json` to identify the latest GUI operation. A Behavior run
+selects only tracking and IMU products it actually saved. Ephys results and
+original recordings are left in place. The record stays in Local work.
 
-Local deletion is off by default. **Delete local after verified copy** checks the
-working session and verifies the transfer. When **Copy basename.dat** is off,
-the working DAT can still be removed if its creation record and original inputs
-match. For files over 192 KiB this check uses file identity, size, modification
-time and three 64 KiB samples. It cannot detect every edit outside the samples.
-Older DATs without this evidence must match the raw concatenation byte for byte.
-Unverified backups and relocated sessions are retained. If transfer stops, inspect
-the reported recovery and storage paths before retrying.
+- **New** adds a missing result. **Unchanged** skips identical files. With
+  **Overwrite copied files** off, different existing files show **Skip**.
+- **Replace** requires overwrite, an eligible analysis product and a second
+  confirmation listing the storage files. Annotated or unrecognized Behavior
+  files, existing binaries, acquisition metadata, session MAT files, LFP
+  detections and sorting directories remain protected. This keeps manual
+  edits on Storage intact. The GUI never deletes files unique to Storage.
+- **Choose other results manually** lists recognized older products without
+  selecting them. This is also the initial behavior for sessions without a
+  local change record. **Copy basename.dat** allows review of a new processed
+  DAT. Analysis overwrite and transfer overwrite are independent.
+- **Browse save dir** changes only the destination. Existing files outside
+  the verified original session cannot be replaced. Changes since review
+  stop the copy. After an interruption, inspect the reported staging path.
+- Local deletion is off by default. Keep it off for partial transfers.
+  **Delete local after verified copy** requires a complete, verified working
+  session and rejects a partial selection. No unselected backup is retired.
 
 Keep processing outputs separate from every recording day. On rebuild, verified
 sorter and Phy results are preserved before writing replacements. For an explicit
@@ -266,32 +425,35 @@ Install the optional detector dependencies in the existing preprocessing environ
 `python -m pip install -e ".[lfp]"`. This pins neuro_py to the supported revision;
 neuro_py installs nelpy from its upstream Git repository. The Signal Viewer can be used without this extra.
 
-Open **LFP Analysis** for a single Basepath, choose detector targets, assign channels, and click
-**Run detection**. Select a contact in the signal, **Geometry**, or **Channel numbers**, then
-click a role. Click that role again with the same channel selected to clear it. SWR uses one
+Open **LFP Analysis** for a single Basepath, choose detector targets, assign channels, then select
+**LFP Analysis** in **Run** and click **Process selected**. In **Channel Tags**, type one zero-based channel number
+per role. Use the IDs on the signal or probe. Press Enter or Tab to apply and clear a field to
+remove the assignment. The fields are visible before loading and enabled with a recording. SWR uses one
 Ripple channel and one Sharp wave channel, with one optional Ripple noise channel.
-Leave the range blank for the entire saved LFP. LFP Analysis keeps the DAT
+Detection covers the entire saved LFP. LFP Analysis keeps the DAT
 preview when the saved LFP clock and channel layout match it. Otherwise it automatically opens
 the matching saved LFP. Each preview keeps its own unsaved channel assignments. Click the
 **Session epochs** bar above the signal to center the display at a time in the recording.
 Delta uses the existing SlowWave role. Dentate detection uses Dentate hilus
-(the existing DentateSpike role) and the separate Dentate molecular role. Select **All** states
-and clear **Use saved sleep / EMG** for LFP-only analysis.
+(the existing DentateSpike role) and the separate Dentate molecular role. When the clocks match, delta detection
+uses available NREM and EMG data and dentate detection uses available EMG.
+Independent LF recordings use the waveform alone.
 
 Each run automatically saves the channel assignments as a separate
 `<basename>.lfp-viewer.session.mat` in the Local work session folder. A matching automatic
 copy loads on opening LFP Analysis. Use **Tag files** for manual import and export.
 The original session metadata stays unchanged. Detections save one CellExplorer event file
 per type in the same local folder. Replacing an existing event file requires explicit confirmation.
-A successful rerun replaces the entire selected result, even for a partial range or zero events.
+A successful rerun replaces the entire selected result, even if no events are detected.
 Failed detection leaves the prior file in place. Matching local events load automatically when
 opening a session and when a result is saved or changed on disk. The detector metadata records the
 source LFP, input identity, intervals, channel numbers, parameters and library revision.
 
-Use **Resume local session…** for a previous local output. The **Brain regions** menu loads
+Use **Resume local session…** to restore a spike Run or saved run settings.
+For Behavior results, choose the original Basepath and the local parent directly. The **Brain regions** menu loads
 and edits CSV channel labels. **Recording** handles epoch order and signal reload, and
-**Settings** handles configuration files. Set manual Bad channels in **Ephys**. Loading channel
-tags restores the analysis roles while keeping the current Ephys exclusions.
+**Settings** handles configuration files. Set manual Bad channels in **XML and channel map**. Loading channel
+tags restores the analysis roles while keeping the current spike exclusions.
 Dentate detections are unclassified and use the `dentateSpikes` event name. For neuro_py's
 `load_dentate_spikes`, specify `dentate_spike_type=["dentateSpikes"]`.
 The worker filters and detects within verified recording segments and uses overlapping bounded

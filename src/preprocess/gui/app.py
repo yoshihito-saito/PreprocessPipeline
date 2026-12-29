@@ -11,7 +11,6 @@ import signal
 from datetime import datetime, timezone
 from pathlib import Path
 import shutil
-import subprocess
 import sys
 import tempfile
 import time
@@ -23,6 +22,7 @@ from scipy.io import loadmat
 from scipy.io.matlab import MatReadError
 
 from .background import start_background_read
+from .behavior_views import IMU_LABEL, BehaviorViews, result_location
 from .run_monitor import (
     ArtifactProgress, LogChunk, LogCursor, artifact_progress_frames, force_stop_scope,
     read_progress_state, read_run_progress, retry_attempt_pending, run_action_identity, selected_attempt_view,
@@ -79,14 +79,27 @@ from matplotlib.figure import Figure
 from matplotlib.patches import Rectangle
 from matplotlib.transforms import Bbox
 
+from src import __version__
+from src.preprocess.wildx_imu import export_imu
+from src.preprocess.behavior_output import require_local
+from src.preprocess.mergepoints import prepare_behavior_timeline
 from src.preprocess.behavior import (
+    _find_existing_mat,
+    load_saved_behavior,
     dlc_point_names,
     discover_dlc_files,
     discover_camera_sync_candidates,
-    inspect_dlc_ttl_sync,
-    load_representative_frame,
-    load_dlc_tracking,
+    default_neural_timing,
+    CameraDecision,
+    load_video_preview,
+    tracking_background,
+    calibration_ratio_from_line,
+    load_tracking_rows,
+    low_confidence,
+    resolve_dlc_primary_index,
+    interpolate_short_gaps_by_epoch,
     process_dlc_behavior,
+    tracking_source_stamp,
 )
 from src.preprocess.io import (
     _apply_explicit_subsession_order,
@@ -101,6 +114,7 @@ from src.preprocess.transfer import (
     BACKUPS, CONTRACT, MANIFEST, RUN, check_working_tree, file_digest, fingerprint, generated_dat, inventory,
     is_multiday_recovery, local_receipts, remove_inventory, replacement_plan, same_metadata,
     stored_dat_digests, valid_contract, verified_backups,
+    COPY_RECORD, CopyItem, OutputChanges, review_copy, verify_copy_items,
 )
 from src.preprocess.multiday import (
     MULTI_DAY_MANIFEST, MULTI_DAY_SELECTED_SUBEPOCHS_CSV, _common_parent, active_multi_day_sessions,
@@ -134,6 +148,7 @@ from .config_model import (
     resolve_existing_session_settings,
     verify_config_output,
     verify_recorded_source,
+    has_behavior_products,
     load_local_session_resume,
     prepare_session_sorter_config,
 )
@@ -327,6 +342,24 @@ def _last_settings_path() -> Path:
     return Path(folder) / "preprocess-pipeline-last-settings.json"
 
 
+def _local_work_history_path() -> Path:
+    # The console and desktop launchers can have different Qt application names.
+    folder = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.GenericDataLocation)
+    if not folder:
+        raise OSError("No user-local settings directory")
+    return Path(folder) / "PreprocessPipeline" / "last-local-work.txt"
+
+
+def _local_work_folder(text: str) -> Path:
+    path = Path(text.strip()).expanduser()
+    if not path.is_absolute():
+        raise ValueError("Choose an absolute local folder.")
+    require_local(path)
+    if not path.is_dir():
+        raise ValueError(f"Folder is unavailable: {path}")
+    return path
+
+
 def _is_common_sorter_path(text: str) -> bool:
     """Only the repository's sorter assets are known to be reusable defaults."""
     if not text:
@@ -351,12 +384,15 @@ def _last_session_independent_settings(settings: PipelineGuiSettings) -> Pipelin
     defaults.preprocess.remove_ttl_artifacts = False
     defaults.preprocess.artifact_ttl_group_mode = "none"
     defaults.preprocess.artifact_ttl_channel = 0
+    # The optional extra raw copy must be requested for this session.
+    defaults.preprocess.save_concatenated_dat = True
+    defaults.preprocess.save_raw = False
     defaults.preprocess.overwrite = False
     defaults.postprocess.overwrite = False
     defaults.behavior.camera_adc_channel = 0
     defaults.behavior.camera_sync_selection = "auto"
+    defaults.behavior.lab_camera = False
     defaults.behavior.calibration_pixel_distance = 0.0
-    defaults.behavior.dlc_batch_path = ""
     defaults.behavior.overwrite = False
     return defaults
 
@@ -430,6 +466,8 @@ def _move_local_output_to_storage(
     source_dir: Path | None = None,
     source_basename: str | None = None,
     progress_callback: Callable[[str], None] | None = None,
+    transfer_progress: Callable[[str, int, int], None] | None = None,
+    confirmed: tuple[CopyItem, ...] | None = None,
 ) -> dict[str, Any]:
     local_output_dir = source_dir or settings.local_output_dir
     basename = source_basename or settings.basename
@@ -450,13 +488,43 @@ def _move_local_output_to_storage(
     src_root = local_output_dir.resolve()
     dst_root = storage_dir.expanduser().resolve()
 
+    if confirmed is not None or clean_after_move:
+        require_local(src_root)
+    if confirmed is None and (src_root / COPY_RECORD).is_file():
+        original = _default_output_storage_dir(settings) if settings.multi_day_enabled else settings.preprocess_source_path
+        rows, _ = review_copy(src_root, dst_root, basename, original, overwrite=overwrite, include_dat=move_dat)
+        confirmed = tuple(row for row in rows if row.eligible)
+        if not confirmed:
+            return {"basepath": str(dst_root), "storage_dir": str(dst_root), "local_output_dir": str(src_root),
+                    "moved": [], "skipped": [{"name": row.source.name, "reason": row.note} for row in rows],
+                    "inventory": {"move": [], "retain": []}, "cleaned": False, "overwrite": overwrite,
+                    "move_dat": move_dat}
+    if confirmed is not None:
+        if not confirmed:
+            raise ValueError("No eligible outputs selected.")
+        verify_copy_items(src_root, dst_root, basename, confirmed, overwrite=overwrite, include_dat=move_dat)
+        selected = {row.source for row in confirmed}
+        lfp = src_root / f"{basename}.lfp"
+        sidecar = lfp.with_suffix(".lfp_metadata.json")
+        if sidecar.exists() and ((lfp in selected) != (sidecar in selected)):
+            raise ValueError("Select the WILD-X LFP and its timing metadata together.")
+        if clean_after_move:
+            if any(item.name != COPY_RECORD and item not in selected for item in src_root.iterdir()):
+                raise ValueError("Partial copy retains local files. Clear Delete local after verified copy.")
+
     source_identity = src_root.stat()
     initial = inventory(src_root) if clean_after_move else {}
     storage_identity = dst_root.stat() if dst_root.exists() else None
 
-    def _report(message: str) -> None:
+    copied_bytes = total_bytes = 0
+    report_progress = progress_callback is not None or transfer_progress is not None
+
+    def _report(message: str, stage: str = "Preparing") -> None:
+        if transfer_progress is not None:
+            transfer_progress(stage, copied_bytes, total_bytes)
         if progress_callback is not None:
             progress_callback(f"[transfer] {message}")
+        if report_progress:
             reject_links(src_root)
             reject_links(dst_root)
             if not os.path.samestat(source_identity, src_root.stat()) or (
@@ -491,7 +559,8 @@ def _move_local_output_to_storage(
 
     manifest = _guard_output_tree(src_root, settings, deleting=clean_after_move)
     original = _default_output_storage_dir(settings) if settings.multi_day_enabled else settings.preprocess_source_path
-    backup_items = verified_backups(src_root, basename, allow_partial=not clean_after_move)
+    backup_items = (verified_backups(src_root, basename, allow_partial=not clean_after_move)
+                    if confirmed is None else {})
     session_xml_name = f"{basename}.xml"
     destination_xml = dst_root / session_xml_name
     reject_links(destination_xml)
@@ -499,6 +568,7 @@ def _move_local_output_to_storage(
     if destination_has_xml and not destination_xml.is_file():
         raise FileExistsError(f"Expected a regular session XML. Preserving {destination_xml}")
     excluded: dict[str, str] = {
+        COPY_RECORD: "local copy history",
         BACKUPS: "only verified backups retired after copy" if backup_items else "unverified backups retained",
         CONTRACT: "local recovery contract",
         f"{basename}.rhd": "input metadata already belongs in basepath",
@@ -512,12 +582,14 @@ def _move_local_output_to_storage(
     duplicates: dict[Path, Path] = {}
     dat_inputs: dict[Path, tuple] = {}
     reuse_trees: set[Path] = set()
-    prior_dat = stored_dat_digests(dst_root) if overwrite else {}
+    prior_dat = stored_dat_digests(dst_root) if overwrite and confirmed is None else {}
     from src.execution.session import preprocess_products
 
     figure_dirs = {p.parent for p in preprocess_products(src_root, basename) if p.parent != src_root}
     _report("Scanning output inventory")
-    for child in sorted(src_root.iterdir(), key=lambda p: p.name.lower()):
+    if confirmed is not None:
+        move_items = [(row.source, row.target) for row in confirmed]
+    for child in sorted(src_root.iterdir() if confirmed is None else (), key=lambda p: p.name.lower()):
         reason = excluded.get(child.name)
         if is_multiday_recovery(child):
             reason = "multi-day recovery material retained locally"
@@ -581,6 +653,10 @@ def _move_local_output_to_storage(
     # Place recovery records last so they can reuse the verified binary hashes.
     move_items.sort(key=lambda pair: pair[0].name in (RUN, MANIFEST))
     conflicts = [dst for _src, dst in move_items if dst not in reuse_trees and (dst.exists() or dst.is_symlink())]
+    if confirmed is not None:
+        expected = {row.target for row in confirmed if row.action == "Replace"}
+        if set(conflicts) != expected:
+            raise FileExistsError("Storage changed after confirmation. Review the copy again.")
     if conflicts and not overwrite:
         shown = "\n".join(str(path) for path in conflicts[:20])
         suffix = "\n..." if len(conflicts) > 20 else ""
@@ -590,6 +666,8 @@ def _move_local_output_to_storage(
         )
 
     replacements = replacement_plan(src_root, dst_root, basename, conflicts, original, prior_dat) if conflicts else {}
+    if confirmed is not None:
+        verify_copy_items(src_root, dst_root, basename, confirmed, overwrite=overwrite, include_dat=move_dat)
     if not move_items and clean_after_move:
         raise ValueError(f"No outputs to verify. Retaining {src_root}")
 
@@ -602,18 +680,18 @@ def _move_local_output_to_storage(
         """Return a content-aware, symlink-safe inventory rooted at *path*."""
         entries: list[tuple[str, str, str]] = []
         if phase:
-            _report(f"{phase}: {path.name}")
+            _report(f"{phase}: {path.name}", "Verifying")
         last_progress = time.monotonic()
 
         def digest(file_path: Path) -> str:
             nonlocal last_progress
             hasher = hashlib.sha256()
             verified_bytes = 0
-            file_bytes = file_path.stat().st_size if progress_callback is not None else 0
+            file_bytes = file_path.stat().st_size if report_progress else 0
             with file_path.open("rb") as handle:
                 for block in iter(lambda: handle.read(1024 * 1024), b""):
                     hasher.update(block)
-                    if phase and progress_callback is not None:
+                    if phase and report_progress:
                         verified_bytes += len(block)
                         now = time.monotonic()
                         if now - last_progress >= 1.0:
@@ -621,7 +699,7 @@ def _move_local_output_to_storage(
                             relative = file_path.relative_to(path) if file_path != path else path.name
                             _report(
                                 f"{phase}: {path.name} / {relative} {percent:.1f}% "
-                                f"({verified_bytes:,} / {file_bytes:,} bytes)"
+                                f"({verified_bytes:,} / {file_bytes:,} bytes)", "Verifying",
                             )
                             last_progress = now
             return hasher.hexdigest()
@@ -668,12 +746,11 @@ def _move_local_output_to_storage(
             updated = _relocate(payload)
             if path.name in (RUN, MANIFEST) and isinstance(updated, dict):
                 updated["relocated_to_storage"] = True
-                digests = dict(prior_dat)
-                digests.update({
+                # A new receipt only vouches for binaries verified in this transfer.
+                updated["storage_dat_sha256"] = {
                     dst.name: signature[0][2] for dst, signature in staged_signatures.items()
                     if dst.parent == dst_root and dst.suffix.lower() == ".dat" and signature[0][1] == "file"
-                })
-                updated["storage_dat_sha256"] = digests
+                }
             if updated == payload:
                 return
             rewritten = yaml.safe_dump(updated, sort_keys=False) if path.name == RUN else json.dumps(updated, indent=2)
@@ -694,19 +771,18 @@ def _move_local_output_to_storage(
                       for src, _dst in move_items]
 
     total_bytes = sum(item["bytes"] for item in inventory_move)
-    copied_bytes = 0
     last_copy_progress = time.monotonic()
 
     def _report_copy(path: Path, *, force: bool = False) -> None:
         nonlocal last_copy_progress
-        if progress_callback is None:
+        if not report_progress:
             return
         now = time.monotonic()
         if force or now - last_copy_progress >= 1.0:
             percent = 100.0 * copied_bytes / total_bytes if total_bytes else 100.0
             _report(
                 f"Copying {percent:.1f}% ({copied_bytes:,} / {total_bytes:,} bytes): "
-                f"{path.relative_to(src_root)}"
+                f"{path.relative_to(src_root)}", "Copying",
             )
             last_copy_progress = now
 
@@ -783,6 +859,14 @@ def _move_local_output_to_storage(
         except FileExistsError:
             raise
         except OSError:
+            if confirmed is not None and os.name == "nt":
+                # Windows rename is no-clobber. Avoid a partially written public
+                # file when an SMB destination cannot create hard links.
+                check_staged(staged)
+                reject_links(target)
+                os.rename(staged, target)
+                published[target] = target.stat()
+                return
             with staged.open("rb") as reader, target.open("xb") as writer:
                 shutil.copyfileobj(reader, writer)
         published[target] = target.stat()
@@ -794,7 +878,7 @@ def _move_local_output_to_storage(
         for index, (src, dst) in enumerate(move_items):
             staged = staging / src.name if src.parent == src_root else staging / f"{index}-{src.name}"
             staged_paths[src] = staged
-            _report(f"Copying item: {src.name}")
+            _report(f"Copying item: {src.name}", "Copying")
             _copy_with_progress(src, staged)
             _report_copy(src, force=True)
             # First prove that the raw copy is exact.  Metadata rewriting below
@@ -804,7 +888,7 @@ def _move_local_output_to_storage(
                 staged, phase="Verifying staged copy"
             ):
                 raise IOError(f"Staged transfer validation failed for {src}")
-            _report(f"Updating recovery paths: {src.name}")
+            _report(f"Updating recovery paths: {src.name}", "Updating paths")
             for candidate in [staged, *staged.rglob("*")] if staged.is_dir() else [staged]:
                 check_staged(candidate)
                 _rewrite_relocated_paths(candidate)
@@ -834,10 +918,21 @@ def _move_local_output_to_storage(
             if dst in reuse_trees:
                 continue
             staged = staged_paths[src]
-            _report(f"Publishing to storage: {dst.name}")
+            _report(f"Publishing to storage: {dst.name}", "Publishing")
+            if confirmed is not None:
+                row = next(item for item in confirmed if item.target == dst)
+                verify_copy_items(src_root, dst_root, basename, (row,), overwrite=overwrite, include_dat=move_dat)
+                if src.is_file() and dst in replacements and _content_signature(src) != source_signatures[src]:
+                    raise ValueError(f"Local output changed before publication: {src}")
+                if not dst.parent.exists() and dst.parent.parent == dst_root:
+                    reject_links(dst.parent)
+                    dst.parent.mkdir()
+                reject_links(dst)
+                if not os.path.samestat(storage_identity, dst_root.stat()):
+                    raise ValueError("Storage directory changed during transfer.")
             if dst in replacements:
                 check_staged(staging)
-                if fingerprint(dst) != replacements[dst]:
+                if dst.stat().st_nlink != 1 or fingerprint(dst) != replacements[dst]:
                     raise ValueError(f"Destination changed before replacement: {dst}")
                 backup = staging / f".prior-{uuid.uuid4().hex}"
                 backups[dst] = backup
@@ -878,6 +973,7 @@ def _move_local_output_to_storage(
         for dst, backup in reversed(backups.items()):
             try:
                 reject_links(dst)
+                reject_links(backup)
                 if not backup.exists() or fingerprint(backup) != replacements[dst]:
                     continue
                 if dst.exists():
@@ -901,7 +997,7 @@ def _move_local_output_to_storage(
 
     # No callback may intervene between the final checks and removal.
     if clean_after_move:
-        _report(f"Deleting verified local output: {src_root}")
+        _report(f"Deleting verified local output: {src_root}", "Cleaning up")
     try:
         check_staged(staging)
         if clean_after_move or backups or (backup_items and move_items):
@@ -1915,95 +2011,6 @@ class CalibrationFrameCanvas(QWidget):
         self.canvas.draw_idle()
 
 
-class BehaviorFrameCanvas(QWidget):
-    def __init__(self, epoch_name: str, on_line_changed: Any) -> None:
-        super().__init__()
-        self.epoch_name = epoch_name
-        self._on_line_changed = on_line_changed
-        self.pixel_distance: float | None = None
-        self._pending_start: tuple[float, float] | None = None
-        self._line: Any | None = None
-        self._start_marker: Any | None = None
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
-        self.figure = Figure(figsize=(7.0, 5.0), facecolor="#101216")
-        self.canvas = FigureCanvas(self.figure)
-        self._ax = self.figure.add_subplot(111)
-        self.canvas.mpl_connect("button_press_event", self._on_button_press)
-        layout.addWidget(self.canvas, 1)
-        self.show_message("No frame loaded")
-
-    def show_message(self, message: str) -> None:
-        self.figure.clear()
-        self._ax = self.figure.add_subplot(111)
-        self._ax.set_facecolor("#101216")
-        self._ax.text(0.5, 0.5, message, ha="center", va="center", color="#d4d4d4", wrap=True)
-        self._ax.set_axis_off()
-        self._pending_start = None
-        self._line = None
-        self._start_marker = None
-        self.pixel_distance = None
-        self.canvas.draw_idle()
-        self._on_line_changed()
-
-    def show_frame(self, frame: np.ndarray, *, title: str) -> None:
-        self.figure.clear()
-        self._ax = self.figure.add_subplot(111)
-        self.figure.subplots_adjust(left=0.02, right=0.98, bottom=0.02, top=0.98)
-        self._ax.imshow(frame)
-        self._ax.set_axis_off()
-        self._pending_start = None
-        self._line = None
-        self._start_marker = None
-        self.pixel_distance = None
-        self.canvas.draw_idle()
-        self._on_line_changed()
-
-    def reset_line(self) -> None:
-        if self._line is not None:
-            self._line.remove()
-            self._line = None
-        if self._start_marker is not None:
-            self._start_marker.remove()
-            self._start_marker = None
-        self._pending_start = None
-        self.pixel_distance = None
-        self.canvas.draw_idle()
-        self._on_line_changed()
-
-    def _on_button_press(self, event: Any) -> None:
-        if event.inaxes is not self._ax or event.xdata is None or event.ydata is None:
-            return
-        x1, y1 = float(event.xdata), float(event.ydata)
-        if self._pending_start is None:
-            self.reset_line()
-            self._pending_start = (x1, y1)
-            self._start_marker = self._ax.plot(
-                [x1],
-                [y1],
-                marker="o",
-                markersize=6,
-                color="#ef4b2d",
-                markeredgecolor="#ffffff",
-                markeredgewidth=0.8,
-            )[0]
-            self.canvas.draw_idle()
-            return
-
-        x0, y0 = self._pending_start
-        if self._line is not None:
-            self._line.remove()
-        self._line = self._ax.plot([x0, x1], [y0, y1], color="#ef4b2d", linewidth=2.2)[0]
-        if self._start_marker is not None:
-            self._start_marker.remove()
-            self._start_marker = None
-        self._pending_start = None
-        distance = float(np.hypot(x1 - x0, y1 - y0))
-        self.pixel_distance = distance if distance > 0 else None
-        self.canvas.draw_idle()
-        self._on_line_changed()
-
-
 def _points_near_closed_polyline(points: np.ndarray, polygon: np.ndarray, margin: float) -> np.ndarray:
     points = np.asarray(points, dtype=np.float64)
     polygon = np.asarray(polygon, dtype=np.float64)
@@ -2052,303 +2059,405 @@ def _points_in_closed_polygon(points: np.ndarray, polygon: np.ndarray) -> np.nda
 
 
 class BehaviorTrackCanvas(QWidget):
-    def __init__(self, on_mask_changed: Any) -> None:
+    """Edit one recording in source pixels. Time alignment never changes its frame IDs."""
+
+    scaleChanged = Signal()
+
+    def __init__(self, table=None, fps=None, *, frame=None, video=None, distance_cm=100.0):
         super().__init__()
-        self._on_mask_changed = on_mask_changed
-        self.timestamps = np.empty((0,), dtype=np.float64)
-        self.x = np.empty((0,), dtype=np.float64)
-        self.y = np.empty((0,), dtype=np.float64)
-        self.good_mask = np.empty((0,), dtype=bool)
-        self._keep_polygons: list[np.ndarray] = []
-        self._current_polygon: list[tuple[float, float]] = []
+        self.table = table
+        self.fps = fps
+        self.background = frame
+        self.frame_shape = frame.shape[:2] if frame is not None else None
+        self._video = video
+        self._image = None
+        self._pending_image = None
+        self._scale_line = []
+        self._draft = None
+        self.distance_cm = distance_cm
+        self.pixel_distance = 0.0
+        self.pixels_per_cm = None
+        # One ordered history per point, with (x, y) vertices and (x0, y0, x1, y1) rectangles.
+        self._actions = {}
+        self._point = ""
+        self._view = None
+        self._drag_start = None
+        self._selection_patch = None
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        self.figure = Figure(figsize=(7.0, 5.0), facecolor="#101216")
+        self.figure = Figure(figsize=(7, 5), facecolor="#101216")
         self.canvas = FigureCanvas(self.figure)
         self.ax = self.figure.add_subplot(111)
-        self.summary = QLabel("")
+        self.summary = QLabel()
         self.summary.setWordWrap(True)
-        self.canvas.mpl_connect("button_press_event", self._on_button_press)
         layout.addWidget(self.canvas, 1)
         layout.addWidget(self.summary)
-        self.show_empty()
+        if table is None:
+            return
 
-    def show_empty(self) -> None:
-        self.figure.clear()
-        self.ax = self.figure.add_subplot(111)
-        self.ax.set_facecolor("#101216")
-        self.ax.text(
-            0.5,
-            0.5,
-            "Load outlier cleanup preview",
-            ha="center",
-            va="center",
-            color="#d4d4d4",
-        )
-        self.ax.set_axis_off()
-        self.summary.setText("No behavior track loaded")
+        self.hint = QLabel()
+        self.hint.setObjectName("hintLabel")
+        self.hint.setWordWrap(True)
+        layout.addWidget(self.hint)
+        self.edit_tools = QWidget()
+        row = QHBoxLayout(self.edit_tools)
+        row.setContentsMargins(0, 0, 0, 0)
+        self.set_scale = QPushButton("Set scale")
+        self.set_scale.clicked.connect(self._begin_scale)
+        row.addWidget(self.set_scale)
+        self.keep = QPushButton("Keep area")
+        self.exclude = QPushButton("Exclude area")
+        self.undo = QPushButton("Undo")
+        self.reset = QPushButton("Reset")
+        self.apply = QPushButton("Apply")
+        self.apply.setObjectName("primaryButton")
+        for button in (self.keep, self.exclude):
+            button.setCheckable(True)
+            button.setAutoExclusive(True)
+            row.addWidget(button)
+        self.keep.setChecked(True)
+        self.keep.toggled.connect(self._update_hint)
+        self.undo.clicked.connect(self._undo)
+        self.reset.clicked.connect(self._reset)
+        self.apply.setCheckable(True)
+        self.apply.toggled.connect(self._render)
+        row.addStretch(1)
+        self.show_background = QCheckBox("Background")
+        self.show_background.setChecked(frame is not None)
+        self.show_background.toggled.connect(self._toggle_background)
+        row.addWidget(self.show_background)
+        self.show_background.setVisible(frame is not None)
+        for button in (self.undo, self.reset, self.apply):
+            row.addWidget(button)
+        layout.addWidget(self.edit_tools)
+
+        self.scale_tools = QWidget()
+        scale_row = QHBoxLayout(self.scale_tools)
+        scale_row.setContentsMargins(0, 0, 0, 0)
+        self.known_distance = NoWheelDoubleSpinBox()
+        self.known_distance.setDecimals(3)
+        self.known_distance.setRange(0.001, 1_000_000.0)
+        self.known_distance.setSuffix(" cm")
+        scale_row.addWidget(QLabel("Known distance"))
+        scale_row.addWidget(self.known_distance)
+        scale_row.addStretch(1)
+        self.clear_scale = QPushButton("Reset scale")
+        cancel = QPushButton("Cancel")
+        self.use_scale = QPushButton("Apply scale")
+        self.use_scale.setObjectName("primaryButton")
+        self.clear_scale.clicked.connect(self._reset_scale)
+        cancel.clicked.connect(self._end_scale)
+        self.use_scale.clicked.connect(self._apply_scale)
+        for button in (self.clear_scale, cancel, self.use_scale):
+            scale_row.addWidget(button)
+        self.scale_tools.hide()
+        layout.addWidget(self.scale_tools)
+        self.canvas.mpl_connect("button_press_event", self._press)
+        self.canvas.mpl_connect("motion_notify_event", self._motion)
+        self.canvas.mpl_connect("button_release_event", self._release)
+
+    def _start_background(self):
+        if self._video is None or self.background is None:
+            return
+        video, self._video = self._video, None
+        frames = self.table.frame_index
+        if len(frames) < 3:
+            return
+        count = min(9, len(frames))
+        # Sample the center of each bin so a truncated last frame cannot spoil the preview.
+        ids = frames[((np.arange(count) + 0.5) * len(frames) / count).astype(int)]
+        shape = self.frame_shape
+        self.show_background.setToolTip("Showing the first frame while the median background loads.")
+        future = start_background_read(lambda: tracking_background(video, ids, shape))
+        self._pending_image = future
+        self.destroyed.connect(future.cancel)
+        self._image_timer = QTimer(self)
+        self._image_timer.timeout.connect(self._finish_background)
+        self._image_timer.start(100)
+
+    def _finish_background(self):
+        if not self._pending_image.done():
+            return
+        self._image_timer.stop()
+        future, self._pending_image = self._pending_image, None
+        try:
+            image = future.result()
+        except Exception as exc:
+            self.show_background.setToolTip(f"Showing the first frame. Median background unavailable: {exc}")
+            return
+        if image is None:
+            self.show_background.setToolTip("Showing the first frame. Median background unavailable.")
+            return
+        self.show_background.setToolTip("Median of frames sampled across this recording.")
+        self.background = image
+        if self._image is not None:
+            self._image.set_data(image)
+            self.canvas.draw_idle()
+
+    def _toggle_background(self, visible):
+        if self._image is not None:
+            self._image.set_visible(visible)
+            self.canvas.draw_idle()
+
+    def _begin_scale(self):
+        self._cancel_drag()
+        self._draft = self._scale_line.copy()
+        self.known_distance.setValue(self.distance_cm)
+        self.clear_scale.setVisible(bool(self._scale_line))
+        self.edit_tools.hide()
+        self.scale_tools.show()
+        self._draw_measurement()
+
+    def _draw_measurement(self):
+        if self.background is None and self._point:
+            idx = resolve_dlc_primary_index(self.table, primary_point=self._point)
+            x, y = self.table.x[:, idx], self.table.y[:, idx]
+        else:
+            x = y = np.empty(0)
+        self._draw(x, y, None, None, "px")
+        if self._draft:
+            self.ax.plot(*np.asarray(self._draft).T, "o-", color="#ffd65a", markersize=7,
+                         markeredgecolor="#212121", lw=2.0)
+        measured = len(self._draft) == 2
+        self.use_scale.setEnabled(measured)
+        self.summary.setText(f"Measured distance   {self._line_length():.1f} px" if measured
+                             else "Click the second endpoint." if self._draft else "Click the first endpoint.")
+        self.hint.setText("Enter the real distance between the two points. Click again to start a new line.")
         self.canvas.draw_idle()
 
-    def show_message(self, message: str) -> None:
-        self.figure.clear()
-        self.ax = self.figure.add_subplot(111)
-        self.ax.set_facecolor("#101216")
-        self.ax.text(
-            0.5,
-            0.5,
-            message,
-            ha="center",
-            va="center",
-            color="#d4d4d4",
-            wrap=True,
-        )
-        self.ax.set_axis_off()
-        self.summary.setText("")
-        self.canvas.draw_idle()
+    def _line_length(self):
+        return float(np.linalg.norm(np.subtract(*self._draft)))
 
-    def set_track(self, timestamps: np.ndarray, x: np.ndarray, y: np.ndarray) -> None:
-        self.timestamps = np.asarray(timestamps, dtype=np.float64).reshape(-1)
-        self.x = np.asarray(x, dtype=np.float64).reshape(-1)
-        self.y = np.asarray(y, dtype=np.float64).reshape(-1)
-        n = min(self.timestamps.size, self.x.size, self.y.size)
-        self.timestamps = self.timestamps[:n]
-        self.x = self.x[:n]
-        self.y = self.y[:n]
-        self.good_mask = np.isfinite(self.x) & np.isfinite(self.y)
-        self._keep_polygons = []
-        self._current_polygon = []
-        self._render()
-        self._on_mask_changed(None)
+    def _apply_scale(self):
+        self.pixel_distance = self._line_length()
+        self.distance_cm = self.known_distance.value()
+        self.pixels_per_cm = calibration_ratio_from_line(self.pixel_distance, self.distance_cm)
+        self._scale_line = self._draft
+        self._end_scale()
+        self.scaleChanged.emit()
 
-    def set_processed_track(self, timestamps: np.ndarray, x: np.ndarray, y: np.ndarray) -> None:
-        self.timestamps = np.asarray(timestamps, dtype=np.float64).reshape(-1)
-        self.x = np.asarray(x, dtype=np.float64).reshape(-1)
-        self.y = np.asarray(y, dtype=np.float64).reshape(-1)
-        n = min(self.timestamps.size, self.x.size, self.y.size)
-        self.timestamps = self.timestamps[:n]
-        self.x = self.x[:n]
-        self.y = self.y[:n]
-        self.good_mask = np.isfinite(self.x) & np.isfinite(self.y)
-        self._keep_polygons = []
-        self._current_polygon = []
+    def _reset_scale(self):
+        self._scale_line = []
+        self.pixels_per_cm = None
+        self.pixel_distance = 0.0
+        self._end_scale()
+        self.scaleChanged.emit()
+
+    def _end_scale(self):
+        self._draft = None
+        self.scale_tools.hide()
+        self.edit_tools.show()
         self._render()
 
-    def reset_keep_ranges(self) -> None:
-        self._keep_polygons = []
-        self._current_polygon = []
-        self.good_mask = np.isfinite(self.x) & np.isfinite(self.y)
-        self._render()
-        self._on_mask_changed(None)
-
-    def _render(self) -> None:
-        self.figure.clear()
-        self.ax = self.figure.add_subplot(111)
-        self.figure.subplots_adjust(left=0.10, right=0.98, bottom=0.12, top=0.94)
-        self.ax.set_facecolor("#101216")
-        finite = np.isfinite(self.x) & np.isfinite(self.y)
-        rejected = finite & ~self.good_mask
-        accepted = finite & self.good_mask
-        self.ax.scatter(self.x[accepted], self.y[accepted], s=5, c="#80deea", alpha=0.55, linewidth=0)
-        if np.any(rejected):
-            self.ax.scatter(self.x[rejected], self.y[rejected], s=8, c="#ef4b2d", alpha=0.70, linewidth=0)
-        for polygon in self._keep_polygons:
-            closed = np.vstack([polygon, polygon[0]])
-            self.ax.fill(closed[:, 0], closed[:, 1], facecolor="#80deea18", edgecolor="#80deea", linewidth=1.2)
-        if self._current_polygon:
-            current = np.asarray(self._current_polygon, dtype=np.float64)
-            self.ax.plot(current[:, 0], current[:, 1], color="#f5d76e", linewidth=1.4, marker="o", markersize=4)
-            if current.shape[0] >= 3:
-                closed = np.vstack([current, current[0]])
-                self.ax.plot(closed[:, 0], closed[:, 1], color="#f5d76e", linewidth=0.9, linestyle="--")
-        self.ax.set_xlabel("x (cm)", color="#d4d4d4")
-        self.ax.set_ylabel("y (cm)", color="#d4d4d4")
-        self.ax.tick_params(colors="#a3a3a3")
-        for spine in self.ax.spines.values():
-            spine.set_color("#404040")
-        self._set_padded_limits()
-        self.ax.set_aspect("equal", adjustable="box")
-        self.ax.grid(True, alpha=0.20, color="#737373")
-        self.summary.setText(
-            f"keep polygons={len(self._keep_polygons)}, current vertices={len(self._current_polygon)}, "
-            f"accepted={int(np.sum(accepted))}, outlier/NaN={int(np.sum(~accepted))}"
-        )
-        self.canvas.draw_idle()
-
-    def _set_padded_limits(self) -> None:
-        arrays_x: list[np.ndarray] = []
-        arrays_y: list[np.ndarray] = []
-        finite = np.isfinite(self.x) & np.isfinite(self.y)
-        if np.any(finite):
-            arrays_x.append(self.x[finite])
-            arrays_y.append(self.y[finite])
-        for polygon in self._keep_polygons:
-            arrays_x.append(polygon[:, 0])
-            arrays_y.append(polygon[:, 1])
-        if self._current_polygon:
-            current = np.asarray(self._current_polygon, dtype=np.float64)
-            arrays_x.append(current[:, 0])
-            arrays_y.append(current[:, 1])
-        if not arrays_x:
-            return
-        x_values = np.concatenate(arrays_x)
-        y_values = np.concatenate(arrays_y)
-        x_values = x_values[np.isfinite(x_values)]
-        y_values = y_values[np.isfinite(y_values)]
-        if x_values.size == 0 or y_values.size == 0:
-            return
-        x_min = float(np.min(x_values))
-        x_max = float(np.max(x_values))
-        y_min = float(np.min(y_values))
-        y_max = float(np.max(y_values))
-        x_span = max(x_max - x_min, 1.0)
-        y_span = max(y_max - y_min, 1.0)
-        self.ax.set_xlim(x_min - x_span * 0.10, x_max + x_span * 0.10)
-        self.ax.set_ylim(y_min - y_span * 0.10, y_max + y_span * 0.10)
-
-    def _apply_keep_polygons(self) -> None:
-        finite = np.isfinite(self.x) & np.isfinite(self.y)
-        if not self._keep_polygons:
-            self.good_mask = finite
-            self._on_mask_changed(None)
-            return
-        keep = np.zeros(self.x.shape, dtype=bool)
-        points = np.column_stack([self.x, self.y])
-        for polygon in self._keep_polygons:
-            inside = _points_in_closed_polygon(points, polygon)
-            near_boundary = _points_near_closed_polyline(points, polygon, 1e-9)
-            keep |= finite & (inside | near_boundary)
-        self.good_mask = keep
-        self._on_mask_changed(self.good_mask.copy())
-
-    def _on_button_press(self, event: Any) -> None:
-        if event.inaxes is not self.ax or event.xdata is None or event.ydata is None:
-            return
-        self._current_polygon.append((float(event.xdata), float(event.ydata)))
-        if len(self._current_polygon) >= 3:
-            polygon = np.asarray(self._current_polygon, dtype=np.float64)
-            if np.linalg.matrix_rank(polygon - polygon[0]) >= 2:
-                self._keep_polygons = [polygon]
-                self._apply_keep_polygons()
-        self._render()
-
-
-class TrackerJumpDialog(QDialog):
-    def __init__(self, parent: QWidget, timestamps: np.ndarray, x: np.ndarray, y: np.ndarray) -> None:
-        super().__init__(parent)
-        self.setWindowTitle("Clean Tracker Jumps")
-        self.resize(900, 700)
-        self.timestamps = np.asarray(timestamps, dtype=np.float64).reshape(-1)
-        self.x = np.asarray(x, dtype=np.float64).reshape(-1)
-        self.y = np.asarray(y, dtype=np.float64).reshape(-1)
-        n = min(self.timestamps.size, self.x.size, self.y.size)
-        self.timestamps = self.timestamps[:n]
-        self.x = self.x[:n]
-        self.y = self.y[:n]
-        self.good_mask = np.isfinite(self.x) & np.isfinite(self.y)
-        self._drag_start: tuple[float, float] | None = None
-        self._selection_patch: Rectangle | None = None
-
-        layout = QVBoxLayout(self)
-        hint = QLabel("Drag a rectangle around outlier points to reject them. Rejected points are saved as NaN.")
-        hint.setWordWrap(True)
-        layout.addWidget(hint)
-        self.figure = Figure(figsize=(7.0, 5.0), facecolor="#101216")
-        self.canvas = FigureCanvas(self.figure)
-        self.ax = self.figure.add_subplot(111)
-        self.canvas.mpl_connect("button_press_event", self._on_button_press)
-        self.canvas.mpl_connect("motion_notify_event", self._on_motion)
-        self.canvas.mpl_connect("button_release_event", self._on_button_release)
-        layout.addWidget(self.canvas, 1)
-        self.summary = QLabel("")
-        layout.addWidget(self.summary)
-
-        buttons_row = QWidget()
-        buttons_layout = QHBoxLayout(buttons_row)
-        buttons_layout.setContentsMargins(0, 0, 0, 0)
-        reset = QPushButton("Reset mask")
-        reset.clicked.connect(self._reset_mask)
-        buttons_layout.addWidget(reset)
-        buttons_layout.addStretch(1)
-        button_box = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
-        button_box.accepted.connect(self.accept)
-        button_box.rejected.connect(self.reject)
-        buttons_layout.addWidget(button_box)
-        layout.addWidget(buttons_row)
-        self._render()
-
-    def _render(self) -> None:
+    def show_message(self, message):
+        self._cancel_drag()
+        self._image = None
         self.ax.clear()
         self.ax.set_facecolor("#101216")
-        finite = np.isfinite(self.x) & np.isfinite(self.y)
-        rejected = finite & ~self.good_mask
-        accepted = finite & self.good_mask
-        self.ax.scatter(self.x[accepted], self.y[accepted], s=6, c="#80deea", alpha=0.65, linewidth=0)
-        if np.any(rejected):
-            self.ax.scatter(self.x[rejected], self.y[rejected], s=12, c="#ef4b2d", alpha=0.9, linewidth=0)
-        self.ax.set_xlabel("x (cm)", color="#d4d4d4")
-        self.ax.set_ylabel("y (cm)", color="#d4d4d4")
+        self.ax.text(.5, .5, message, transform=self.ax.transAxes, ha="center", va="center",
+                     color="#d4d4d4", wrap=True)
+        self.ax.set_axis_off()
+        self.summary.clear()
+        if self.table is not None:
+            self.hint.clear()
+            for button in (self.keep, self.exclude, self.undo, self.reset, self.apply):
+                button.setEnabled(False)
+        self.canvas.draw_idle()
+
+    def set_processed_track(self, x, y):
+        self._draw(x, y, None, None, "cm")
+        self.ax.yaxis.set_inverted(True)  # Preserve the camera view in the saved trajectory.
+        self.summary.setText("Saved trajectory · Enable overwrite to edit the original tracking.")
+
+    def show_source(self, point, threshold, max_gap, fallback_fps):
+        self._start_background()
+        view = (point, threshold, max_gap, fallback_fps)
+        if view == self._view:
+            return
+        if self._point != point:
+            with QSignalBlocker(self.apply):
+                self.apply.setChecked(False)
+        self._point = point
+        self._view = view
+        self.set_scale.setEnabled(bool(point) or self.background is not None)
+        if self._draft is None:
+            self._render()
+
+    def _regions(self, point):
+        vertices, boxes = [], []
+        for action in self._actions.get(point, []):
+            (vertices if len(action) == 2 else boxes).append(action)
+        return np.asarray(vertices, dtype=float).reshape(-1, 2), boxes
+
+    def _selection(self, point, threshold):
+        idx = resolve_dlc_primary_index(self.table, primary_point=point)
+        x, y = self.table.x[:, idx], self.table.y[:, idx]
+        valid = np.isfinite(x) & np.isfinite(y) & ~low_confidence(self.table.likelihood[:, idx], threshold)
+        polygon, boxes = self._regions(point)
+        incomplete = bool(len(polygon)) and (len(polygon) < 3 or np.linalg.matrix_rank(polygon - polygon[0]) < 2)
+        rejected = np.zeros(len(x), dtype=bool)
+        if len(polygon) and not incomplete:
+            points = np.column_stack((x[valid], y[valid]))
+            inside = _points_in_closed_polygon(points, polygon)
+            rejected[valid] = ~(inside | _points_near_closed_polyline(points, polygon, 1e-9))
+        for left, bottom, right, top in boxes:
+            rejected |= valid & (x >= left) & (x <= right) & (y >= bottom) & (y <= top)
+        return x, y, valid, rejected, incomplete
+
+    def excluded_frames(self, point, threshold):
+        if not self._actions.get(point):
+            return np.empty(0, dtype=np.int64)
+        _, _, _, rejected, incomplete = self._selection(point, threshold)
+        if incomplete:
+            raise ValueError("Finish the keep area with at least three non-collinear corners, or reset it.")
+        return self.table.frame_index[rejected].astype(np.int64)
+
+    def _render(self):
+        point, threshold, max_gap, fallback_fps = self._view
+        if not point:
+            self.show_message("Choose a tracking point.")
+            return
+        scale = self.pixels_per_cm
+        x, y, valid, rejected, incomplete = self._selection(point, threshold)
+        preview = self.apply.isChecked()
+        coordinates = np.column_stack((x, y))
+        coordinates[~valid] = np.nan
+        if preview:
+            coordinates[rejected] = np.nan
+            if max_gap > 0:
+                frames = self.table.frame_index
+                runs = np.r_[True, np.diff(frames) != 1].cumsum()
+                coordinates = interpolate_short_gaps_by_epoch(
+                    coordinates, frames / (self.fps or fallback_fps), max_gap, runs
+                )
+        polygon, boxes = self._regions(point)
+        self._draw(*coordinates.T, None if preview else rejected, scale, "cm" if scale else "px")
+        if not preview:
+            if len(polygon):
+                self.ax.fill(*polygon.T, facecolor="#80deea18", edgecolor="#80deea", linewidth=1.3)
+                self.ax.plot(*polygon.T, "o", color="#80deea", markersize=4)
+            for left, bottom, right, top in boxes:
+                self.ax.add_patch(Rectangle((left, bottom), right - left, top - bottom,
+                                            edgecolor="#ff8068", facecolor="#ef4b2d22"))
+        self.canvas.draw_idle()
+        area = f"{len(polygon)} corners · {len(boxes)} boxes" if not incomplete else "Incomplete keep area"
+        self.summary.setText(
+            f"{point} · {len(x):,} rows · {area} · {int(rejected.sum()):,} excluded · "
+            f"{int((~valid).sum()):,} missing or low confidence"
+        )
+        self.keep.setEnabled(not preview)
+        self.exclude.setEnabled(not preview)
+        self.undo.setEnabled(not preview and bool(self._actions.get(point)))
+        self.reset.setEnabled(bool(self._actions.get(point)))
+        self.apply.setEnabled(not incomplete)
+        self.apply.setText("Edit areas" if preview else "Apply")
+        self._update_hint()
+
+    def _draw(self, x, y, rejected, scale, units):
+        self._cancel_drag()
+        self.ax.clear()
+        self.ax.set_axis_on()
+        self.ax.set_facecolor("#101216")
+        self._image = None
+        if self.background is not None:
+            measuring = self._draft is not None
+            self._image = self.ax.imshow(
+                self.background, origin="upper", cmap="gray", vmin=0, vmax=255,
+                alpha=1.0 if measuring else .78, zorder=0,
+                visible=measuring or self.show_background.isChecked(),
+            )
+        self.figure.subplots_adjust(left=.12, right=.97, bottom=.13, top=.96)
+        finite = np.isfinite(x) & np.isfinite(y)
+        keep = finite if rejected is None else finite & ~rejected
+        self.ax.plot(x[keep], y[keep], ".", color="#80deea", ms=2, alpha=.65)
+        if rejected is not None and rejected.any():
+            self.ax.plot(x[rejected], y[rejected], ".", color="#ff765c", ms=3, alpha=.85)
+        if scale:
+            for axis in (self.ax.xaxis, self.ax.yaxis):
+                axis.set_major_formatter(lambda value, pos: f"{value / scale:g}")
+        self.ax.set_xlabel(f"x ({units})", color="#d4d4d4")
+        self.ax.set_ylabel(f"y ({units})", color="#d4d4d4")
         self.ax.tick_params(colors="#a3a3a3")
-        for spine in self.ax.spines.values():
-            spine.set_color("#404040")
-        self.ax.set_aspect("equal", adjustable="datalim")
-        self.summary.setText(f"accepted={int(np.sum(accepted))}, rejected={int(np.sum(rejected))}")
+        self.ax.set_aspect("equal", adjustable="box")
+        if self.frame_shape is not None:
+            # Keep the whole camera image selectable even if the animal occupied
+            # only part of it. Include out-of-frame estimates for manual removal.
+            height, width = self.frame_shape
+            left, bottom, right, top = self.ax.dataLim.extents
+            self.ax.set_xlim(min(0, left) - .02 * width, max(width, right) + .02 * width)
+            self.ax.set_ylim(max(height, top) + .02 * height, min(0, bottom) - .02 * height)
+        else:
+            self.ax.margins(.1)
+        if self._draft is None:
+            self.ax.grid(True, alpha=.2, color="#737373")
         self.canvas.draw_idle()
 
-    def _on_button_press(self, event: Any) -> None:
-        if event.inaxes is not self.ax or event.xdata is None or event.ydata is None:
+    def _update_hint(self):
+        if self.apply.isChecked():
+            self.hint.setText("Preview on video time. Run selected steps to save with the selected timing.")
+        elif self.keep.isChecked():
+            self.hint.setText("Click at least three corners in order. Red points outside the polygon will be excluded.")
+        else:
+            self.hint.setText("Drag a rectangle over outliers. Repeat to exclude more areas.")
+
+    def _undo(self):
+        self._actions[self._point].pop()
+        self._render()
+
+    def _reset(self):
+        self._actions.pop(self._point, None)
+        with QSignalBlocker(self.apply):
+            self.apply.setChecked(False)
+        self._render()
+
+    def _press(self, event):
+        if event.button != 1 or event.inaxes is not self.ax or event.xdata is None or event.ydata is None:
             return
-        self._drag_start = (float(event.xdata), float(event.ydata))
-        if self._selection_patch is not None:
-            self._selection_patch.remove()
-        self._selection_patch = Rectangle(
-            self._drag_start,
-            0,
-            0,
-            facecolor="#ef4b2d22",
-            edgecolor="#ef4b2d",
-            linewidth=1.2,
-        )
+        start = (float(event.xdata), float(event.ydata))
+        if self._draft is not None:
+            if len(self._draft) == 2:
+                self._draft.clear()
+            if not self._draft or start != self._draft[0]:
+                self._draft.append(start)
+                self._draw_measurement()
+            return
+        if not self._point or self.apply.isChecked():
+            return
+        self._cancel_drag()
+        if self.keep.isChecked():
+            self._actions.setdefault(self._point, []).append(start)
+            self._render()
+            return
+        self._drag_start = start
+        self._selection_patch = Rectangle(start, 0, 0, edgecolor="#ff8068", facecolor="#ef4b2d22")
         self.ax.add_patch(self._selection_patch)
+
+    def _motion(self, event):
+        if self._drag_start is None or event.inaxes is not self.ax or event.xdata is None or event.ydata is None:
+            return
+        x, y = self._drag_start
+        self._selection_patch.set_bounds(x, y, event.xdata - x, event.ydata - y)
         self.canvas.draw_idle()
 
-    def _on_motion(self, event: Any) -> None:
-        if self._drag_start is None or self._selection_patch is None:
-            return
-        if event.inaxes is not self.ax or event.xdata is None or event.ydata is None:
-            return
-        x0, y0 = self._drag_start
-        x1, y1 = float(event.xdata), float(event.ydata)
-        self._selection_patch.set_x(min(x0, x1))
-        self._selection_patch.set_y(min(y0, y1))
-        self._selection_patch.set_width(abs(x1 - x0))
-        self._selection_patch.set_height(abs(y1 - y0))
-        self.canvas.draw_idle()
-
-    def _on_button_release(self, event: Any) -> None:
-        if self._drag_start is None or event.xdata is None or event.ydata is None:
-            return
-        x0, y0 = self._drag_start
-        x1, y1 = float(event.xdata), float(event.ydata)
-        xmin, xmax = sorted((x0, x1))
-        ymin, ymax = sorted((y0, y1))
-        selected = (
-            np.isfinite(self.x)
-            & np.isfinite(self.y)
-            & (self.x >= xmin)
-            & (self.x <= xmax)
-            & (self.y >= ymin)
-            & (self.y <= ymax)
-        )
-        self.good_mask[selected] = False
+    def _cancel_drag(self):
         if self._selection_patch is not None:
             self._selection_patch.remove()
             self._selection_patch = None
         self._drag_start = None
-        self._render()
 
-    def _reset_mask(self) -> None:
-        self.good_mask = np.isfinite(self.x) & np.isfinite(self.y)
-        self._render()
+    def _release(self, event):
+        if self._drag_start is None:
+            return
+        x, y = self._drag_start
+        self._cancel_drag()
+        if event.inaxes is self.ax and event.xdata is not None and event.ydata is not None:
+            left, right = sorted((x, float(event.xdata)))
+            bottom, top = sorted((y, float(event.ydata)))
+            if right > left and top > bottom:
+                self._actions.setdefault(self._point, []).append((left, bottom, right, top))
+                self._render()
+                return
+        self.canvas.draw_idle()
 
 
 class SubsessionOrderTable(QTableWidget):
@@ -2783,7 +2892,9 @@ class CellExploreFolderTable(QTableWidget):
                 )
                 folder_item = QTableWidgetItem(Path(path_text).name)
                 status_item = QTableWidgetItem(entry.get("status", ""))
+                status_item.setToolTip(status_item.text())
                 path_item = QTableWidgetItem(path_text)
+                path_item.setToolTip(path_text)
                 for item in (folder_item, status_item, path_item):
                     item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
                 self.setItem(row, 0, use_item)
@@ -2890,7 +3001,7 @@ class _RecordingSelectionChanged(ValueError):
 class MainWindow(QMainWindow):
     def __init__(self, *, startup_config: Path | None = None) -> None:
         super().__init__()
-        self.setWindowTitle("PreprocessPipeline GUI")
+        self.setWindowTitle(f"PreprocessPipeline GUI v{__version__}")
         self.resize(1500, 900)
         self._process: QProcess | None = None
         self._process_config_path: Path | None = None
@@ -2922,6 +3033,7 @@ class MainWindow(QMainWindow):
         self._explicit_config_output = False
         self._active_run_dir: Path | None = None
         self._active_run_session_dir: Path | None = None
+        self._pending_lfp_analysis = None
         self._monitor_context = None
         self._slurm_capabilities: SlurmCapabilities | None = None
         self._persistent_log_cursors: dict[Path, LogCursor] = {}
@@ -2984,13 +3096,7 @@ class MainWindow(QMainWindow):
         self._region_chanmap = None
         self._channel_regions_context: tuple[str, str, str] | None = None
         self._behavior_dlc_files: list[Any] = []
-        self._behavior_frame_canvases: dict[str, BehaviorFrameCanvas] = {}
-        self._behavior_pixel_distances_by_folder: dict[str, float] = {}
-        self._behavior_pixel_to_cm_ratios_by_folder: dict[str, float] = {}
-        self._behavior_clean_mask: np.ndarray | None = None
-        self._behavior_outlier_canvases: dict[str, tuple[BehaviorTrackCanvas, np.ndarray]] = {}
-        self._reported_behavior_warnings: set[str] = set()
-        self._behavior_outlier_processed_preview = False
+        self._tracking_stamp = None
         self._environment_backend_default_pending = False
         self._refresh_timer = QTimer(self)
         self._refresh_timer.setSingleShot(True)
@@ -3035,9 +3141,19 @@ class MainWindow(QMainWindow):
             DEFAULT_CONFIG_PATH if os.environ.get("PREPROCESS_GUI_DEFAULT_CONFIG") else None
         )
         last = _last_settings_path()
+        work = None
+        if explicit is None:
+            try:
+                work = _local_work_folder(_local_work_history_path().read_text(encoding="utf-8"))
+            except FileNotFoundError:
+                pass
+            except (OSError, ValueError) as exc:
+                self._append_warning_log(f"Could not restore Local work: {exc}\n")
         if explicit is None and last.is_file():
             try:
                 settings = _last_session_independent_settings(PipelineGuiSettings.load(last))
+                if work is not None:
+                    settings.local_root = str(work)
                 self._apply_config_settings(settings, last)
                 return
             except (OSError, AttributeError, IndexError, KeyError, OverflowError, TypeError, ValueError) as exc:
@@ -3045,6 +3161,11 @@ class MainWindow(QMainWindow):
         config = explicit or DEFAULT_CONFIG_PATH
         try:
             settings = PipelineGuiSettings.load(config) if explicit else _load_default_settings()
+            if explicit is None:
+                settings.preprocess.save_concatenated_dat = True
+                settings.preprocess.save_raw = False
+            if explicit is None and work is not None and not settings.local_root:
+                settings.local_root = str(work)
             output = self._prepare_config_settings(settings)
             self._apply_config_settings(settings, config, output=output)
         except Exception as exc:
@@ -3286,6 +3407,38 @@ class MainWindow(QMainWindow):
                 background: #333d4a;
                 color: #f4f4f4;
             }
+            QTabBar#ephysWorkspaces::tab {
+                background: transparent;
+                color: #b6bec9;
+                margin: 0 4px 3px 0;
+                padding: 6px 8px;
+                border-radius: 0;
+                border-bottom: 2px solid transparent;
+            }
+            QTabBar#ephysWorkspaces::tab:hover {
+                color: #ffffff;
+                background: #292e34;
+            }
+            QTabBar#ephysWorkspaces::tab:selected {
+                color: #edf6ff;
+                font-weight: 600;
+                border-bottom: 2px solid #65adff;
+            }
+            QFrame#sortingOptions {
+                background: #17191c;
+                border: 1px solid #454a51;
+                border-radius: 7px;
+            }
+            QTabBar#sortingSections::tab {
+                background: transparent;
+                color: #b7bec7;
+                border: 0;
+                border-radius: 4px;
+                padding: 4px 6px;
+                margin: 0;
+            }
+            QTabBar#sortingSections::tab:hover { background: #292d32; color: white; }
+            QTabBar#sortingSections::tab:selected { background: #414750; color: #ffffff; }
             QScrollArea, QSplitter {
                 border: 0;
                 background: transparent;
@@ -3364,7 +3517,6 @@ class MainWindow(QMainWindow):
         self.main_splitter.setChildrenCollapsible(False)
         settings = QFrame()
         settings.setObjectName("inspectorPanel")
-        settings.setMinimumWidth(280)
         sidebar = QVBoxLayout(settings)
         sidebar.setContentsMargins(9, 7, 9, 7)
         sidebar.setSpacing(6)
@@ -3372,17 +3524,34 @@ class MainWindow(QMainWindow):
         settings_title.setObjectName("sectionTitle")
         sidebar.addWidget(settings_title)
         sidebar.addWidget(self._build_top_bar())
-        sidebar.addWidget(self._build_settings_tabs(), 1)
+        pages = self._build_settings_tabs()
+        self.analysis_xml_toggle = self._add_disclosure(sidebar, "XML and channel map", self.xml_controls)
+        self.analysis_xml_toggle.hide()
+        self.xml_controls.show()
+        sidebar.addWidget(pages, 1)
         self.main_splitter.addWidget(settings)
         self.main_splitter.addWidget(self._build_center_panel())
         self.main_splitter.addWidget(self._build_right_panel())
+        self.run_panel = self._build_run_scope()
+        sidebar.addWidget(self.run_panel)
         sidebar.addWidget(self._build_storage_bar())
         QApplication.instance().focusChanged.connect(self._sync_viewer_shortcuts)
         self.main_splitter.setStretchFactor(0, 0)
         self.main_splitter.setStretchFactor(1, 1)
         self.main_splitter.setStretchFactor(2, 0)
-        self.main_splitter.setSizes([335, 737, 288])
-        layout.addWidget(self.main_splitter, 1)
+        # Leave space for every Run option, all tab labels and a vertical scrollbar.
+        # Keep both spike pages at the same width when switching between them.
+        settings.ensurePolished()
+        form_width = self.postprocess_page.minimumSizeHint().width()
+        bar_width = self.lfp_state_page.verticalScrollBar().sizeHint().width()
+        left_width = max(
+            self.ephys_pages.tabBar().sizeHint().width(), self.run_panel.minimumSizeHint().width(),
+            self.ephys_tabs.sizeHint().width() + 24, form_width + bar_width + 16,
+        ) + sidebar.contentsMargins().left() + sidebar.contentsMargins().right()
+        settings.setMinimumWidth(left_width)
+        self.main_splitter.setSizes([left_width, 737, 288])
+        # When the three panes cannot fit side by side, keep their controls reachable.
+        layout.addWidget(self._scroll_area(self.main_splitter), 1)
         self.tabs.currentChanged.connect(self._sync_workspace_panels)
         self._sync_workspace_panels()
         self.setCentralWidget(root)
@@ -3408,7 +3577,8 @@ class MainWindow(QMainWindow):
         layout.setSpacing(4)
 
         self.basepath = QLineEdit()
-        self.basepath.setPlaceholderText("Select session/basepath")
+        self.basepath.setPlaceholderText("Original recording folder")
+        self.basepath.setToolTip("Select the original session on storage. Local results are matched by session name.")
         browse_basepath = QPushButton("Browse…")
         browse_basepath.clicked.connect(self._browse_basepath)
         self.multi_day_sessions = MultiDaySummary()
@@ -3423,7 +3593,8 @@ class MainWindow(QMainWindow):
         self.multi_day_name.setPlaceholderText("multi-day name")
 
         self.local_root = QLineEdit()
-        self.local_root.setPlaceholderText("Local working directory")
+        self.local_root.setPlaceholderText("Parent of local sessions")
+        self.local_root.setToolTip("Choose the local parent folder. The session name is appended automatically.")
         browse_local = QPushButton("Browse…")
         browse_local.clicked.connect(self._browse_local_root)
 
@@ -3442,6 +3613,9 @@ class MainWindow(QMainWindow):
         self.multi_day_details.hide()
         layout.addRow(self.multi_day_details)
         self.browse_local_session_resume = QPushButton("Resume local session…")
+        self.browse_local_session_resume.setToolTip(
+            f"Restore a spike sorting run or its settings. For Tracking and {IMU_LABEL}, select the original Basepath and Local work."
+        )
         self.browse_local_session_resume.clicked.connect(self._browse_local_session_to_resume)
         layout.addRow(self.browse_local_session_resume)
 
@@ -3462,6 +3636,7 @@ class MainWindow(QMainWindow):
         self.basepath.editingFinished.connect(self._reload_basepath_metadata)
         self.local_root.textChanged.connect(self._schedule_refresh)
         self.local_root.textEdited.connect(self._clear_move_storage_override)
+        self.local_root.editingFinished.connect(self._remember_local_work)
         self.multi_day_name.textChanged.connect(self._schedule_refresh)
         self.local_root.textChanged.connect(self._reset_behavior_discovery_state)
         self.multi_day_name.textEdited.connect(self._mark_multi_day_name_edited)
@@ -3472,8 +3647,16 @@ class MainWindow(QMainWindow):
         self.ephys_page = self._build_ephys_tab()
         self.lfp_analysis_page = self._build_lfp_analysis_page()
         self.behavior_page = self._scroll_area(self._build_behavior_tab())
-        self.tabs.addTab(self.ephys_page, "Ephys")
-        self.tabs.addTab(self.lfp_analysis_page, "LFP Analysis")
+        self.ephys_pages = QTabWidget()
+        self.ephys_pages.tabBar().setObjectName("ephysWorkspaces")
+        self.ephys_pages.addTab(self.ephys_page, "Sorting")
+        self.lfp_state_page = self._scroll_area(self.lfp_state_options)
+        self.ephys_pages.addTab(self.lfp_state_page, "LFP && State")
+        self.ephys_pages.setTabToolTip(1, "LFP and State scoring")
+        self.ephys_pages.addTab(self.lfp_analysis_page, "LFP Analysis")
+        self.ephys_pages.currentChanged.connect(lambda _index: self._schedule_refresh())
+        self.ephys_pages.currentChanged.connect(self._sync_workspace_panels)
+        self.tabs.addTab(self.ephys_pages, "Ephys")
         self.tabs.addTab(self.behavior_page, "Behavior")
         self.tabs.currentChanged.connect(lambda _index: self._schedule_refresh())
         return self.tabs
@@ -3481,8 +3664,12 @@ class MainWindow(QMainWindow):
     def _behavior_active(self) -> bool:
         return self.tabs.currentWidget() is self.behavior_page
 
+    def _lfp_analysis_active(self) -> bool:
+        return not self._behavior_active() and self.ephys_pages.currentWidget() is self.lfp_analysis_page
+
     def _postprocess_active(self) -> bool:
-        return self.tabs.currentWidget() is self.ephys_page and self.ephys_tabs.currentIndex() == 1
+        return (not self._behavior_active() and self.ephys_pages.currentWidget() is self.ephys_page
+                and self.ephys_tabs.currentIndex() == 1)
 
     def _build_execution_backend(self) -> QWidget:
         backend_box = QGroupBox("Execution backend")
@@ -3502,6 +3689,22 @@ class MainWindow(QMainWindow):
         backend_form.addRow("Availability", self.execution_resolved)
 
         return backend_box
+
+    @staticmethod
+    def _progress_bar(name: str) -> QProgressBar:
+        progress = QProgressBar()
+        progress.setAccessibleName(name)
+        progress.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        progress.setFixedHeight(17)
+        progress.setMinimumWidth(45)
+        progress.setSizePolicy(QSizePolicy.Policy.MinimumExpanding, QSizePolicy.Policy.Fixed)
+        progress.setStyleSheet(
+            "QProgressBar { border: 0; border-radius: 3px; color: #eef0f2; background: #30343a; }"
+            "QProgressBar::chunk { background: #305f98; border-radius: 3px; }"
+        )
+        progress.setFormat("—")
+        progress.setValue(0)
+        return progress
 
     def _build_execution_progress(self) -> QWidget:
         panel = QWidget()
@@ -3543,18 +3746,7 @@ class MainWindow(QMainWindow):
             elapsed = QLabel("—")
             elapsed.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
             elapsed.setMinimumWidth(elapsed.fontMetrics().horizontalAdvance("00:00:00") + 3)
-            progress = QProgressBar()
-            progress.setAccessibleName(f"{key.capitalize()} progress")
-            progress.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            progress.setFixedHeight(17)
-            progress.setMinimumWidth(45)
-            progress.setSizePolicy(QSizePolicy.Policy.MinimumExpanding, QSizePolicy.Policy.Fixed)
-            progress.setStyleSheet(
-                "QProgressBar { border: 0; border-radius: 3px; color: #eef0f2; background: #30343a; }"
-                "QProgressBar::chunk { background: #305f98; border-radius: 3px; }"
-            )
-            progress.setFormat("—")
-            progress.setValue(0)
+            progress = self._progress_bar(f"{key.capitalize()} progress")
             self.execution_stage_status_labels[key] = status
             self.execution_stage_progress_bars[key] = progress
             self.execution_stage_time_labels[key] = elapsed
@@ -3683,10 +3875,13 @@ class MainWindow(QMainWindow):
         layout.setSpacing(8)
 
         self.ephys_tabs = QTabBar()
-        self.ephys_tabs.setExpanding(False)
+        self.ephys_tabs.setObjectName("sortingSections")
+        self.ephys_tabs.setAccessibleName("Sorting settings")
+        self.ephys_tabs.setExpanding(True)
         self.ephys_tabs.setDrawBase(False)
         self.ephys_tabs.addTab("Preprocess")
         self.ephys_tabs.addTab("Postprocess")
+        self.ephys_tabs.addTab("Curation")
         self._resource_widgets: dict[str, dict[str, QWidget]] = {}
         self.preprocess_page = self._build_preprocess_tab()
         self.postprocess_page = self._build_postprocess_tab()
@@ -3710,14 +3905,19 @@ class MainWindow(QMainWindow):
 
         layout.addWidget(self.preprocess_page)
         layout.addWidget(self.postprocess_page)
-        layout.addWidget(self._build_execution_backend())
+        backend = self._build_execution_backend()
+        layout.addWidget(backend)
+        layout.addWidget(manual_box)
         layout.addWidget(resources)
         layout.addStretch(1)
         settings_scroll = self._scroll_area(panel)
 
         def update_active_page(index: int) -> None:
             postprocess = index == 1
-            self.preprocess_page.setVisible(not postprocess)
+            self.preprocess_page.setVisible(index == 0)
+            manual_box.setVisible(index == 2)
+            backend.setVisible(index != 2)
+            resources.setVisible(index != 2)
             self.postprocess_page.setVisible(postprocess)
             for stage, box in stage_boxes.items():
                 box.setVisible((stage == StageName.POSTPROCESS) == postprocess)
@@ -3731,15 +3931,22 @@ class MainWindow(QMainWindow):
         workspace_layout = QVBoxLayout(workspace)
         workspace_layout.setContentsMargins(0, 0, 0, 0)
         workspace_layout.setSpacing(6)
-        workspace_layout.addWidget(self.ephys_tabs)
+        switch = QFrame()
+        switch.setObjectName("sortingOptions")
+        segments = QHBoxLayout(switch)
+        segments.setContentsMargins(3, 3, 3, 3)
+        segments.addWidget(self.ephys_tabs)
+        row = QHBoxLayout()
+        row.setContentsMargins(8, 3, 8, 0)
+        row.addWidget(switch)
+        workspace_layout.addLayout(row)
         workspace_layout.addWidget(settings_scroll, 1)
-        workspace_layout.addWidget(self._build_run_scope())
-        workspace_layout.addWidget(manual_box)
         update_active_page(0)
         return workspace
 
     def _build_lfp_analysis_page(self) -> QWidget:
         from .lfp_analysis import LfpAnalysisControls
+        from .lfp_viewer import ChannelTagsPanel
 
         page = QWidget()
         frame = QVBoxLayout(page)
@@ -3754,18 +3961,15 @@ class MainWindow(QMainWindow):
         self.lfp_analysis = LfpAnalysisControls(self)
         self.lfp_detection_targets = self.lfp_analysis.targets
         detection_layout.addWidget(self.lfp_analysis)
-        box.addWidget(options)
         self.lfp_tag_stack = QStackedWidget()
-        self._no_lfp_tags = self._hint_label("Select a Basepath and choose channels on the signal or probe.")
+        self._no_lfp_tags = ChannelTagsPanel()
         self.lfp_tag_stack.addWidget(self._no_lfp_tags)
         box.addWidget(self.lfp_tag_stack)
+        box.addWidget(options)
         box.addStretch(1)
         frame.addWidget(self._scroll_area(settings), 1)
         frame.addWidget(self.lfp_analysis.run_panel)
         return page
-
-    def _refresh_lfp_analysis_options(self, *_args: Any) -> None:
-        self.lfp_analysis.refresh()
 
     def _scroll_area(self, widget: QWidget) -> QScrollArea:
         area = QScrollArea()
@@ -3797,12 +4001,8 @@ class MainWindow(QMainWindow):
         layout.setContentsMargins(4, 9, 4, 9)
         layout.setSpacing(8)
 
-        options = QGroupBox("Preprocess options")
-        options_form = self._form_layout(options)
-        self.pre_overwrite = QCheckBox("overwrite preprocess outputs")
-        options_form.addRow(self.pre_overwrite)
-
-        session = QGroupBox("Session and channel map")
+        self.xml_controls = QGroupBox("XML and channel map")
+        session = self.xml_controls
         session_form = self._form_layout(session)
         self.recording_info = self._hint_label("Choose Basepath to load recording metadata. WILD-NP does not need a manual XML.")
         session_form.addRow(self.recording_info)
@@ -3833,24 +4033,33 @@ class MainWindow(QMainWindow):
         session_form.addRow("bad channels", self.reject_channels)
         session_form.addRow(self._field_with_button(self.chanmap_path, load_chanmap))
 
-        inputs = QGroupBox("Inputs")
+        inputs = QGroupBox("Amplifier files")
         input_form = self._form_layout(inputs)
-        self.digital_inputs = QCheckBox("digital inputs")
-        self.analog_inputs = QCheckBox("analog inputs")
-        self.save_raw = QCheckBox("save raw dat")
-        self.save_concatenated_dat = QCheckBox("Save concatenated DAT")
+        self.digital_inputs = QCheckBox("Digital")
+        self.digital_inputs.setToolTip(
+            "Save digital input events with Session & Events. WILD-X saves GPIO onsets directly to "
+            "digitalIn.events.mat in Local work and skips digitalin.dat. Camera sync reads GPIO automatically."
+        )
+        self.analog_inputs = QCheckBox("Analog")
+        self.analog_inputs.setToolTip("Save analog input data and events. For WILD-X IMU use Behavior.")
+        self.save_raw = QCheckBox("Save concatenated raw DAT")
+        self.save_raw.setToolTip(
+            "Save <basename>_raw.dat by joining recordings in order before filtering or referencing."
+        )
+        self.save_concatenated_dat = QCheckBox("Save processed raw DAT")
         self.save_concatenated_dat.setToolTip(
-            "Save a concatenated electrophysiology DAT. Off uses original segments for LFP and AsterSort. "
-            "Disable Run sorter and save raw dat first."
+            "Save <basename>.dat using the selected spike processing options. Filtering is optional."
         )
         input_form.addRow(self.save_concatenated_dat)
         input_form.addRow(self.save_raw)
-        input_form.addRow(self.digital_inputs)
-        input_form.addRow(self.analog_inputs)
 
         signal = QGroupBox("Signal processing")
         sig = self._form_layout(signal)
-        self.do_preprocess = QCheckBox("do preprocess")
+        self.do_preprocess = QCheckBox("Filter and reference spike signals")
+        self.do_preprocess.setToolTip(
+            "Apply the spike-band filter and reference before writing the spike DAT. "
+            "Digital events and LFP generation are independent. Artifact removal requires this option."
+        )
         self.preprocess_worker_count = self._worker_spin()
         self.bandpass_min = self._double_spin(0.1, 100000.0, 500.0)
         self.bandpass_max = self._double_spin(0.1, 100000.0, 8000.0)
@@ -3950,11 +4159,9 @@ class MainWindow(QMainWindow):
 
         sorter = QGroupBox("Sorter")
         sf = self._form_layout(sorter)
-        self.run_sorter = QCheckBox("Run sorter")
         self.sorter = NoWheelComboBox()
         self.sorter.addItems(["Kilosort", "Kilosort2_5", "kilosort4", "disabled"])
         self.sorter.currentTextChanged.connect(self._sorter_changed)
-        self.run_sorter.toggled.connect(self._update_sorter_enabled)
         self.sorter_partition_mode = NoWheelComboBox()
         self.sorter_partition_mode.addItem("All channels", "all")
         self.sorter_partition_mode.addItem("Each probe", "probe")
@@ -3972,7 +4179,6 @@ class MainWindow(QMainWindow):
         sorter_config_layout.addWidget(self.sorter_config_path, 1)
         sorter_config_layout.addWidget(self.open_sorter_config)
         self.sorter_worker_count = self._worker_spin()
-        sf.addRow(self.run_sorter)
         sf.addRow("Sorter", self.sorter)
         sf.addRow("Run sorter on", self.sorter_partition_mode)
         sf.addRow("Sorter path", self.sorter_path)
@@ -3987,7 +4193,6 @@ class MainWindow(QMainWindow):
             sf.labelForField(self.matlab_path).setVisible(False)
 
         for widget in [
-            self.pre_overwrite,
             self.reject_channels,
             self.chanmap_path,
             self.analog_inputs,
@@ -4029,7 +4234,6 @@ class MainWindow(QMainWindow):
             self.highamp_after,
             self.highamp_mode,
             self.highamp_merge_intervals,
-            self.run_sorter,
             self.sorter,
             self.sorter_path,
             self.sorter_config_path,
@@ -4039,11 +4243,9 @@ class MainWindow(QMainWindow):
         ]:
             self._connect_refresh(widget)
 
-        layout.addWidget(options)
-        layout.addWidget(session)
         layout.addWidget(inputs)
         layout.addWidget(signal)
-        layout.addWidget(state)
+        self.lfp_state_options = state
         layout.addWidget(ttl)
         layout.addWidget(highamp)
         layout.addWidget(sorter)
@@ -4055,64 +4257,105 @@ class MainWindow(QMainWindow):
         layout = QVBoxLayout(panel)
         layout.setSpacing(8)
 
-        options = QGroupBox("Tracking script")
-        options_form = self._form_layout(options)
         self.behavior_enabled = QCheckBox("enable behavior export")
         self.behavior_enabled.setChecked(True)
         self.behavior_enabled.setVisible(False)
-        self.behavior_overwrite = QCheckBox("Overwrite existing Behavior output")
+        self.behavior_overwrite = QCheckBox("Overwrite existing results")
+        self.behavior_tracking = QCheckBox("Tracking")
+        self.behavior_tracking.setToolTip("Process existing DLC or KinoMorph keypoints and save animal.behavior.mat.")
+        self.behavior_tracking.setChecked(True)
+        self._behavior_wildx = False
+        self.behavior_imu = QCheckBox(IMU_LABEL)
+        self.behavior_imu.setToolTip("Align WILD-X motion sensors to the neural recording and save the IMU time series.")
+        self.behavior_fusion = QCheckBox("Estimate orientation (9 axes)")
+        self.behavior_fusion.setToolTip(
+            "Sensor fusion estimates sensor orientation from acceleration, angular velocity and magnetic field. "
+            "Orientation W, X, Y and Z form one quaternion."
+        )
+        self.behavior_fusion.hide()
+        self.behavior_imu.toggled.connect(self.behavior_fusion.setVisible)
         self.behavior_clean_jumps = QCheckBox("clean tracker jumps")
         self.behavior_clean_jumps.setChecked(True)
         self.behavior_clean_jumps.setVisible(False)
-        self.behavior_dlc_batch_path = QLineEdit()
-        self.behavior_dlc_batch_path.setPlaceholderText("optional DLC batch/script path")
-        browse_batch = QPushButton("Browse")
-        browse_batch.clicked.connect(self._browse_behavior_dlc_batch)
-        options_form.addRow("DLC batch/script", self._field_with_button(self.behavior_dlc_batch_path, browse_batch))
 
-        dlc = QGroupBox("Keypoint tracking")
-        dlc_form = self._form_layout(dlc)
+        tracking_fields = QWidget()
+        tracking_form = self._form_layout(tracking_fields)
+        tracking_form.setContentsMargins(20, 0, 0, 6)
         self.behavior_primary_coords = self._spin(1, 128, 2)
         self.behavior_primary_coords.setVisible(False)
         self.behavior_primary_point = NoWheelComboBox()
-        self.behavior_primary_point.addItem("Load behavior from basepath first", "")
-        self.behavior_primary_point.currentIndexChanged.connect(self._on_behavior_primary_point_changed)
+        self.behavior_primary_point.addItem("Waiting for tracking data", "")
         self.behavior_likelihood = self._double_spin(0.0, 1.0, 0.0)
         self.behavior_ttl_tolerance = self._double_spin(0.0, 1.0, 0.01)
         self.behavior_ttl_tolerance.setToolTip(
-            "Fractional tolerance for removing camera TTL intervals shorter than one video frame. "
-            "0.010 means pulses closer than 99% of the expected frame interval are treated as extra pulses."
+            "Fractional tolerance for wired camera cadence. WILDX 40 Hz uses recorded GPIO ticks."
         )
         self.behavior_fallback_fps = self._double_spin(0.001, 1000.0, 40.0)
-        self.behavior_camera_sync = NoWheelComboBox()
-        self.behavior_camera_sync.addItem("Auto detect", "auto")
-        self.behavior_camera_sync.addItem("Video time (frame / FPS)", "video")
-        self.behavior_camera_sync.setToolTip(
-            "Auto detect (default) synchronizes tracking using recorded Digital/Analog camera events. "
-            "Select Video time explicitly to use frame indices and FPS without electrophysiology synchronization."
+        self._infer_neural_time = True
+        self.behavior_sync_neural = QCheckBox("Sync camera to neural time")
+        self.behavior_sync_neural.setChecked(True)
+        self.behavior_sync_neural.setToolTip(
+            "Use recorded camera triggers for frame timestamps. Turn off to use video frame numbers divided by FPS."
         )
-        self.behavior_camera_sync.currentIndexChanged.connect(self._on_behavior_sync_input_changed)
-        discover = QPushButton("Load behavior from basepath")
-        discover.clicked.connect(self._load_behavior_from_basepath)
-        self.behavior_dlc_summary = QPlainTextEdit()
-        self.behavior_dlc_summary.setReadOnly(True)
-        self.behavior_dlc_summary.setMinimumHeight(110)
-        self.behavior_dlc_summary.setVisible(False)
-        dlc_form.addRow("tracking point", self.behavior_primary_point)
-        dlc_form.addRow("Timing source", self.behavior_camera_sync)
-        dlc_form.addRow("likelihood threshold", self.behavior_likelihood)
-        dlc_form.addRow("TTL duplicate tolerance", self.behavior_ttl_tolerance)
-        dlc_form.addRow("fallback video FPS (Hz)", self.behavior_fallback_fps)
-
-        self.behavior_distance_cm = self._double_spin(0.001, 1_000_000.0, 100.0)
-        self.behavior_pixel_distance = self._double_spin(0.0, 1_000_000.0, 0.0)
-        self.behavior_pixel_distance.setVisible(False)
+        self.behavior_sync_neural.toggled.connect(self._on_neural_time_toggled)
+        self.behavior_camera_sync = NoWheelComboBox()
+        self.camera_setup = NoWheelComboBox()
+        self.camera_setup.addItem("Field / unknown", False)
+        self.camera_setup.addItem("Lab · 1 trigger/frame", True)
+        self.camera_setup.setToolTip(
+            "Lab assumes the first valid pulse belongs to frame 0 and a single surplus pulse is at the end. "
+            "Use Field / unknown when this has not been established."
+        )
+        self._tracking_key = None
+        self._tracking_read = None
+        self._tracking_timer = QTimer(self)
+        self._tracking_timer.setInterval(60)
+        self._tracking_timer.timeout.connect(self._finish_tracking_read)
+        self.tracking_source = QLabel("Select a basepath to load DLC or KinoMorph results.")
+        self.tracking_source.setWordWrap(True)
+        self.tracking_source.setTextFormat(Qt.TextFormat.PlainText)
+        self.tracking_source.setObjectName("hintLabel")
+        tracking_form.addRow(self.tracking_source)
+        tracking_form.addRow("Tracking point", self.behavior_primary_point)
+        self.tracking_scale = QLabel("Not calibrated")
+        self.tracking_scale.setToolTip("Use Set scale in Tracking to measure a known distance.")
+        tracking_form.addRow("Spatial scale", self.tracking_scale)
+        self.behavior_likelihood.setToolTip("Ignore keypoints with a confidence below this value.")
+        tracking_form.addRow("Min likelihood", self.behavior_likelihood)
         self.behavior_gap_sec = self._double_spin(0.0, 3600.0, 0.0)
+        self.behavior_gap_sec.setSuffix(" s")
+        self.behavior_gap_sec.setSpecialValueText("Off")
+        self.behavior_gap_sec.setToolTip("Interpolate missing positions only for gaps up to this duration.")
+        tracking_form.addRow("Fill gaps up to", self.behavior_gap_sec)
+        self._tracking_form = tracking_form
+        tracking_form.addRow("Missing video FPS", self.behavior_fallback_fps)
+        self.behavior_fallback_fps.setToolTip("Used only for videos without readable frame rate metadata.")
+        tracking_form.setRowVisible(self.behavior_fallback_fps, False)
+        tracking_form.addRow(self.behavior_sync_neural)
+        tracking_form.addRow("Camera setup", self.camera_setup)
+        tracking_form.addRow("Camera signal", self.behavior_camera_sync)
+        tracking_form.setRowVisible(self.behavior_camera_sync, False)
+        tracking_form.addRow("Trigger tolerance", self.behavior_ttl_tolerance)
+        self._tracking_edit_fields = (self.behavior_primary_point, self.tracking_scale, self.behavior_likelihood,
+                                      self.behavior_gap_sec, self.behavior_sync_neural)
+        self.behavior_tracking.toggled.connect(self._show_camera_details)
 
-        run = QGroupBox("Export")
+        self._known_distance_cm = BehaviorGuiSettings().calibration_distance_cm
+        self._pixel_distance = 0.0
+
+        run = QGroupBox("Processing")
         run_form = self._form_layout(run)
-        run_behavior = QPushButton("Export Behavior")
-        run_behavior.setToolTip("Save <basename>.animal.behavior.mat directly in the selected basepath.")
+        run_behavior = QPushButton("Run selected steps")
+        run_behavior.setToolTip("Create missing recording boundaries and export selected results. "
+                                "Shared recordings are read-only. Their results go to Local output.")
+        run_form.addRow(self.behavior_tracking)
+        run_form.addRow(tracking_fields)
+        self.behavior_tracking.toggled.connect(tracking_fields.setVisible)
+        run_form.addRow(self.behavior_imu)
+        orientation = QHBoxLayout()
+        orientation.addSpacing(20)
+        orientation.addWidget(self.behavior_fusion)
+        run_form.addRow(orientation)
         run_behavior.setObjectName("primaryButton")
         run_behavior.clicked.connect(self._run_behavior_export)
         self.run_behavior = run_behavior
@@ -4120,26 +4363,20 @@ class MainWindow(QMainWindow):
         run_form.addRow(run_behavior)
 
         for widget in [
-            self.behavior_enabled,
+            self.behavior_enabled, self.behavior_tracking, self.behavior_imu,
+            self.behavior_fusion, self.camera_setup,
             self.behavior_overwrite,
             self.behavior_clean_jumps,
-            self.behavior_dlc_batch_path,
             self.behavior_primary_point,
             self.behavior_primary_coords,
             self.behavior_likelihood,
             self.behavior_ttl_tolerance,
             self.behavior_fallback_fps,
             self.behavior_camera_sync,
-            self.behavior_distance_cm,
-            self.behavior_pixel_distance,
             self.behavior_gap_sec,
         ]:
             self._connect_refresh(widget)
-        self.behavior_distance_cm.valueChanged.connect(self._invalidate_behavior_calibration)
 
-        layout.addWidget(discover)
-        layout.addWidget(options)
-        layout.addWidget(dlc)
         layout.addWidget(run)
         layout.addStretch(1)
         return panel
@@ -4150,11 +4387,6 @@ class MainWindow(QMainWindow):
         layout = QVBoxLayout(panel)
         layout.setContentsMargins(4, 9, 4, 9)
 
-        options = QGroupBox("Postprocess options")
-        options_form = self._form_layout(options)
-        self.post_overwrite = QCheckBox("overwrite postprocess outputs")
-        options_form.addRow(self.post_overwrite)
-
         target = QGroupBox("Postprocess target")
         target_form = self._form_layout(target)
         self.sorting_phy_folder = QLineEdit()
@@ -4164,11 +4396,11 @@ class MainWindow(QMainWindow):
         browse_phy.clicked.connect(self._browse_sorting_folder)
         target_form.addRow(
             self._hint_label(
-                "Leave sorting folder blank to use the newest sorter output under the local output directory. "
-                "Choose a folder only when postprocessing an existing Phy/Kilosort result."
+                "When Sorting is off, choose a Phy result or leave blank to search Local work, then Basepath. "
+                "When Sorting is on, use the result of this Run."
             )
         )
-        target_form.addRow("sorting folder", self._field_with_button(self.sorting_phy_folder, browse_phy))
+        target_form.addRow(self._field_with_button(self.sorting_phy_folder, browse_phy))
 
         recording = QGroupBox("Recording data")
         recording_form = self._form_layout(recording)
@@ -4176,7 +4408,7 @@ class MainWindow(QMainWindow):
         self.post_dat_path.setPlaceholderText("Auto: binary referenced by the selected sorting")
         browse_dat = QPushButton("Browse recording")
         browse_dat.clicked.connect(self._browse_postprocess_dat)
-        recording_form.addRow("recording .dat", self._field_with_button(self.post_dat_path, browse_dat))
+        recording_form.addRow(self._field_with_button(self.post_dat_path, browse_dat))
         self.post_apply_preprocess = QCheckBox("apply preprocess filter")
         recording_form.addRow(self.post_apply_preprocess)
         recording_form.addRow(
@@ -4215,8 +4447,8 @@ class MainWindow(QMainWindow):
         self.post_worker_count = self._worker_spin()
 
         form.addRow("Exclude groups", self.exclude_groups)
-        form.addRow("Within-unit censor ms (before merge)", self.duplicate_censored)
-        form.addRow("Merged-unit censor ms (during merge)", self.merge_censor)
+        form.addRow("Within-unit censor (ms)", self.duplicate_censored)
+        form.addRow("Merged-unit censor (ms)", self.merge_censor)
         form.addRow(
             self._hint_label(
                 "These run in order. To keep spikes at distinct sample times despite short ISIs, "
@@ -4269,14 +4501,12 @@ class MainWindow(QMainWindow):
             self.split_amp_mad_scale,
             self.skip_pc_metrics,
             self.noise_label_only,
-            self.post_overwrite,
             self.post_worker_count,
         ]:
             self._connect_refresh(widget)
         for widget in self.noise_threshold_fields.values():
             self._connect_refresh(widget)
 
-        layout.addWidget(options)
         layout.addWidget(target)
         layout.addWidget(recording)
         layout.addWidget(curation)
@@ -4353,64 +4583,23 @@ class MainWindow(QMainWindow):
         behavior_layout = QVBoxLayout(behavior_panel)
         behavior_layout.setContentsMargins(0, 0, 0, 0)
         behavior_layout.setSpacing(0)
-        behavior_head = QLabel("Behavior track preview")
+        behavior_head = QLabel("Behavior")
         behavior_head.setObjectName("miniHead")
         self.behavior_mode_tabs = QTabWidget()
 
-        calibration_page = QWidget()
-        calibration_layout = QVBoxLayout(calibration_page)
-        calibration_layout.setContentsMargins(0, 0, 0, 0)
-        calibration_layout.setSpacing(0)
-        self.behavior_frame_tabs = QTabWidget()
-        self.behavior_frame_tabs.setObjectName("behaviorFrameTabs")
-        calibration_controls = QWidget()
-        calibration_controls_layout = QHBoxLayout(calibration_controls)
-        calibration_controls_layout.setContentsMargins(8, 6, 8, 6)
-        calibration_controls_layout.setSpacing(8)
-        known_distance_label = QLabel("known distance cm")
-        self.behavior_reset_calibration = QPushButton("Reset")
-        self.behavior_reset_calibration.clicked.connect(self._reset_behavior_calibration_viewer)
-        self.behavior_run_calibration = QPushButton("Run calibration")
-        self.behavior_run_calibration.setObjectName("primaryButton")
-        self.behavior_run_calibration.clicked.connect(self._run_behavior_calibration)
-        calibration_controls_layout.addStretch(1)
-        calibration_controls_layout.addWidget(known_distance_label)
-        calibration_controls_layout.addWidget(self.behavior_distance_cm)
-        calibration_controls_layout.addWidget(self.behavior_reset_calibration)
-        calibration_controls_layout.addWidget(self.behavior_run_calibration)
-        calibration_layout.addWidget(self.behavior_frame_tabs, 1)
-        calibration_layout.addWidget(calibration_controls)
-
-        outlier_page = QWidget()
-        outlier_layout = QVBoxLayout(outlier_page)
-        outlier_layout.setContentsMargins(0, 0, 0, 0)
-        outlier_layout.setSpacing(0)
         self.behavior_outlier_tabs = QTabWidget()
-        self.behavior_track_canvas = BehaviorTrackCanvas(lambda _mask: None)
-        self.behavior_outlier_tabs.addTab(self.behavior_track_canvas, "Track")
-        outlier_controls = QWidget()
-        outlier_controls_layout = QHBoxLayout(outlier_controls)
-        outlier_controls_layout.setContentsMargins(8, 6, 8, 6)
-        outlier_controls_layout.setSpacing(8)
-        interpolate_label = QLabel("interpolate gaps <= sec")
-        self.behavior_reset_outlier = QPushButton("Reset")
-        self.behavior_reset_outlier.clicked.connect(self._reset_behavior_keep_ranges)
-        self.run_behavior_cleanup = QPushButton("Apply outlier cleanup + interpolate")
-        self.run_behavior_cleanup.clicked.connect(self._run_behavior_outlier_cleanup)
-        outlier_controls_layout.addStretch(1)
-        outlier_controls_layout.addWidget(interpolate_label)
-        outlier_controls_layout.addWidget(self.behavior_gap_sec)
-        outlier_controls_layout.addWidget(self.behavior_reset_outlier)
-        outlier_controls_layout.addWidget(self.run_behavior_cleanup)
-        outlier_layout.addWidget(self.behavior_outlier_tabs, 1)
-        outlier_layout.addWidget(outlier_controls)
+        self.behavior_outlier_tabs.currentChanged.connect(self._update_tracking_scale)
+        self.behavior_outlier_tabs.currentChanged.connect(self._show_tracking_source)
+        self._clear_behavior_outlier_tabs()
+        self.behavior_primary_point.currentIndexChanged.connect(self._update_tracking_scale)
+        for field in (self.behavior_likelihood, self.behavior_gap_sec, self.behavior_fallback_fps):
+            field.valueChanged.connect(self._update_tracking_scale)
 
-        self.behavior_mode_tabs.addTab(calibration_page, "Calibration")
-        self.behavior_mode_tabs.addTab(outlier_page, "Outlier cleanup & interpolation")
+        self.behavior_mode_tabs.addTab(self.behavior_outlier_tabs, "Tracking")
+        self.behavior_views = BehaviorViews(self.behavior_mode_tabs)
+        self.basepath.textChanged.connect(lambda: self.behavior_views.reset())
         self.behavior_mode_tabs.currentChanged.connect(self._on_behavior_mode_tab_changed)
-        self.behavior_preview_status = QLabel("Load behavior from basepath to load video frames")
-        self.behavior_preview_status.setWordWrap(True)
-        self.behavior_preview_status.setVisible(False)
+        self.behavior_mode_tabs.currentChanged.connect(self._update_tracking_scale)
         behavior_layout.addWidget(behavior_head)
         behavior_layout.addWidget(self.behavior_mode_tabs, 1)
         return behavior_panel
@@ -4434,7 +4623,39 @@ class MainWindow(QMainWindow):
         self.execution_progress_page.setFrameShape(QFrame.Shape.NoFrame)
         self.execution_progress_page.setWidgetResizable(True)
         self.execution_progress_page.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.execution_progress_page.setWidget(self._build_execution_progress())
+        self.progress_stack = QStackedWidget()
+        self.progress_stack.setObjectName("executionProgressPanel")
+        self.progress_stack.addWidget(self._build_execution_progress())
+        behavior = QWidget()
+        layout = QVBoxLayout(behavior)
+        layout.setContentsMargins(6, 7, 6, 7)
+        title = QLabel("Behavior")
+        title.setObjectName("miniHead")
+        layout.addWidget(title)
+        self.behavior_states = {}
+        for step in ("Timeline", "Tracking", "IMU"):
+            label = QLabel()
+            label.setAccessibleName(IMU_LABEL if step == "IMU" else step)
+            label.setTextFormat(Qt.TextFormat.PlainText)
+            label.setWordWrap(True)
+            label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+            self.behavior_states[step] = label
+            layout.addWidget(label)
+        self.behavior_summary = self._hint_label("")
+        self.behavior_summary.setTextFormat(Qt.TextFormat.PlainText)
+        self.behavior_summary.setWordWrap(True)
+        layout.addWidget(self.behavior_summary)
+        self.timing_warning = QLabel()
+        self.timing_warning.setTextFormat(Qt.TextFormat.PlainText)
+        self.timing_warning.setStyleSheet("color: #ffc46b;")
+        self.timing_warning.setWordWrap(True)
+        self.timing_warning.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.timing_warning.hide()
+        layout.addWidget(self.timing_warning)
+        layout.addStretch(1)
+        self.progress_stack.addWidget(behavior)
+        self.execution_progress_page.setWidget(self.progress_stack)
+        self._reset_behavior_progress()
         self.run_detail_tabs.addTab(self.execution_progress_page, "Progress")
 
         self.execution_log_page = QWidget()
@@ -4472,19 +4693,22 @@ class MainWindow(QMainWindow):
         layout.setContentsMargins(10, 8, 10, 8)
         self.move_dat_to_basepath = QCheckBox("Copy basename.dat")
         self.move_overwrite = QCheckBox("Overwrite copied files")
+        self.move_overwrite.setToolTip("Replace only verified analysis files listed as Replace in the preview.")
+        self.manual_storage_selection = QCheckBox("Choose other results manually")
+        self.manual_storage_selection.setToolTip("Show recognized results from other runs. Select each file explicitly.")
         self.move_clean_local = QCheckBox("Delete local after verified copy")
         self.move_clean_local.setChecked(False)
         self.move_storage_dir = QLineEdit()
         self.move_storage_dir.setReadOnly(True)
         self.move_storage_dir.setPlaceholderText("Default: Basepath")
         self.browse_move_storage = QPushButton("Browse save dir")
-        self.move_outputs = QPushButton("Copy outputs to storage")
+        self.move_outputs = QPushButton("Review files…")
         self.browse_move_storage.clicked.connect(self._browse_move_storage_dir)
-        self.move_outputs.clicked.connect(self._move_outputs_to_storage)
         self.basepath.textChanged.connect(self._update_move_storage_destination)
         self.multi_day_name.textChanged.connect(self._update_move_storage_destination)
         layout.addWidget(QLabel("Storage destination"))
         layout.addWidget(self._field_with_button(self.move_storage_dir, self.browse_move_storage))
+        layout.addWidget(self.manual_storage_selection)
         layout.addWidget(self.move_dat_to_basepath)
         layout.addWidget(self.move_overwrite)
         layout.addWidget(self.move_clean_local)
@@ -4498,34 +4722,76 @@ class MainWindow(QMainWindow):
         option_action.setDefaultWidget(options)
         storage_menu.addAction(option_action)
         storage.setMenu(storage_menu)
+        self.move_outputs.clicked.connect(storage_menu.close)
+        self.move_outputs.clicked.connect(self._move_outputs_to_storage)
         panel = QWidget()
         footer = QHBoxLayout(panel)
         footer.setContentsMargins(0, 3, 0, 0)
-        load_settings = QPushButton("Load settings…")
-        load_settings.clicked.connect(self._load_config)
-        footer.addWidget(load_settings, 1)
         footer.addWidget(storage)
+        self.storage_progress = self._progress_bar("Copy to storage progress")
+        self.storage_progress.setFixedHeight(21)
+        self.storage_progress.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        footer.addWidget(self.storage_progress, 1)
+        for field in (self.basepath, self.local_root, self.multi_day_name, self.move_storage_dir):
+            field.textChanged.connect(self._reset_storage_progress)
+        self._reset_storage_progress()
         self._update_move_storage_destination()
         return panel
 
-    def _build_run_scope(self) -> QToolButton:
-        self.run_scope_button = QToolButton()
-        self.run_scope_button.setText("Run…")
-        self.run_scope_button.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        self.run_scope_button.setProperty("hasPopup", True)
-        self.run_scope_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
-        self.run_scope_menu = QMenu(self.run_scope_button)
-        self.run_scope_menu.aboutToShow.connect(
-            lambda: self.run_scope_menu.setMinimumWidth(self.run_scope_button.width())
+    def _build_run_scope(self) -> QGroupBox:
+        panel = QGroupBox("Run")
+        grid = QGridLayout(panel)
+        grid.setContentsMargins(8, 12, 8, 7)
+        grid.setHorizontalSpacing(8)
+        grid.setVerticalSpacing(7)
+        self.run_session = QCheckBox("Session && Events")
+        self.run_session.setToolTip(
+            "Save session metadata and the selected inputs in Local work. "
+            "Other steps automatically prepare the files they need."
         )
-        self.run_pre = self.run_scope_menu.addAction("Run preprocess")
-        self.run_post = self.run_scope_menu.addAction("Run postprocess")
-        self.run_all = self.run_scope_menu.addAction("Run all")
-        self.run_pre.triggered.connect(lambda: self._start_run("preprocess"))
-        self.run_post.triggered.connect(lambda: self._start_run("postprocess"))
-        self.run_all.triggered.connect(lambda: self._start_run("all"))
-        self.run_scope_button.setMenu(self.run_scope_menu)
-        return self.run_scope_button
+        self.run_pre = QCheckBox("Preprocess")
+        self.run_pre.setToolTip("Prepare spike signals and session metadata.")
+        self.run_sorter = QCheckBox("Sorting")
+        self.run_sorter.setToolTip("When Preprocess is off, read an existing spike DAT and its metadata.")
+        self.run_post = QCheckBox("Postprocess")
+        self.run_post.setToolTip("When Sorting is off, use an existing Phy result.")
+        self.overwrite_local = QCheckBox("Overwrite local results")
+        self.overwrite_local.setToolTip("Recompute the selected steps after confirmation. Storage is read-only.")
+        self.run_lfp = QCheckBox("LFP and State scoring")
+        self.run_analysis = QCheckBox("LFP Analysis")
+        self.run_analysis.setToolTip("Use a saved LFP when available, or prepare one before detection.")
+        self.run_all = QPushButton("Process selected")
+        self.run_all.setObjectName("primaryButton")
+        self.run_all.clicked.connect(self._process_selected)
+        grid.addWidget(self.run_session, 0, 0, 1, 4)
+        for option in (self.digital_inputs, self.analog_inputs):
+            self.run_session.toggled.connect(option.setEnabled)
+            option.setEnabled(False)
+
+        heading = QLabel("Spike sorting")
+        heading.setObjectName("sectionTitle")
+        grid.addWidget(heading, 2, 0, 1, 4)
+        for row, choices in (
+            (1, (self.digital_inputs, self.analog_inputs)),
+            (3, (self.run_pre, self.run_sorter, self.run_post)),
+        ):
+            branch = QFrame()
+            branch.setFixedSize(11, 11)
+            branch.setStyleSheet("border: none; border-left: 1px solid #626a73; "
+                                 "border-bottom: 1px solid #626a73; border-bottom-left-radius: 3px;")
+            grid.addWidget(branch, row, 0, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignTop)
+            for column, choice in enumerate(choices, 1):
+                grid.addWidget(choice, row, column)
+        grid.setColumnMinimumWidth(0, 18)
+        grid.addWidget(self.run_lfp, 4, 0, 1, 4)
+        grid.addWidget(self.run_analysis, 5, 0, 1, 4)
+        divider = QFrame()
+        divider.setFixedHeight(1)
+        divider.setStyleSheet("background-color: #464b52;")
+        grid.addWidget(divider, 6, 0, 1, 4)
+        grid.addWidget(self.overwrite_local, 7, 0, 1, 4)
+        grid.addWidget(self.run_all, 8, 0, 1, 4)
+        return panel
 
     def _double_spin(self, minimum: float, maximum: float, value: float) -> QDoubleSpinBox:
         box = NoWheelDoubleSpinBox()
@@ -4609,7 +4875,7 @@ class MainWindow(QMainWindow):
                 + "; ".join(f"group {index} = probe port {port}" for index, port in enumerate(ports))
                 + "\nSites are read from the recording. XML and chanMap are generated when running. "
                 "No manual XML is needed. Kilosort4 uses each probe separately; "
-                "sensor export, artifact interpolation and state scoring are off."
+                "use Session & Events for GPIO. Artifact interpolation and state scoring are off."
             )
             self._append_log(self._np_recording_summary + "\n")
         self.xml_path.setPlaceholderText("WILD-NP: generated automatically from recording metadata")
@@ -4624,15 +4890,17 @@ class MainWindow(QMainWindow):
             return
         self._sync_anatomical_context(settings)
         basepath = settings.preprocess_source_path or settings.basepath_path
-        if basepath is not None and self._preview_has_np_marker(basepath):
+        wildx = basepath is not None and self._preview_has_np_marker(basepath)
+        viewer = self._viewer_for_settings(settings)
+        merged_ap = viewer is not None and bool(viewer.recording.np2_ports)
+        if wildx and not merged_ap:
             try:
                 self._sync_np_controls(settings, basepath)
             except Exception as exc:
                 self._selection_preview_state = "failed"
                 self._show_recording_error(str(exc))
             return
-        viewer = self._viewer_for_settings(settings)
-        if viewer is not None and (viewer.recording.nonidentity_channels or self._preview_session_paths is not None):
+        if viewer is not None and (merged_ap or viewer.recording.nonidentity_channels or self._preview_session_paths is not None):
             recording = viewer.recording
             if recording.pipeline_channel_ids is not None and (
                 self._preview_session_paths is not None or self._viewer_metadata_matches(settings, viewer)
@@ -4644,6 +4912,13 @@ class MainWindow(QMainWindow):
                 self._update_bad_channel_field()
             if recording.channel_mapping_issue:
                 self.recording_info.setText(recording.channel_mapping_issue)
+            elif merged_ap:
+                self._np_controls_key = None
+                self.xml_path.setPlaceholderText("WILD-X AP · recorded channel layout")
+                detail = f"WILD-X AP · {recording.count} channels · {recording.rate:g} Hz · Preview only"
+                if recording.np2_unconfirmed:
+                    detail += "\nDevice confirmation missing for some probe settings."
+                self.recording_info.setText(detail)
             else:
                 self.recording_info.setText(
                     f"{recording.count} channels · {recording.rate:g} Hz · {len(recording.protected)} protected"
@@ -4758,17 +5033,8 @@ class MainWindow(QMainWindow):
 
     @staticmethod
     def _preprocess_chanmap_path(settings: PipelineGuiSettings) -> Path | None:
-        if settings.chanmap_path.strip():
-            return Path(settings.chanmap_path).expanduser()
-        candidates = [settings.preprocess_source_path or settings.basepath_path]
-        if settings.existing_session_dir:
-            candidates.insert(0, Path(settings.existing_session_dir))
-        for root in candidates:
-            if root is not None:
-                for name in ("chanMap.mat", f"{root.name}.chanMap.mat"):
-                    if (root / name).is_file():
-                        return root / name
-        return None
+        path = settings.resolved_chanmap_path()
+        return path if path is not None and (settings.chanmap_path.strip() or path.is_file()) else None
 
     def _apply_chanmap_file_to_controls(self, path: Path) -> bool:
         # Keep the selected path visible even when it conflicts with the current XML.
@@ -4883,7 +5149,7 @@ class MainWindow(QMainWindow):
         basepath = settings.preprocess_source_path or settings.basepath_path
         xml_path = settings.resolved_xml_path()
         viewer = self._viewer_for_settings(settings)
-        if viewer is not None and viewer.recording.nonidentity_channels:
+        if viewer is not None and (viewer.recording.nonidentity_channels or viewer.recording.np2_ports):
             recording = viewer.recording
             if recording.channel_mapping_issue:
                 raise ValueError(recording.channel_mapping_issue)
@@ -4894,9 +5160,11 @@ class MainWindow(QMainWindow):
                 ids = np.asarray(data["chanMap0ind"] if "chanMap0ind" in data else data["chanMap"] - 1)
                 excluded = recording.protected | set(recording.viewer_bad_from_pipeline(settings.preprocess.reject_channels))
                 data["connected"] = (~np.isin(ids, sorted(excluded))).reshape(-1, 1)
-                if update_controls:
+                if update_controls and not recording.np2_ports:
                     self.recording_info.setText(f"{recording.count} channels · verified Open Ephys channel map")
                 return data
+            if recording.np2_ports:
+                return None
         use_np = (not (self._postprocess_active())
                   and basepath is not None and self._preview_has_np_marker(basepath))
         if use_np:
@@ -5275,7 +5543,7 @@ class MainWindow(QMainWindow):
         root = self._recording_root(settings)
         if root is None:
             return None
-        if for_analysis and self._show_analysis_lfp and self.tabs.currentWidget() is self.lfp_analysis_page:
+        if for_analysis and self._show_analysis_lfp and self._lfp_analysis_active():
             return self._analysis_recording_viewer
         viewer = self._primary_recording_viewer
         return viewer if viewer is not None and root.resolve() in (
@@ -5376,8 +5644,8 @@ class MainWindow(QMainWindow):
                     if candidate.is_file():
                         xml = candidate
             if markers.get(basepath, False):
+                # NP1 supplies its own hardware map. Merged AP previews use the selected session map.
                 xml = None
-                chanmap = None
             order = settings.subsession_order
             same_source = source is not None and source.resolve() == basepath.resolve()
             if settings.subsession_order_is_default and not settings.custom_subsession_selection and not same_source:
@@ -5408,7 +5676,7 @@ class MainWindow(QMainWindow):
                                for stamp, row in zip(recording.signal_source_stamp, segment_info["segments"], strict=True))):
                     raise ValueError("The selected acquisition order, frames or columns disagree with segmented Resume.")
                 recording.segmented_preview_output = output
-            stamps = receipt_stamps + tuple(
+            stamps = receipt_stamps + recording.np2_metadata_stamps + tuple(
                 (path, list(stamp)) for path, stamp in zip(
                     recording.source_paths, recording.signal_source_stamp, strict=True,
                 )
@@ -5516,7 +5784,6 @@ class MainWindow(QMainWindow):
         self._manual_bad_signal_columns = viewer.recording.chunks[0].columns
         viewer.set_manual_bad(viewer.recording.viewer_bad_from_pipeline(sorted(self._manual_reject_channels)))
         self._update_bad_channel_field()
-        self._refresh_lfp_analysis_options()
         self._schedule_refresh()
 
     @staticmethod
@@ -5552,7 +5819,7 @@ class MainWindow(QMainWindow):
         from .lfp_viewer import LfpViewer
 
         self._show_analysis_lfp = False
-        if prepared is None or self.tabs.currentWidget() is not self.lfp_analysis_page:
+        if prepared is None or not self._lfp_analysis_active():
             return
         key, recording, error = prepared
         primary = self._primary_recording_viewer
@@ -5624,13 +5891,19 @@ class MainWindow(QMainWindow):
                 self._update_bad_channel_field()
         except (OSError, ValueError):
             pass
-        self._refresh_lfp_analysis_options()
         self.lfp_analysis.schedule_event_scan()
 
     def _sync_workspace_panels(self) -> None:
         behavior_active = self._behavior_active()
+        analysis_page = self._lfp_analysis_active()
+        self.analysis_xml_toggle.setVisible(analysis_page)
+        self.xml_controls.setTitle("" if analysis_page else "XML and channel map")
+        self.xml_controls.setVisible(not analysis_page or self.analysis_xml_toggle.isChecked())
+        self.progress_stack.setCurrentIndex(1 if behavior_active else 0)
+        self.force_stop.setVisible(not behavior_active)
+        self.run_panel.setVisible(not behavior_active)
         previous = self._lfp_viewer
-        if self.tabs.currentWidget() is not self.lfp_analysis_page:
+        if not self._lfp_analysis_active():
             self._show_analysis_lfp = False
         analysis = self._show_analysis_lfp
         viewer = self._analysis_recording_viewer if analysis else self._primary_recording_viewer
@@ -5655,7 +5928,6 @@ class MainWindow(QMainWindow):
             f"{viewer.recording.basename} · {viewer.recording.source_kind}" if viewer is not None else ""
         )
         self.lfp_recording_label.setToolTip(str(viewer.recording.basepath) if viewer is not None else "")
-        self._refresh_lfp_analysis_options()
         self._sync_viewer_shortcuts(None, QApplication.focusWidget())
 
     def _sync_viewer_shortcuts(self, _previous: QWidget | None, current: QWidget | None) -> None:
@@ -5742,7 +6014,7 @@ class MainWindow(QMainWindow):
 
     def _choose_basepath(self) -> None:
         title = ("Select a Basepath and return to a single session" if self._multi_day_session_paths
-                 else "Select Basepath")
+                 else "Select Basepath (original recording folder)")
         path = self._select_directory(title, str(self._basepath_start_directory()), directory_is_known=True)
         if not path:
             return
@@ -5951,8 +6223,7 @@ class MainWindow(QMainWindow):
         self.theta_channels.clear()
         self.remove_ttl_artifacts.setChecked(False)
         self.ttl_channel.setValue(0)
-        self.pre_overwrite.setChecked(False)
-        self.post_overwrite.setChecked(False)
+        self.overwrite_local.setChecked(False)
         self.behavior_overwrite.setChecked(False)
         if reset_sorter:
             path, config = self._current_sorter_defaults()
@@ -5984,10 +6255,14 @@ class MainWindow(QMainWindow):
         candidate = basepath / f"{basepath.name}.xml"
         self.xml_path.setText(str(candidate) if candidate.exists() else "")
 
+    def _basepath_parent(self) -> str:
+        basepath = self.basepath.text().strip()
+        return str(Path(basepath).expanduser().parent if basepath else Path.cwd())
+
     def _load_xml(self) -> None:
         path = self._select_open_file(
             "Select XML metadata",
-            self.xml_path.text() or self.basepath.text() or str(Path.cwd()),
+            self._basepath_parent(),
             "XML files (*.xml);;All files (*)",
         )
         if path and self._approve_recording_change():
@@ -6119,6 +6394,7 @@ class MainWindow(QMainWindow):
             return
         if self._approve_recording_change():
             self._set_subsession_order(order, exclusions, order_is_default)
+            self._reset_behavior_discovery_state()
             self._show_loading_recording()
             self._schedule_refresh()
             note = (f"{len(order) - len(exclusions)} recordings selected" if order
@@ -6187,6 +6463,8 @@ class MainWindow(QMainWindow):
     def _confirm_subsession_order(
         self, basepath: Path, saved_order: list[str], exclusions: list[str], *, find_source=None,
     ):
+        from .lfp_recording import verify_preview_order
+
         behavior_only = self._behavior_active()
 
         def discover():
@@ -6196,7 +6474,7 @@ class MainWindow(QMainWindow):
             accepted_exclusions = exclusions if same else []
             try:
                 natural = [path.resolve() for path in discover_subsessions(
-                    root, sort_files=True, alt_sort=None, ignore_folders=[],
+                    root, sort_files=True, alt_sort=None, ignore_folders=[], timeline_only=True,
                 )]
             except (OSError, ValueError):
                 if not behavior_only:
@@ -6213,7 +6491,8 @@ class MainWindow(QMainWindow):
                 if (len(set(excluded)) != len(excluded) or not set(excluded).issubset(paths)
                         or len(excluded) == len(paths)):
                     raise ValueError("Saved exclusions do not identify a valid subset of the discovered recordings.")
-                session_recordings([path for path in paths if path not in excluded])
+                if not behavior_only:
+                    verify_preview_order([path for path in paths if path not in excluded])
                 return root, natural, paths, excluded, "", same, resolution, stamps
             except (OSError, ValueError) as exc:
                 if not natural:
@@ -6254,7 +6533,8 @@ class MainWindow(QMainWindow):
         layout.addWidget(self._hint_label(str(basepath)))
         explanation = (
             "Clear Use to exclude a recording. Edit Order to move it."
-            if paths else "No acquisition files were discovered. You can still select this Basepath."
+            if paths else "No acquisition files found. For local results, select the original recording as Basepath "
+            "and the parent of the result folder as Local work. Video-only sessions can continue."
         )
         layout.addWidget(self._hint_label(saved_issue or explanation))
         table = SubsessionOrderTable(basepath, paths, dialog, excluded=excluded_paths, resolved=True)
@@ -6290,8 +6570,8 @@ class MainWindow(QMainWindow):
                     self._check_acquisition_stamps(selected_stamps)
                 except (OSError, ValueError, RuntimeError) as exc:
                     return str(exc)
-                if any(path.name == "neuropixels_ap.dat" for path in selected_paths):
-                    session_recordings(selected_paths)
+                if not behavior_only and any(path.name == "neuropixels_ap.dat" for path in selected_paths):
+                    verify_preview_order(selected_paths)
                 return ""
 
             issue = self._read_in_order_dialog("Verifying selected recordings", verify)
@@ -6340,7 +6620,7 @@ class MainWindow(QMainWindow):
                 return
             seen.add(key)
             kind = _cell_explorer_folder_status(resolved)
-            status = f"{source}; {status_note if status_note and kind == 'ok' else kind}"
+            status = f"{source} · {status_note if status_note and kind == 'ok' else kind}"
             rows.append(
                 {
                     "path": key,
@@ -6350,6 +6630,12 @@ class MainWindow(QMainWindow):
                 }
             )
 
+        from ..astersort import discover_runs
+
+        if not settings.multi_day_enabled:
+            storage = settings.preprocess_source_path or settings.basepath_path
+            for location, run in discover_runs(settings.local_output_dir, storage):
+                _add(run, location)
         for path_text in self._cell_explorer_sorting_folders:
             _add(Path(path_text), "registered")
 
@@ -6423,10 +6709,13 @@ class MainWindow(QMainWindow):
             if rows else "No sorting results were found automatically. Use Add folder to select results."
         )
         layout.addWidget(self._hint_label(
-            f"{selection_hint} Select one folder per sorting. "
-            "Select an AsterSort run or its probe export directly. For Phy, select the exact original or _spi result."
+            f"{selection_hint} Local results take priority over the same run on Storage. "
+            "Choose a run for all probes or use Add folder for one probe. CellExplorer saves in Local work."
         ))
-        table = CellExploreFolderTable(rows, self._cell_explorer_sorting_folders, dialog)
+        selected = self._cell_explorer_sorting_folders
+        if not selected and len(rows) == 1 and rows[0]["status"] in ("Local · AsterSort", "Storage · AsterSort"):
+            selected = [rows[0]["path"]]
+        table = CellExploreFolderTable(rows, selected, dialog)
         layout.addWidget(table, 1)
         buttons = QHBoxLayout()
         add_button = QPushButton("Add folder")
@@ -6630,11 +6919,9 @@ class MainWindow(QMainWindow):
         return True
 
     def _browse_multi_days(self) -> None:
-        basepath = self.basepath.text().strip()
-        start = Path(basepath).expanduser().parent if basepath else Path.cwd()
         paths = self._select_directories(
             "Select Basepaths for multi-day sorting (Shift selects a range)",
-            str(start),
+            self._basepath_parent(),
         )
         if not paths:
             return
@@ -6695,12 +6982,33 @@ class MainWindow(QMainWindow):
             )
         self._schedule_refresh()
 
+    def _remember_local_work(self) -> None:
+        text = self.local_root.text().strip()
+        if self._refresh_suspended or not text:
+            return
+        try:
+            atomic_write_text(_local_work_history_path(), str(_local_work_folder(text)))
+        except (OSError, ValueError) as exc:
+            self._append_warning_log(f"Local work was not remembered: {exc}\n")
+
     def _browse_local_root(self) -> None:
-        path = self._select_directory("Select local output root", self.local_root.text() or str(Path.cwd()))
+        path = self._select_directory("Select Local work (parent of session folders)", self.local_root.text() or str(Path.cwd()))
         if path:
-            self.local_root.setText(path)
+            folder = Path(path)
+            try:
+                require_local(folder)
+            except (OSError, ValueError) as exc:
+                QMessageBox.warning(self, "Local work", str(exc))
+                return
+            if folder.name == Path(self.basepath.text()).name and folder != Path(self.basepath.text()):
+                if has_behavior_products(folder):
+                    folder = folder.parent
+                    self._append_log(f"Using the selected session's parent as Local work: {folder}\n")
+            self.local_root.setText(str(folder))
+            self._remember_local_work()
             self._clear_move_storage_override()
-            self._auto_load_existing_chanmap()
+            if not self._behavior_active():
+                self._auto_load_existing_chanmap()
             self._schedule_refresh()
 
     def _apply_environment_backend_default(
@@ -7382,14 +7690,19 @@ class MainWindow(QMainWindow):
             and not self._phy_is_running()
             and not self._cell_explorer_is_running()
         )
-        for button in (self.run_all, self.run_pre, self.run_post):
-            button.setEnabled(enabled)
+        self.run_panel.setEnabled(enabled and self.lfp_analysis.process is None)
 
     def _refresh_persistent_run_monitor(self) -> None:
         if (self._closing or self._basepath_dialog_open or self.basepath.isModified()
                 or self._recording_reconfirmation_required or self._selection_preview_state == "loading"):
             self.force_stop.setEnabled(False)
             return
+        if self._pending_lfp_analysis:
+            run_dir, request = self._pending_lfp_analysis
+            if run_dir != self._active_run_dir or self._run_selection_key() != request[0]:
+                self._pending_lfp_analysis = None
+                self.lfp_analysis.show_status("LFP Analysis cancelled because the session changed.")
+                self._append_warning_log("Session changed. Queued LFP Analysis cancelled.\n")
         context = self._monitor_context
         current_session = (context[1] if context is not None and context[0] == self._run_selection_key()
                            else self._current_persistent_session_dir())
@@ -7549,11 +7862,19 @@ class MainWindow(QMainWindow):
         self._update_pipeline_run_buttons(persistent_active=locked)
         self.move_outputs.setEnabled(not legacy_running and not locked)
         self.browse_move_storage.setEnabled(not legacy_running and not locked)
+        if self._pending_lfp_analysis and not locked and run_status in {"completed", "failed", "cancelled", "lost"}:
+            run_dir, request = self._pending_lfp_analysis
+            self._pending_lfp_analysis = None
+            self.lfp_analysis.show_status("")
+            if run_dir == self._active_run_dir and run_status == "completed":
+                QTimer.singleShot(0, lambda: self._finish_selected_analysis(run_dir, request))
+            else:
+                self._append_warning_log("LFP Analysis skipped because the selected Run did not complete.\n")
 
     def _browse_chanmap(self) -> None:
         path = self._select_open_file(
             "Select chanMap.mat",
-            self.local_root.text() or str(Path.cwd()),
+            self._basepath_parent(),
             "MAT files (*.mat);;All files (*)",
         )
         if path and self._approve_recording_change():
@@ -7592,17 +7913,8 @@ class MainWindow(QMainWindow):
         if path:
             self.sorting_search_root.setText(path)
 
-    def _browse_behavior_dlc_batch(self) -> None:
-        path = self._select_open_file(
-            "Select DLC batch/script",
-            self.behavior_dlc_batch_path.text() or self.basepath.text() or str(Path.cwd()),
-            "Scripts (*.bat *.cmd *.sh *.py);;All files (*)",
-        )
-        if path:
-            self.behavior_dlc_batch_path.setText(path)
-
     def _behavior_paths(self) -> tuple[PipelineGuiSettings, Path, str, Path]:
-        settings = self._collect_settings()
+        settings = self._collect_settings(resolve_recording=False)
         basepath = settings.basepath_path
         if basepath is None:
             raise ValueError("basepath is required.")
@@ -7612,397 +7924,484 @@ class MainWindow(QMainWindow):
         local_output = settings.local_output_dir
         if local_output is None:
             raise ValueError("local output directory cannot be resolved.")
+        require_local(local_output)
         return settings, basepath, basename, local_output
 
     @staticmethod
+    def _behavior_timeline(settings, basepath, basename, output):
+        return prepare_behavior_timeline(
+            basepath, output, basename, order=settings.subsession_order,
+            exclusions=settings.subsession_exclusions, natural=settings.subsession_order_is_default,
+        )
+
+    def _behavior_job(self, title, operation):
+        # The worker owns its files through publication. Never abandon an in-flight writer.
+        from concurrent.futures import ThreadPoolExecutor
+        progress = QProgressDialog(title, "", 0, 0, self)
+        progress.setCancelButton(None)
+        progress.setMinimumDuration(0)
+        timer = QTimer(progress)
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            future = executor.submit(operation)
+            timer.timeout.connect(lambda: progress.accept() if future.done() else None)
+            timer.start(100)
+            if not future.done():
+                progress.exec()
+            timer.stop()
+            progress.deleteLater()
+            return future.result()
+
+    @staticmethod
     def _behavior_sync_label(selection: str) -> str:
-        if selection == "video":
-            return "Video time (frame / FPS)"
         if selection == "auto":
             return "Auto detect"
         source, channel = selection.split(":")
         return f"Analog (ADC{channel})" if source == "adc" else f"Digital (TTL{int(channel) - 1})"
 
-    def _set_behavior_sync_selection(self, selection: str) -> None:
-        index = self.behavior_camera_sync.findData(selection)
-        if index < 0:
-            self.behavior_camera_sync.addItem(self._behavior_sync_label(selection), selection)
-            index = self.behavior_camera_sync.findData(selection)
-        self.behavior_camera_sync.setCurrentIndex(index)
+    def _camera_selection(self) -> str:
+        if not self.behavior_sync_neural.isChecked():
+            return "video"
+        return str(self.behavior_camera_sync.currentData() or "auto")
 
-    def _populate_behavior_sync_inputs(self, files: list[Any]) -> None:
-        if self.behavior_camera_sync.currentData() == "video":
-            return
-        settings, basepath, basename, output = self._behavior_paths()
-        b = settings.behavior
-        found = discover_camera_sync_candidates(
-            basepath, output_dir=output, basename=basename, dlc_files=files,
-            fallback_video_fps=b.fallback_video_fps, pulses_delta_range=b.pulses_delta_range,
-        )
-        selected = str(self.behavior_camera_sync.currentData() or "auto")
-        choices: dict[str, Any] = {}
-        automatic: list[Any] = []
-        for name, (all_inputs, matching) in found.items():
-            for candidate in all_inputs:
-                choices[candidate.key] = candidate
-            if len(matching) == 1:
-                automatic.append(matching[0])
-                if selected == "auto":
-                    self._append_log(f"Camera sync: {name}: Auto → {matching[0].label} ({matching[0].timestamps.size} pulses)\n")
-        auto_label = "Auto detect"
-        if found and len(automatic) == len(found) and len({c.key for c in automatic}) == 1:
-            auto_label = f"Auto → {automatic[0].label}"
-        self.behavior_camera_sync.blockSignals(True)
-        try:
+    def _show_camera_details(self):
+        visible = (self.behavior_tracking.isChecked() and self.behavior_sync_neural.isChecked()
+                   and not self.behavior_sync_neural.isHidden())
+        self._tracking_form.setRowVisible(self.camera_setup, visible)
+        self._tracking_form.setRowVisible(self.behavior_ttl_tolerance, visible and not self._behavior_wildx)
+        self._tracking_form.setRowVisible(self.behavior_camera_sync, visible and self.behavior_camera_sync.count() > 1)
+
+    def _set_neural_time(self, enabled: bool) -> None:
+        with QSignalBlocker(self.behavior_sync_neural):
+            self.behavior_sync_neural.setChecked(enabled)
+        self._show_camera_details()
+
+    def _reset_camera_input(self, selection="auto"):
+        selection = selection or "auto"
+        if selection.startswith("ttl:"):
+            selection = "digital:" + selection.split(":")[1]
+        with QSignalBlocker(self.behavior_camera_sync):
             self.behavior_camera_sync.clear()
-            self.behavior_camera_sync.addItem(auto_label, "auto")
-            self.behavior_camera_sync.addItem(self._behavior_sync_label("video"), "video")
-            for key, candidate in choices.items():
-                self.behavior_camera_sync.addItem(candidate.label, key)
-            self._set_behavior_sync_selection(selected)
-        finally:
-            self.behavior_camera_sync.blockSignals(False)
+            self.behavior_camera_sync.addItem("Auto detect", "auto")
+            if selection not in ("video", "auto"):
+                self.behavior_camera_sync.addItem(self._behavior_sync_label(selection), selection)
+                self.behavior_camera_sync.setCurrentIndex(1)
+        self._set_neural_time(selection != "video")
 
-    def _on_behavior_sync_input_changed(self, *_args: Any) -> None:
-        if self._refresh_suspended or not getattr(self, "_behavior_dlc_files", []):
-            return
-        self._behavior_clean_mask = None
-        try:
-            self._populate_behavior_sync_inputs(self._behavior_dlc_files)
-            settings, basepath, basename, output = self._behavior_paths()
-            b = settings.behavior
-            warnings = inspect_dlc_ttl_sync(
-                basepath, output_dir=output, basename=basename, dlc_files=self._behavior_dlc_files,
-                pulses_delta_range=b.pulses_delta_range, fallback_video_fps=b.fallback_video_fps,
-                camera_sync_selection=b.camera_sync_selection,
-            )
-            self._append_behavior_warnings("Behavior sync warnings", warnings)
-            if self.behavior_mode_tabs.currentIndex() == 1:
-                self._load_behavior_outlier_preview()
-        except Exception as exc:
-            self._append_behavior_warnings("Behavior sync warnings", [str(exc)])
+    def _on_neural_time_toggled(self, enabled):
+        self._infer_neural_time = False
+        self._reset_camera_input("auto" if enabled else "video")
+        if self._behavior_dlc_files and self._tracking_key is not None:
+            key = self._tracking_selection()
+            if key[:-2] == self._tracking_key[:-2] and key[-1] == self._tracking_key[-1]:
+                self._tracking_key = key
+        self._schedule_refresh()
 
-    def _load_behavior_from_basepath(self) -> None:
-        self.tabs.setCurrentWidget(self.behavior_page)
-        self._reset_behavior_discovery_state()
-        if not self.basepath.text().strip():
-            self._browse_basepath()
-            if not self.basepath.text().strip():
-                return
-        self._discover_behavior_dlc()
+    def _reset_behavior_progress(self):
+        for label in self.behavior_states.values():
+            label.setText(f"{label.accessibleName()} · —")
+            label.setToolTip("")
+        self.behavior_summary.setToolTip("")
+        self.behavior_summary.setText("Select steps in Behavior, then run them.")
 
-    def _discover_behavior_dlc(self) -> None:
-        try:
-            settings, basepath, basename, local_output = self._behavior_paths()
-            video_only = settings.behavior.camera_sync_selection == "video"
-            files = discover_dlc_files(
-                basepath, output_dir=local_output, basename=basename, video_only=video_only,
-            )
-            if not files:
-                text = "No keypoint tracking files found."
+    def _behavior_stage(self, step, state, detail=""):
+        label = self.behavior_states[step]
+        label.setText(f"{label.accessibleName()} · {state}")
+        label.setToolTip(detail)
+        if detail:
+            self._append_log(f"{label.accessibleName()} · {state} · {detail}\n")
+        self.progress_stack.repaint()
+
+    def _choose_camera_timing(self, item, matches, settings):
+        name = item.folder_name
+        preferred = settings.camera_sync_selection
+        if preferred != "auto":
+            matches = [m for m in matches if m.key == preferred]
+        if not matches:
+            raise ValueError(f"{name}: no matching camera signal. Check frame IDs, FPS and trigger gaps.")
+        choices = {}
+        for match in matches:
+            if match.leading_extra:
+                trims = ["first"]
+            elif match.trigger_count == match.frame_count:
+                trims = ["none"]
             else:
-                lines = [f"Found {len(files)} tracking file(s):"]
-                for item in files:
-                    video = item.video_path.name if item.video_path is not None else "no video"
-                    lines.append(f"- {item.folder_name}: {item.path.name} ({video})")
-                if video_only:
-                    lines.append("Timing: video frame / FPS; electrophysiology is not loaded.")
-                text = "\n".join(lines)
-            self.behavior_dlc_summary.setPlainText(text)
-            self._populate_behavior_primary_points(files)
-            self._populate_behavior_frame_tabs(files)
-            self._append_log(text + "\n")
-            if files:
-                try:
-                    self._populate_behavior_sync_inputs(files)
-                    sync_warnings = inspect_dlc_ttl_sync(
-                        basepath,
-                        output_dir=local_output,
-                        basename=basename,
-                        dlc_files=files,
-                        pulses_delta_range=settings.behavior.pulses_delta_range,
-                        fallback_video_fps=settings.behavior.fallback_video_fps,
-                        camera_sync_selection=settings.behavior.camera_sync_selection,
-                    )
-                    self._append_behavior_warnings("Behavior sync warnings", sync_warnings)
-                except Exception as sync_exc:
-                    self._append_behavior_warnings("Behavior sync warnings", [f"Sync check skipped: {sync_exc}"])
-        except Exception as exc:
-            QMessageBox.critical(self, "Tracking discovery failed", str(exc))
+                trims = ["last", "first"]
+            for trim in trims:
+                if item.frame_range:
+                    if trim == "first" and item.frame_range[0] != 0:
+                        continue
+                    if trim == "last" and item.frame_range[1] != item.camera_frames:
+                        continue
+                action = {"none": "Use first pulse for the first frame", "first": "Exclude first pulse",
+                          "last": "Exclude last pulse"}[trim]
+                choices[f"{match.label} · {action}"] = match, trim
+        if not choices:
+            raise ValueError(f"{name}: cannot discard a pulse inside a shared video.")
+        match = matches[0]
+        if (settings.lab_camera and len(matches) == 1 and preferred == "auto"
+                and any(trim == match.lab_trim for _, trim in choices.values())):
+            trim = match.lab_trim
+            authority = "lab"
+        else:
+            counts = []
+            for m in matches:
+                raw = m.gpio["ticks"] if m.gpio is not None else m.timestamps * 1000
+                counts.append(f"{m.label} · {m.frame_count:,} frames · {m.trigger_count:,} triggers\n"
+                              f"First / last interval: {m.first_interval_ms:g} / {raw[-1] - raw[-2]:g} ms")
+            dlg = QInputDialog(self)
+            dlg.setWindowTitle("Confirm camera timing")
+            dlg.setLabelText(name + "\n" + "\n".join(counts) +
+                             "\nUse only a known correspondence. If a frame may be missing inside the video, skip Tracking.")
+            dlg.setComboBoxItems(list(choices))
+            dlg.setComboBoxEditable(False)
+            dlg.setOkButtonText("Continue")
+            dlg.setCancelButtonText("Skip Tracking")
+            if not dlg.exec():
+                raise ValueError("Camera timing not confirmed. Tracking was skipped.")
+            match, trim = choices[dlg.textValue()]
+            authority = "manual"
+        self._append_log(f"{name} · {match.label} · {match.frame_count:,} frames · "
+                         f"{match.trigger_count:,} triggers · {authority} · excluded pulse: {trim}\n")
+        return CameraDecision(match.key, match.timing_stamp(), trim, authority)
 
-    def _reset_behavior_discovery_state(self, *_args: Any) -> None:
-        if self._refresh_suspended or not hasattr(self, "behavior_frame_tabs"):
+    def _run_tracking(self, base, output, name, b):
+        ratios = dict(self._require_behavior_calibration())
+        point = self._require_behavior_primary_point()
+        excluded = self._excluded_tracking_frames(point, b.likelihood)
+        stamp = self._tracking_stamp
+        decisions = None
+        if b.camera_sync_selection != "video":
+            def read_signals():
+                # A new MergePoints file may qualify capture labels with segment names.
+                sources = discover_dlc_files(base, output_dir=output, basename=name)
+                current = tracking_source_stamp(sources)
+                if len(current) != len(stamp) or any(
+                    prev[1:] != curr[1:] or (prev[0] != curr[0] and not curr[0].startswith(prev[0] + "/segment_"))
+                    for prev, curr in zip(stamp, current, strict=True)
+                ):
+                    raise ValueError("Camera recordings changed. Check files, frame ranges and order.")
+                found = discover_camera_sync_candidates(
+                    base, output_dir=output, basename=name, dlc_files=sources,
+                    fallback_video_fps=b.fallback_video_fps, pulses_delta_range=b.pulses_delta_range,
+                )
+                return sources, current, found
+
+            self._behavior_stage("Tracking", "Checking camera")
+            sources, current, found = self._behavior_job("Checking camera triggers…", read_signals)
+            names = {raw.folder_name: source.folder_name
+                     for raw, source in zip(self._behavior_dlc_files, sources, strict=True)}
+            ratios = {names[k]: v for k, v in ratios.items()}
+            excluded = {names[k]: v for k, v in excluded.items()}
+            decisions = {item.folder_name: self._choose_camera_timing(item, found[item.folder_name][1], b)
+                         for item in sources}
+            del found
+            stamp = current
+        self._behavior_stage("Tracking", "Processing")
+        result = self._behavior_job("Processing tracking…", lambda: process_dlc_behavior(
+            basepath=base, output_dir=output, basename=name, export_dir=output,
+            primary_coords=b.primary_coords, primary_point=point, likelihood=b.likelihood,
+            pulses_delta_range=b.pulses_delta_range, calibration_distance_cm=b.calibration_distance_cm,
+            pixel_to_cm_ratios_by_folder=ratios, interpolate_gap_sec=b.interpolate_gap_sec,
+            excluded_frame_ids=excluded, fallback_video_fps=b.fallback_video_fps,
+            camera_decisions=decisions, expected_tracking=stamp,
+            camera_sync_selection=b.camera_sync_selection, overwrite=b.overwrite,
+        ))
+        self._append_log(f"Tracking · {sum(map(len, excluded.values()))} excluded source frames\n")
+        return result
+
+    def _tracking_selection(self):
+        return (self.basepath.text().strip(), self.local_root.text().strip(),
+                tuple(self._subsession_order), tuple(self._subsession_exclusions),
+                self.multi_day_name.text().strip(), self._camera_selection() == "video",
+                self.behavior_overwrite.isChecked())
+
+    def _auto_load_tracking(self, settings):
+        if not settings.behavior.tracking or not settings.basepath.strip() or self.basepath.isModified():
             return
-        self._behavior_dlc_files = []
-        self._behavior_frame_canvases = {}
-        self._behavior_pixel_distances_by_folder = {}
-        self._behavior_pixel_to_cm_ratios_by_folder = {}
-        self._behavior_clean_mask = None
-        self._reported_behavior_warnings = set()
-        while self.behavior_frame_tabs.count():
-            widget = self.behavior_frame_tabs.widget(0)
-            self.behavior_frame_tabs.removeTab(0)
-            widget.deleteLater()
-        self._clear_behavior_outlier_tabs()
-        self.behavior_mode_tabs.setCurrentIndex(0)
-        self.behavior_preview_status.setText("Load behavior from basepath to load video frames")
-        self.behavior_pixel_distance.setValue(0.0)
-        self.behavior_primary_point.blockSignals(True)
-        try:
-            self.behavior_primary_point.clear()
-            self.behavior_primary_point.addItem("Load behavior from basepath first", "")
-        finally:
-            self.behavior_primary_point.blockSignals(False)
-
-    def _load_behavior_calibration_frame(self) -> None:
-        self._discover_behavior_dlc()
+        key = self._tracking_selection()
+        if key == self._tracking_key:
+            return
+        if self._tracking_key is not None:
+            # Enabling overwrite for a loaded source must not reset edits.
+            if self._behavior_dlc_files and key[:-1] == self._tracking_key[:-1] and self.behavior_overwrite.isChecked():
+                self._tracking_key = key
+                return
+            self._reset_behavior_discovery_state(tracking_only=True)
+        self._tracking_key = key
+        self.tracking_source.setText("Reading saved tracking…")
+        infer = self._infer_neural_time
+        self._tracking_read = start_background_read(lambda: MainWindow._read_tracking_inputs(settings, infer))
+        self._tracking_timer.start()
 
     @staticmethod
-    def _short_dlc_point_label(name: str) -> str:
-        return str(name).strip()
-
-    def _clear_behavior_outlier_tabs(
-        self,
-        message: str = "Load outlier cleanup preview",
-        *,
-        add_placeholder: bool = True,
-        preserve_clean_mask: bool = False,
-    ) -> None:
-        if not hasattr(self, "behavior_outlier_tabs"):
-            return
-        while self.behavior_outlier_tabs.count():
-            widget = self.behavior_outlier_tabs.widget(0)
-            self.behavior_outlier_tabs.removeTab(0)
-            widget.deleteLater()
-        self._behavior_outlier_canvases = {}
-        self.behavior_track_canvas = BehaviorTrackCanvas(lambda _mask: None)
-        if add_placeholder:
-            self.behavior_track_canvas.show_message(message)
-            self.behavior_outlier_tabs.addTab(self.behavior_track_canvas, "Track")
-        if not preserve_clean_mask:
-            self._behavior_clean_mask = None
-        self._behavior_outlier_processed_preview = False
-
-    def _populate_behavior_track_tabs_from_result(self, result: Any, *, processed: bool) -> None:
-        behavior = result.behavior
-        timestamps = np.asarray(behavior["timestamps"], dtype=np.float64).reshape(-1)
-        x = np.asarray(behavior["position"]["x"], dtype=np.float64).reshape(-1)
-        y = np.asarray(behavior["position"]["y"], dtype=np.float64).reshape(-1)
-        sub_mask = result.sub_session_mask
-        self._clear_behavior_outlier_tabs(
-            message="No behavior track loaded",
-            add_placeholder=False,
-            preserve_clean_mask=processed,
+    def _read_tracking_inputs(settings, infer=True):
+        base, name, output = settings.basepath_path, settings.basename, settings.local_output_dir
+        if not base or not name or not output:
+            raise ValueError("Select a recording and local working directory.")
+        require_local(output)
+        if not settings.behavior.overwrite:
+            saved = _find_existing_mat(base, name, output, ".animal.behavior.mat")
+            if saved is not None:
+                result = load_saved_behavior(saved)
+                sync = result.behavior.get("processinginfo", {}).get("synchronization", {})
+                neural = (sync.get("clock") != "video" if infer
+                          else settings.behavior.camera_sync_selection != "video")
+                return result, [], [], [], False, None, neural, output
+        # Inspect the confirmed order without creating a timeline, running a
+        # clock fit or starting an external analysis when the tab is opened.
+        selected = [p for p in settings.subsession_order if p not in settings.subsession_exclusions]
+        neural = (default_neural_timing(base, output, name, selected) if infer
+                  else settings.behavior.camera_sync_selection != "video")
+        files = discover_dlc_files(
+            base, output_dir=output, basename=name, preview_order=selected,
+            video_only=not neural,
         )
-        if sub_mask is None or np.asarray(sub_mask).size != timestamps.size:
-            indices = np.arange(timestamps.size, dtype=np.int64)
-            canvas = BehaviorTrackCanvas(
-                (lambda _mask: None)
-                if processed
-                else (lambda _mask: self._update_behavior_clean_mask_from_outlier_tabs())
-            )
-            if processed:
-                canvas.set_processed_track(timestamps, x, y)
-            else:
-                canvas.set_track(timestamps, x, y)
-                self._behavior_outlier_canvases = {"Track": (canvas, indices)}
-            self.behavior_outlier_tabs.addTab(canvas, "Track")
-        else:
-            sub_mask = np.asarray(sub_mask, dtype=np.int32).reshape(-1)
-            for idx, item in enumerate(result.dlc_files, start=1):
-                indices = np.flatnonzero(sub_mask == idx).astype(np.int64)
-                if indices.size == 0:
-                    continue
-                canvas = BehaviorTrackCanvas(
-                    (lambda _mask: None)
-                    if processed
-                    else (lambda _mask: self._update_behavior_clean_mask_from_outlier_tabs())
-                )
-                if processed:
-                    canvas.set_processed_track(timestamps[indices], x[indices], y[indices])
-                else:
-                    canvas.set_track(timestamps[indices], x[indices], y[indices])
-                    self._behavior_outlier_canvases[item.folder_name] = (canvas, indices)
-                self.behavior_outlier_tabs.addTab(canvas, item.folder_name)
-        if not processed:
-            self._update_behavior_clean_mask_from_outlier_tabs()
-        self._behavior_outlier_processed_preview = processed
-
-    def _populate_behavior_primary_points(self, files: list[Any]) -> None:
-        previous = str(self.behavior_primary_point.currentData() or "")
-        point_sets: list[list[str]] = []
-        errors: list[str] = []
+        stamp = tracking_source_stamp(files)
+        tables, frames = [], []
         for item in files:
+            tables.append(load_tracking_rows(item))
             try:
-                point_sets.append(dlc_point_names(load_dlc_tracking(item.path)))
+                start = item.frame_range[0] if item.frame_range else 0
+                frame, fps = load_video_preview(item.video_path, frame_index=start) if item.video_path else (None, None)
             except Exception as exc:
-                errors.append(f"{item.folder_name}: {exc}")
-        all_points: list[str] = []
-        if point_sets:
-            common = set(point_sets[0])
-            for names in point_sets[1:]:
-                common &= set(names)
-            source_names = [name for name in point_sets[0] if name in common] if common else []
-            if not source_names:
-                seen: set[str] = set()
-                source_names = []
-                for names in point_sets:
-                    for name in names:
-                        if name not in seen:
-                            seen.add(name)
-                            source_names.append(name)
-            all_points = source_names
+                frame, fps = str(exc), None
+            frames.append((frame, fps))
+        wildx = any(Path(p).name == "neuropixels_ap.dat" for p in selected) or any(
+            (item.folder_path / "neuropixels_ap.dat").is_file() for item in files)
+        return None, files, tables, frames, wildx, stamp, neural, output
 
-        self.behavior_primary_point.blockSignals(True)
+    def _finish_tracking_read(self):
+        pending = self._tracking_read
+        if pending is None or not pending.done():
+            return
+        self._tracking_timer.stop()
+        self._tracking_read = None
+        if (self._closing or self._tracking_key != self._tracking_selection()
+                or not self.behavior_tracking.isChecked() or self.basepath.isModified()):
+            self._tracking_key = None
+            return
         try:
+            saved, files, tables, frames, wildx, stamp, neural, output = pending.result()
+            self._behavior_wildx = wildx
+            self._set_neural_time(neural)
+            self._tracking_key = self._tracking_selection()
+            if saved is not None:
+                self._display_saved_behavior(saved, output)
+                return
+            if not files:
+                self.tracking_source.setText("No DLC or KinoMorph tracking found.")
+                return
+            self._tracking_form.setRowVisible(self.behavior_fallback_fps, any(not fps for _, fps in frames))
+            self._tracking_stamp = stamp
+            self._populate_behavior_primary_points([dlc_point_names(t) for t in tables])
+            self._behavior_dlc_files = list(files)
+            self._clear_behavior_outlier_tabs(placeholder=False)
+            for item, table, (frame, fps) in zip(files, tables, frames, strict=True):
+                if isinstance(frame, str):
+                    self._append_warning_log(f"Video background unavailable for {item.folder_name}: {frame}\n")
+                    frame = None
+                canvas = BehaviorTrackCanvas(table, fps, frame=frame, video=item.video_path,
+                                             distance_cm=self._known_distance_cm)
+                canvas.scaleChanged.connect(self._on_scale_changed)
+                index = self.behavior_outlier_tabs.addTab(canvas, item.folder_name)
+                source = "KinoMorph" if item.path.name.lower() == "keypoints.csv" else "DLC"
+                # The discovery step keeps the original folder even for a local keypoint file.
+                origin = "Storage" if item.path.parent == item.folder_path else "Local"
+                label = item.path.name
+                if len(label) > 30:
+                    label = label[:12] + "…" + label[-16:]
+                video = f"{frame.shape[1]} × {frame.shape[0]} px" if frame is not None else "No preview"
+                rate = f"{fps:g} fps" if fps else "FPS unavailable"
+                movie = f"Storage · {item.video_path}" if item.video_path else "Unavailable"
+                details = f"{origin} · {source} · {item.path}\nVideo · {movie}\n{video} · {rate}"
+                self.behavior_outlier_tabs.tabBar().setTabData(index, f"{origin} · {source} · {label}")
+                self.behavior_outlier_tabs.setTabToolTip(index, details)
+                self._append_log(details + "\n")
+            self._show_tracking_source(self.behavior_outlier_tabs.currentIndex())
+            self._update_tracking_scale()
+        except Exception as exc:
+            self._behavior_dlc_files = []
+            self.tracking_source.setToolTip("")
+            self.tracking_source.setText(f"Cannot load tracking · {exc}")
+            self._append_warning_log(f"Tracking discovery failed: {exc}\n")
+
+    def _show_tracking_source(self, index):
+        tabs = self.behavior_outlier_tabs
+        label = tabs.tabBar().tabData(index) if index >= 0 else None
+        if label:
+            self.tracking_source.setText(label)
+            self.tracking_source.setToolTip(tabs.tabToolTip(index))
+
+    def _display_saved_behavior(self, result, output):
+        path = result.output_path
+        origin = result_location(path, output)
+        self.tracking_source.setText(f"{origin} · Saved trajectory")
+        self.tracking_source.setToolTip(str(path))
+        self._behavior_dlc_files = []
+        self._tracking_stamp = None
+        self._show_saved_tracks(result)
+        sync = result.behavior.get("processinginfo", {}).get("synchronization", {})
+        for field in self._tracking_edit_fields:
+            self._tracking_form.setRowVisible(field, False)
+        self._tracking_form.setRowVisible(self.behavior_fallback_fps, False)
+        self._show_camera_details()
+        basis = sync.get("clock", "unverified clock")
+        self._append_log(f"Saved trajectory · {path} ({basis}). Enable overwrite to load source tracking.\n")
+        warnings = []
+        if sync.get("schema") != 1 or result.behavior.get("processinginfo", {}).get("producer") != "PreprocessPipeline":
+            warnings.append("Saved clock is unverified. Check the original tracking.")
+        elif basis == "neural_session_seconds":
+            records = np.atleast_1d(sync.get("recordings", [])).flat
+            unmapped = extrapolated = repeats = first = last = 0
+            for record in records:
+                unmapped += np.count_nonzero(~np.asarray(record["timeMapped"], dtype=bool))
+                extrapolated += np.count_nonzero(record.get("timeExtrapolated", False))
+                repeats += np.size(record.get("rejectedTriggerIndex", []))
+                first += int(record.get("leadingExtra", False))
+                last += int(record.get("terminalExtra", False))
+            for number, description in (
+                (unmapped, "unmapped frames excluded"), (extrapolated, "extrapolated frames included"),
+                (repeats, "repeat triggers ignored"), (first, "initial trigger excluded" if first == 1 else "initial triggers excluded"),
+                (last, "terminal trigger excluded" if last == 1 else "terminal triggers excluded"),
+            ):
+                if number:
+                    warnings.append(f"{number:,} {description}")
+        elif basis == "video":
+            warnings.append("Video time only. No neural alignment.")
+        else:
+            warnings.append("Neural alignment is unverified.")
+        self.timing_warning.setText("Camera timing warning\n" + "\n".join(warnings) if warnings else "")
+        self.timing_warning.setVisible(bool(warnings))
+        if warnings:
+            self._append_warning_log(self.timing_warning.text() + "\n")
+        self._behavior_stage("Tracking", "Saved with warnings" if warnings else "Saved", str(path))
+        self.behavior_summary.setText(f"Showing saved tracking from {origin}.")
+        self.behavior_summary.setToolTip(str(path))
+
+    def _reset_behavior_discovery_state(self, *_args: Any, tracking_only=False) -> None:
+        if self._refresh_suspended or not hasattr(self, "behavior_outlier_tabs"):
+            return
+        self._tracking_timer.stop()
+        if self._tracking_read is not None:
+            self._tracking_read.cancel()
+            self._tracking_read = None
+        self._tracking_key = None
+        self._tracking_stamp = None
+        self.tracking_source.setText("Select a basepath to load DLC or KinoMorph results.")
+        self.tracking_source.setToolTip("")
+        self.timing_warning.hide()
+        self.timing_warning.clear()
+        for field in self._tracking_edit_fields:
+            self._tracking_form.setRowVisible(field, True)
+        self._tracking_form.setRowVisible(self.behavior_fallback_fps, False)
+        self.tracking_scale.setText("Not calibrated")
+        if not tracking_only:
+            self.behavior_views.reset()
+            self.camera_setup.setCurrentIndex(0)
+            self._reset_behavior_progress()
+        self._behavior_wildx = False
+        if not tracking_only:
+            self._infer_neural_time = True
+        self._reset_camera_input(self._camera_selection() if tracking_only else "auto")
+        self._behavior_dlc_files = []
+        self._clear_behavior_outlier_tabs()
+        if not tracking_only:
+            self.behavior_mode_tabs.setCurrentWidget(self.behavior_outlier_tabs)
+        self._pixel_distance = 0.0
+        with QSignalBlocker(self.behavior_primary_point):
+            previous = self.behavior_primary_point.currentData() if tracking_only else None
+            self.behavior_primary_point.clear()
+            self.behavior_primary_point.addItem("Waiting for tracking data", "")
+            if previous:
+                self.behavior_primary_point.addItem(previous, previous)
+                self.behavior_primary_point.setCurrentIndex(1)
+
+    def _clear_behavior_outlier_tabs(self, *, placeholder=True):
+        tabs = self.behavior_outlier_tabs
+        with QSignalBlocker(tabs):
+            while tabs.count():
+                widget = tabs.widget(0)
+                tabs.removeTab(0)
+                widget.deleteLater()
+            if placeholder:
+                canvas = BehaviorTrackCanvas()
+                canvas.show_message("Select a recording with DLC or KinoMorph tracking.")
+                tabs.addTab(canvas, "Track")
+
+    def _show_saved_tracks(self, result):
+        self._clear_behavior_outlier_tabs(placeholder=False)
+        positions = result.behavior["position"]
+        x = np.asarray(positions["x"], dtype=np.float64).reshape(-1)
+        y = np.asarray(positions["y"], dtype=np.float64).reshape(-1)
+        if result.sub_session_mask is None:
+            canvas = BehaviorTrackCanvas()
+            canvas.set_processed_track(x, y)
+            self.behavior_outlier_tabs.addTab(canvas, "Track")
+            return
+        for index, item in enumerate(result.dlc_files, start=1):
+            rows = result.sub_session_mask == index
+            if rows.any():
+                canvas = BehaviorTrackCanvas()
+                canvas.set_processed_track(x[rows], y[rows])
+                self.behavior_outlier_tabs.addTab(canvas, item.folder_name)
+
+    def _populate_behavior_primary_points(self, point_sets: list[list[str]]) -> None:
+        previous = str(self.behavior_primary_point.currentData() or "")
+        common = set.intersection(*(set(names) for names in point_sets))
+        all_points = [name for name in point_sets[0] if name in common]
+        if not all_points:
+            raise ValueError("No shared tracking point across the selected recordings.")
+        with QSignalBlocker(self.behavior_primary_point):
             self.behavior_primary_point.clear()
             self.behavior_primary_point.addItem("Select tracking point", "")
-            if all_points:
-                label_counts: dict[str, int] = {}
-                for name in all_points:
-                    label = self._short_dlc_point_label(name)
-                    label_counts[label] = label_counts.get(label, 0) + 1
-                    display = label if label_counts[label] == 1 else f"{label} ({label_counts[label]})"
-                    self.behavior_primary_point.addItem(display, name)
-                idx = self.behavior_primary_point.findData(previous)
-                if idx < 0:
-                    idx = 0
-            else:
-                idx = 0
-            self.behavior_primary_point.setCurrentIndex(max(0, idx))
-        finally:
-            self.behavior_primary_point.blockSignals(False)
-        if errors:
-            self._append_warning_log("Tracking point discovery warnings:\n" + "\n".join(f"- {item}" for item in errors) + "\n")
+            for name in all_points:
+                self.behavior_primary_point.addItem(name, name)
+            selected = previous if previous in common else "Head"
+            if selected not in common:
+                matches = [name for name in all_points if name.casefold() == "head"]
+                selected = matches[0] if len(matches) == 1 else ""
+            self.behavior_primary_point.setCurrentIndex(self.behavior_primary_point.findData(selected))
 
-    def _populate_behavior_frame_tabs(self, files: list[Any]) -> None:
-        while self.behavior_frame_tabs.count():
-            widget = self.behavior_frame_tabs.widget(0)
-            self.behavior_frame_tabs.removeTab(0)
-            widget.deleteLater()
-        self._behavior_dlc_files = list(files)
-        self._behavior_frame_canvases = {}
-        self._behavior_pixel_distances_by_folder = {}
-        self._behavior_pixel_to_cm_ratios_by_folder = {}
-        self._behavior_clean_mask = None
-        self._clear_behavior_outlier_tabs()
-        self.behavior_mode_tabs.setCurrentIndex(0)
-        if not files:
-            self.behavior_preview_status.setText("No keypoint tracking files found")
+    def _ensure_behavior_dlc_files_loaded(self):
+        if self._tracking_read is not None or self._tracking_key != self._tracking_selection():
+            raise ValueError("Waiting for tracking data. Check the selected recording.")
+        if not self._behavior_dlc_files:
+            raise ValueError(self.tracking_source.text())
+        return self._behavior_dlc_files
+
+    def _update_tracking_scale(self):
+        if self.behavior_mode_tabs.currentWidget() is not self.behavior_outlier_tabs:
             return
-
-        frame_errors: list[str] = []
-        for item in files:
-            canvas = BehaviorFrameCanvas(item.folder_name, self._on_behavior_calibration_line_changed)
-            self._behavior_frame_canvases[item.folder_name] = canvas
-            if item.video_path is None:
-                canvas.show_message("No video found beside tracking file")
-            else:
-                try:
-                    frame = load_representative_frame(item.video_path)
-                    canvas.show_frame(frame, title=f"{item.folder_name}: {item.video_path.name}")
-                except Exception as exc:
-                    frame_errors.append(f"{item.folder_name}: {exc}")
-                    canvas.show_message(f"Could not load first frame:\n{exc}")
-            self.behavior_frame_tabs.addTab(canvas, item.folder_name)
-        self._on_behavior_calibration_line_changed()
-        if frame_errors:
-            self._append_warning_log("Behavior frame preview warnings:\n" + "\n".join(f"- {item}" for item in frame_errors) + "\n")
-
-    def _ensure_behavior_dlc_files_loaded(self) -> list[Any]:
-        if self._behavior_dlc_files:
-            return self._behavior_dlc_files
-        settings, basepath, basename, local_output = self._behavior_paths()
-        files = discover_dlc_files(
-            basepath, output_dir=local_output, basename=basename,
-            video_only=settings.behavior.camera_sync_selection == "video",
-        )
-        self._populate_behavior_frame_tabs(files)
-        return files
-
-    def _on_behavior_calibration_line_changed(self) -> None:
-        distances: dict[str, float] = {}
-        for folder, canvas in getattr(self, "_behavior_frame_canvases", {}).items():
-            if canvas.pixel_distance is not None and canvas.pixel_distance > 0:
-                distances[folder] = float(canvas.pixel_distance)
-        self._behavior_pixel_distances_by_folder = distances
-        self._behavior_pixel_to_cm_ratios_by_folder = {
-            folder: ratio
-            for folder, ratio in self._behavior_pixel_to_cm_ratios_by_folder.items()
-            if folder in distances
-        }
-        if len(distances) == 1:
-            self.behavior_pixel_distance.setValue(next(iter(distances.values())))
-        elif not distances:
-            self.behavior_pixel_distance.setValue(0.0)
-        total = len(getattr(self, "_behavior_dlc_files", []))
-        self.behavior_preview_status.setText(
-            f"Calibration lines: {len(distances)}/{total}. "
-            "Click two endpoints in each epoch tab, then run calibration."
-        )
-        self._schedule_refresh()
-
-    def _invalidate_behavior_calibration(self) -> None:
-        if self._refresh_suspended:
+        canvas = self.behavior_outlier_tabs.currentWidget()
+        if not isinstance(canvas, BehaviorTrackCanvas) or canvas.table is None:
             return
-        if self._behavior_pixel_to_cm_ratios_by_folder:
-            self._behavior_pixel_to_cm_ratios_by_folder = {}
-            self.behavior_preview_status.setText("Known distance changed. Run calibration again.")
+        ratio = canvas.pixels_per_cm
+        self.tracking_scale.setText(f"{ratio:.5g} px/cm" if ratio else "Not calibrated")
+        canvas.show_source(self.behavior_primary_point.currentData(), self.behavior_likelihood.value(),
+                           self.behavior_gap_sec.value(), self.behavior_fallback_fps.value())
+
+    def _on_scale_changed(self):
+        canvas = self.behavior_outlier_tabs.currentWidget()
+        self._known_distance_cm = canvas.distance_cm
+        self._pixel_distance = canvas.pixel_distance
+        self._update_tracking_scale()
         self._schedule_refresh()
-
-    def _reset_behavior_calibration_viewer(self) -> None:
-        widget = self.behavior_frame_tabs.currentWidget()
-        if isinstance(widget, BehaviorFrameCanvas):
-            self._behavior_pixel_distances_by_folder.pop(widget.epoch_name, None)
-            self._behavior_pixel_to_cm_ratios_by_folder.pop(widget.epoch_name, None)
-            widget.reset_line()
-        self._on_behavior_calibration_line_changed()
-
-    def _run_behavior_calibration(self) -> None:
-        try:
-            files = self._ensure_behavior_dlc_files_loaded()
-            if not files:
-                raise FileNotFoundError("No keypoint tracking files found.")
-            current = self.behavior_frame_tabs.currentWidget()
-            if not isinstance(current, BehaviorFrameCanvas):
-                raise ValueError("Select a calibration epoch tab first.")
-            folder = current.epoch_name
-            if current.pixel_distance is None or current.pixel_distance <= 0:
-                raise ValueError("Click two calibration endpoints in the current epoch tab first.")
-            known_cm = float(self.behavior_distance_cm.value())
-            if known_cm <= 0:
-                raise ValueError("known distance cm must be positive.")
-            self._behavior_pixel_distances_by_folder[folder] = float(current.pixel_distance)
-            self._behavior_pixel_to_cm_ratios_by_folder[folder] = float(current.pixel_distance) / known_cm
-            ratios = self._behavior_pixel_to_cm_ratios_by_folder
-            self.behavior_pixel_distance.setValue(float(current.pixel_distance))
-            missing = [item.folder_name for item in files if item.folder_name not in ratios]
-            lines = [f"Behavior calibration updated: {folder}: {ratios[folder]:.6g} pixel/cm"]
-            if missing:
-                lines.append("Remaining epochs: " + ", ".join(missing))
-            else:
-                lines.append("All epochs calibrated.")
-            text = "\n".join(lines)
-            self.behavior_preview_status.setText(text)
-            self._append_log(text + "\n")
-            self._refresh_preview()
-        except Exception as exc:
-            QMessageBox.critical(self, "Behavior calibration failed", str(exc))
 
     def _require_behavior_calibration(self) -> dict[str, float]:
         files = self._ensure_behavior_dlc_files_loaded()
-        if not files:
-            raise FileNotFoundError("No keypoint tracking files found.")
-        if not self._behavior_pixel_to_cm_ratios_by_folder:
-            raise ValueError("Click two calibration endpoints and press Run calibration before this step.")
-        missing = [
-            item.folder_name
-            for item in files
-            if item.folder_name not in self._behavior_pixel_to_cm_ratios_by_folder
-        ]
-        if missing:
-            raise ValueError("Calibration is missing for DLC epoch(s): " + ", ".join(missing))
-        return dict(self._behavior_pixel_to_cm_ratios_by_folder)
+        ratios = {}
+        for i, item in enumerate(files):
+            canvas = self.behavior_outlier_tabs.widget(i)
+            if not isinstance(canvas, BehaviorTrackCanvas) or canvas.table is None:
+                raise ValueError("Reload source tracking before setting the scale.")
+            if canvas._draft is not None or canvas.pixels_per_cm is None:
+                self.behavior_mode_tabs.setCurrentWidget(self.behavior_outlier_tabs)
+                self.behavior_outlier_tabs.setCurrentIndex(i)
+                if canvas._draft is not None:
+                    raise ValueError(f"Apply or cancel the scale measurement for {item.folder_name}.")
+                raise ValueError(f"Use Set scale in Tracking to measure a known distance for {item.folder_name}.")
+            ratios[item.folder_name] = canvas.pixels_per_cm
+        return ratios
 
     def _require_behavior_primary_point(self) -> str:
         point = str(self.behavior_primary_point.currentData() or "").strip()
@@ -8010,202 +8409,144 @@ class MainWindow(QMainWindow):
             raise ValueError("Select a tracking point before running behavior processing.")
         return point
 
-    def _set_behavior_clean_mask(self, mask: np.ndarray | None) -> None:
-        self._behavior_clean_mask = None if mask is None else np.asarray(mask, dtype=bool).reshape(-1)
-
-    def _reset_behavior_keep_ranges(self) -> None:
-        if getattr(self, "_behavior_outlier_processed_preview", False):
-            self._behavior_clean_mask = None
-            self._load_behavior_outlier_preview(show_errors=False)
-            self._append_log("Reset outlier cleanup preview to raw track.\n")
-            return
-        widget = self.behavior_outlier_tabs.currentWidget()
-        if isinstance(widget, BehaviorTrackCanvas):
-            widget.reset_keep_ranges()
-
-    def _update_behavior_clean_mask_from_outlier_tabs(self) -> None:
-        if not self._behavior_outlier_canvases:
-            self._behavior_clean_mask = None
-            return
-        nonempty = [
-            indices
-            for _canvas, indices in self._behavior_outlier_canvases.values()
-            if indices.size
-        ]
-        if not nonempty:
-            self._behavior_clean_mask = None
-            return
-        max_index = max(
-            int(indices.max())
-            for indices in nonempty
-        )
-        mask = np.ones(max_index + 1, dtype=bool)
-        any_rejected = False
-        for canvas, indices in self._behavior_outlier_canvases.values():
-            if indices.size != canvas.good_mask.size:
-                continue
-            mask[indices] = canvas.good_mask
-            any_rejected = any_rejected or bool(np.any(~canvas.good_mask))
-        self._behavior_clean_mask = mask if any_rejected else None
-
     def _on_behavior_mode_tab_changed(self, index: int) -> None:
-        if index == 1:
-            self._load_behavior_outlier_preview(show_errors=False)
+        if self.behavior_mode_tabs.widget(index) in (self.behavior_views.imu, self.behavior_views.sync):
+            if not self.basepath.text().strip():
+                self.behavior_views.reset()
+                return
+            try:
+                _, base, name, output = self._behavior_paths()
+                self.behavior_views.open(base, output, name)
+            except (OSError, ValueError) as exc:
+                self.behavior_views.reset(str(exc))
 
-    def _on_behavior_primary_point_changed(self, *_args: Any) -> None:
-        if self._refresh_suspended or not hasattr(self, "behavior_mode_tabs"):
-            return
-        self._behavior_clean_mask = None
-        if self.behavior_mode_tabs.currentIndex() != 1:
-            return
-        if not str(self.behavior_primary_point.currentData() or "").strip():
-            self._clear_behavior_outlier_tabs("Select a tracking point to load the behavior track.")
-            return
-        if not self._behavior_dlc_files:
-            return
-        calibrated = {
-            item.folder_name
-            for item in self._behavior_dlc_files
-            if item.folder_name in self._behavior_pixel_to_cm_ratios_by_folder
-        }
-        if len(calibrated) != len(self._behavior_dlc_files):
-            return
-        self._load_behavior_outlier_preview(show_errors=False)
-
-    def _load_behavior_outlier_preview(self, *, show_errors: bool) -> bool:
-        try:
-            settings, basepath, basename, local_output = self._behavior_paths()
-            b = settings.behavior
-            ratios = self._require_behavior_calibration()
-            primary_point = self._require_behavior_primary_point()
-            preview = process_dlc_behavior(
-                basepath=basepath,
-                output_dir=local_output,
-                basename=basename,
-                primary_coords=b.primary_coords,
-                primary_point=primary_point,
-                likelihood=b.likelihood,
-                pulses_delta_range=b.pulses_delta_range,
-                calibration_distance_cm=b.calibration_distance_cm,
-                pixel_to_cm_ratios_by_folder=ratios,
-                interpolate_gap_sec=0.0,
-                fallback_video_fps=b.fallback_video_fps,
-                camera_sync_selection=b.camera_sync_selection,
-                overwrite=True,
-                save_mat=False,
-            )
-            self._populate_behavior_track_tabs_from_result(preview, processed=False)
-            self.behavior_mode_tabs.setCurrentIndex(1)
-            self._append_log(f"Loaded behavior 2D track map: {primary_point}\n")
-            return True
-        except Exception as exc:
-            if show_errors:
-                QMessageBox.critical(self, "Behavior outlier cleanup failed", str(exc))
-            else:
-                self._clear_behavior_outlier_tabs(str(exc))
-            return False
-
-    def _run_behavior_outlier_cleanup(self) -> None:
-        try:
-            if self._behavior_outlier_canvases:
-                self._update_behavior_clean_mask_from_outlier_tabs()
-            clean_mask = None if self._behavior_clean_mask is None else self._behavior_clean_mask.copy()
-            settings, basepath, basename, local_output = self._behavior_paths()
-            b = settings.behavior
-            ratios = self._require_behavior_calibration()
-            primary_point = self._require_behavior_primary_point()
-            result = process_dlc_behavior(
-                basepath=basepath,
-                output_dir=local_output,
-                basename=basename,
-                primary_coords=b.primary_coords,
-                primary_point=primary_point,
-                likelihood=b.likelihood,
-                pulses_delta_range=b.pulses_delta_range,
-                calibration_distance_cm=b.calibration_distance_cm,
-                pixel_to_cm_ratios_by_folder=ratios,
-                interpolate_gap_sec=b.interpolate_gap_sec,
-                clean_mask=clean_mask,
-                fallback_video_fps=b.fallback_video_fps,
-                camera_sync_selection=b.camera_sync_selection,
-                overwrite=True,
-                save_mat=False,
-            )
-            self._behavior_clean_mask = clean_mask
-            self._populate_behavior_track_tabs_from_result(result, processed=True)
-            self.behavior_mode_tabs.setCurrentIndex(1)
-            rejected_frames = int(np.sum(~clean_mask)) if clean_mask is not None else 0
-            total_frames = int(clean_mask.size) if clean_mask is not None else 0
-            mask_text = (
-                f"applied, rejected frames={rejected_frames}/{total_frames}"
-                if clean_mask is not None
-                else "not applied"
-            )
-            note_items = result.behavior.get("notes", [])
-            if isinstance(note_items, np.ndarray):
-                note_lines = [str(item) for item in note_items.reshape(-1).tolist()]
-            elif isinstance(note_items, (list, tuple)):
-                note_lines = [str(item) for item in note_items]
-            else:
-                note_lines = [str(note_items)] if note_items else []
-            interpolation_note = next(
-                (item for item in reversed(note_lines) if item.startswith("interpolated_short_gaps:")),
-                "",
-            )
-            self._append_log(
-                f"Applied outlier cleanup & interpolation: {primary_point}, mask={mask_text}, "
-                f"interpolate gaps <= {b.interpolate_gap_sec:g} sec"
-                + (f", {interpolation_note}\n" if interpolation_note else "\n")
-            )
-        except Exception as exc:
-            QMessageBox.critical(self, "Behavior outlier cleanup failed", str(exc))
+    def _excluded_tracking_frames(self, point, threshold):
+        files = self._ensure_behavior_dlc_files_loaded()
+        tabs = self.behavior_outlier_tabs
+        if tabs.count() != len(files):
+            raise ValueError("Tracking selection changed. Reload the original tracking.")
+        excluded = {}
+        for index, item in enumerate(files):
+            canvas = tabs.widget(index)
+            if canvas.table is None or tabs.tabText(index) != item.folder_name:
+                raise ValueError("Tracking editor does not match the selected recording.")
+            try:
+                ids = canvas.excluded_frames(point, threshold)
+            except ValueError as exc:
+                self.behavior_mode_tabs.setCurrentWidget(self.behavior_outlier_tabs)
+                tabs.setCurrentIndex(index)
+                raise ValueError(f"{item.folder_name}: {exc}") from exc
+            if ids.size:
+                excluded[item.folder_name] = ids
+        return excluded
 
     def _run_behavior_export(self) -> None:
         try:
             settings, basepath, basename, local_output = self._behavior_paths()
             b = settings.behavior
-            output_path = basepath / f"{basename}.animal.behavior.mat"
-            if output_path.exists() and not b.overwrite:
-                raise FileExistsError(f"Behavior output already exists. Enable overwrite to replace it:\n{output_path}")
-            ratios = self._require_behavior_calibration()
-            primary_point = self._require_behavior_primary_point()
-
-            batch_path = Path(b.dlc_batch_path).expanduser() if b.dlc_batch_path.strip() else None
-            if batch_path is not None and batch_path.exists():
-                self._append_log(f"Running DLC batch/script: {batch_path}\n")
-                subprocess.run([str(batch_path)], cwd=str(basepath), check=True)
-
-            result = process_dlc_behavior(
-                basepath=basepath,
-                output_dir=local_output,
-                basename=basename,
-                primary_coords=b.primary_coords,
-                primary_point=primary_point,
-                likelihood=b.likelihood,
-                pulses_delta_range=b.pulses_delta_range,
-                calibration_distance_cm=b.calibration_distance_cm,
-                pixel_to_cm_ratios_by_folder=ratios,
-                interpolate_gap_sec=b.interpolate_gap_sec,
-                clean_mask=self._behavior_clean_mask,
-                fallback_video_fps=b.fallback_video_fps,
-                camera_sync_selection=b.camera_sync_selection,
-                overwrite=True,
-                save_mat=True,
-                export_dir=basepath,
-            )
-            lines = [
-                "Behavior export finished",
-                f"Output: {result.output_path}",
-                f"Tracking files: {len(result.dlc_files)}",
-                f"pixel_to_cm_ratio: {result.pixel_to_cm_ratio}",
-                f"outlier mask: {'applied' if self._behavior_clean_mask is not None else 'not applied'}",
-            ]
-            text = "\n".join(lines)
-            self.behavior_dlc_summary.setPlainText(text)
-            self._append_log(text + "\n")
-            self._refresh_preview()
+            if not (b.tracking or b.imu):
+                raise ValueError(f"Select Tracking or {IMU_LABEL}.")
+            if local_output.resolve() == basepath.resolve():
+                raise ValueError("Select the original recording as Basepath and a separate Local work folder.")
         except Exception as exc:
-            QMessageBox.critical(self, "Behavior export failed", str(exc))
+            QMessageBox.warning(self, "Behavior", str(exc))
+            return
+
+        if b.overwrite and not self._confirm_local_overwrite(
+            local_output, [label for enabled, label in ((b.tracking, "Tracking"), (b.imu, IMU_LABEL)) if enabled],
+        ):
+            return
+        try:
+            changes = OutputChanges.capture(local_output, basename, "Behavior", basepath)
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, "Local behavior results", str(exc))
+            return
+        self.run_detail_tabs.setCurrentWidget(self.execution_progress_page)
+        self.run_behavior.setEnabled(False)
+        self._reset_behavior_progress()
+        self.behavior_summary.setText("Processing selected steps…")
+        self._append_log(f"Behavior destination: {local_output}\n")
+        result = None
+        imu_path = None
+        errors = []
+        try:
+            saved = (_find_existing_mat(basepath, basename, local_output, ".animal.behavior.mat")
+                     if b.tracking and not b.overwrite else None)
+            tracking = b.tracking and (saved is None or bool(self._behavior_dlc_files))
+            needs_clock = tracking and b.camera_sync_selection != "video"
+            clock_ok = True
+            if b.tracking and not tracking:
+                self._behavior_stage("Tracking", "Existing file retained", str(saved))
+            elif tracking:
+                self._behavior_stage("Tracking", "Waiting")
+            if b.imu:
+                self._behavior_stage("IMU", "Waiting")
+            if needs_clock or b.imu:
+                self._behavior_stage("Timeline", "Checking")
+                try:
+                    timeline = self._behavior_job("Preparing recording boundaries…", lambda:
+                        self._behavior_timeline(settings, basepath, basename, local_output))
+                    self._behavior_stage("Timeline", "Ready" if timeline else "Single recording", str(timeline or ""))
+                except Exception as exc:
+                    clock_ok = False
+                    self._behavior_stage("Timeline", "Failed", str(exc))
+                    errors.append(f"Timeline: {exc}")
+            if tracking and needs_clock and not clock_ok:
+                self._behavior_stage("Tracking", "No timeline")
+            elif tracking:
+                try:
+                    result = self._run_tracking(basepath, local_output, basename, b)
+                    self._behavior_stage("Tracking", "Saved")
+                    for note in (*result.warnings, *result.behavior.get("notes", ())):
+                        self._append_log(f"Tracking · {note}\n")
+                except Exception as exc:
+                    self._behavior_stage("Tracking", "Needs review", str(exc))
+                    errors.append(f"Tracking: {exc}")
+
+            if b.imu and not clock_ok:
+                self._behavior_stage("IMU", "No timeline")
+            elif b.imu:
+                self._behavior_stage("IMU", "Processing")
+                try:
+                    imu_path, notes = self._behavior_job(f"Processing {IMU_LABEL}…", lambda: export_imu(
+                        basepath, local_output, basename, export_dir=local_output,
+                        overwrite=b.overwrite, fusion=b.fusion,
+                    ))
+                    self._behavior_stage("IMU", "Complete", str(imu_path))
+                    for note in notes:
+                        self._append_log(f"{IMU_LABEL} · {note}\n")
+                except Exception as exc:
+                    self._behavior_stage("IMU", "Failed", str(exc))
+                    errors.append(f"{IMU_LABEL}: {exc}")
+
+            saved_local = {
+                path.name for path in (result.output_path if result is not None else None, imu_path)
+                if path is not None and path.parent.resolve() == local_output.resolve()
+            }
+            changes.save(completed=saved_local)
+            if result is not None:
+                # Publish the processed track in place of the editable video preview.
+                with QSignalBlocker(self.behavior_overwrite):
+                    self.behavior_overwrite.setChecked(False)
+                self._tracking_key = self._tracking_selection()
+                self._display_saved_behavior(result, local_output)
+                self.behavior_mode_tabs.setCurrentWidget(self.behavior_outlier_tabs)
+            if result is not None or imu_path is not None:
+                self.behavior_views.reset()
+                if imu_path is not None and result is None:
+                    self.behavior_mode_tabs.setCurrentWidget(self.behavior_views.imu)
+                if self.behavior_views.request is None:
+                    self.behavior_views.open(basepath, local_output, basename)
+        except Exception as exc:
+            errors.append(f"Could not refresh saved results: {exc}")
+        finally:
+            self.run_behavior.setEnabled(True)
+        if errors:
+            self.behavior_summary.setText("\n".join(errors))
+            self._append_warning_log("\n".join(errors) + "\n")
+        else:
+            self.behavior_summary.setToolTip(str(local_output))
+            self.behavior_summary.setText(f"Finished · {basename}")
 
     def _load_config(self) -> None:
         path = self._select_open_file(
@@ -8280,10 +8621,6 @@ class MainWindow(QMainWindow):
         path, config = SORTER_DEFAULTS.get(sorter, ("", ""))
         self.sorter_path.setText(path)
         self.sorter_config_path.setText(config)
-        if sorter == "disabled":
-            self.run_sorter.setChecked(False)
-        elif not self.run_sorter.isChecked():
-            self.run_sorter.setChecked(True)
         self._update_sorter_enabled()
         self._schedule_refresh()
 
@@ -8325,9 +8662,8 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "Open config", f"Open this file manually:\n{path}")
 
     def _update_sorter_enabled(self) -> None:
-        enabled = self.run_sorter.isChecked()
+        enabled = self.sorter.currentText() != "disabled"
         for widget in [
-            self.sorter,
             self.sorter_partition_mode,
             self.sorter_path,
             self.sorter_config_path,
@@ -8394,25 +8730,26 @@ class MainWindow(QMainWindow):
             matlab_path="",
             preprocess_worker_count=normalize_worker_count(self.preprocess_worker_count.value()),
             sorter_worker_count=normalize_worker_count(self.sorter_worker_count.value()),
-            overwrite=self.pre_overwrite.isChecked(),
+            overwrite=self.overwrite_local.isChecked(),
         )
+        camera = self._camera_selection()
         behavior = BehaviorGuiSettings(
             enabled=self.behavior_enabled.isChecked(),
+            tracking=self.behavior_tracking.isChecked(),
+            imu=self.behavior_imu.isChecked(),
+            fusion=self.behavior_imu.isChecked() and self.behavior_fusion.isChecked(),
+            lab_camera=bool(self.camera_setup.currentData()),
             primary_coords=self.behavior_primary_coords.value(),
             primary_point=str(self.behavior_primary_point.currentData() or ""),
             likelihood=self.behavior_likelihood.value(),
             pulses_delta_range=self.behavior_ttl_tolerance.value(),
-            calibration_distance_cm=self.behavior_distance_cm.value(),
-            calibration_pixel_distance=self.behavior_pixel_distance.value(),
+            calibration_distance_cm=self._known_distance_cm,
+            calibration_pixel_distance=self._pixel_distance,
             interpolate_gap_sec=self.behavior_gap_sec.value(),
             fallback_video_fps=self.behavior_fallback_fps.value(),
-            camera_sync_selection=str(self.behavior_camera_sync.currentData() or "auto"),
-            camera_adc_channel=(
-                int(str(self.behavior_camera_sync.currentData()).split(":")[1])
-                if str(self.behavior_camera_sync.currentData()).startswith("adc:") else 0
-            ),
+            camera_sync_selection=camera,
+            camera_adc_channel=int(camera.split(":")[1]) if camera.startswith("adc:") else 0,
             clean_tracker_jumps=self.behavior_clean_jumps.isChecked(),
-            dlc_batch_path=self.behavior_dlc_batch_path.text().strip(),
             overwrite=self.behavior_overwrite.isChecked(),
         )
         postprocess = PostprocessGuiSettings(
@@ -8437,7 +8774,7 @@ class MainWindow(QMainWindow):
             skip_pc_metrics=self.skip_pc_metrics.isChecked(),
             noise_label_only=self.noise_label_only.isChecked(),
             noise_thresholds=noise_thresholds,
-            overwrite=self.post_overwrite.isChecked(),
+            overwrite=self.overwrite_local.isChecked(),
             worker_count=normalize_worker_count(self.post_worker_count.value()),
         )
         basepath_text = self.basepath.text().strip()
@@ -8487,7 +8824,7 @@ class MainWindow(QMainWindow):
                 _, settings.existing_session_dir, settings.source_basepath = self._preview_session_paths
             else:
                 resolve_existing_session_settings(settings)
-        if not resolve_recording:
+        if not resolve_recording or self._behavior_active():
             return settings
         preview_ready = self._preview_session_paths is not None
         viewer = self._primary_recording_viewer if preview_ready else self._viewer_for_settings(settings)
@@ -8534,6 +8871,7 @@ class MainWindow(QMainWindow):
         resume_output: Path | None = None,
         explicit_output: bool = False,
     ) -> None:
+        self._reset_behavior_discovery_state()
         self._move_storage_override = None
         self._move_source_snapshot = None
         self._move_original_settings = None
@@ -8626,7 +8964,9 @@ class MainWindow(QMainWindow):
             self._last_chanmap_preview_key = None
             self._saved_probe_assignments = list(p.probe_assignments)
             self.sorter.setCurrentText(p.sorter or "disabled")
-            self.run_sorter.setChecked(p.run_sorter and (p.sorter or "disabled") != "disabled")
+            # Loading a settings file must never queue an expensive operation.
+            for step in (self.run_session, self.run_pre, self.run_sorter, self.run_post, self.run_lfp, self.run_analysis):
+                step.setChecked(False)
             partition_index = self.sorter_partition_mode.findData(getattr(p, "sorter_partition_mode", "all"))
             self.sorter_partition_mode.setCurrentIndex(partition_index if partition_index >= 0 else 0)
             default_sorter_path, default_sorter_config = self._current_sorter_defaults()
@@ -8635,13 +8975,15 @@ class MainWindow(QMainWindow):
             self.matlab_path.setText("")
             self.preprocess_worker_count.setValue(normalize_worker_count(p.preprocess_worker_count))
             self.sorter_worker_count.setValue(normalize_worker_count(p.sorter_worker_count))
-            self.pre_overwrite.setChecked(p.overwrite)
+            self.overwrite_local.setChecked(False)
             self._update_sorter_enabled()
             b = settings.behavior
             self.behavior_enabled.setChecked(b.enabled)
+            self.behavior_tracking.setChecked(b.tracking)
+            self.behavior_imu.setChecked(b.imu)
+            self.behavior_fusion.setChecked(b.fusion)
             self.behavior_overwrite.setChecked(b.overwrite)
             self.behavior_clean_jumps.setChecked(b.clean_tracker_jumps)
-            self.behavior_dlc_batch_path.setText(b.dlc_batch_path)
             if b.primary_point:
                 idx = self.behavior_primary_point.findData(b.primary_point)
                 if idx < 0:
@@ -8654,9 +8996,11 @@ class MainWindow(QMainWindow):
             self.behavior_likelihood.setValue(b.likelihood)
             self.behavior_ttl_tolerance.setValue(b.pulses_delta_range)
             self.behavior_fallback_fps.setValue(b.fallback_video_fps)
-            self._set_behavior_sync_selection(b.camera_sync_selection)
-            self.behavior_distance_cm.setValue(b.calibration_distance_cm)
-            self.behavior_pixel_distance.setValue(b.calibration_pixel_distance)
+            self._infer_neural_time = b.camera_sync_selection == "auto"
+            self.camera_setup.setCurrentIndex(1 if b.lab_camera is True and settings.basepath else 0)
+            self._reset_camera_input(b.camera_sync_selection)
+            self._known_distance_cm = b.calibration_distance_cm
+            self._pixel_distance = b.calibration_pixel_distance
             self.behavior_gap_sec.setValue(b.interpolate_gap_sec)
             pp = settings.postprocess
             self.sorting_phy_folder.setText(pp.sorting_phy_folder)
@@ -8682,7 +9026,6 @@ class MainWindow(QMainWindow):
             for key, field in self.noise_threshold_fields.items():
                 value = pp.noise_thresholds.get(key)
                 field.setText("" if value is None else str(value))
-            self.post_overwrite.setChecked(pp.overwrite)
             self.post_worker_count.setValue(normalize_worker_count(pp.worker_count))
             execution = settings.execution
             backend_index = self.execution_backend.findData(execution.requested_backend)
@@ -8788,7 +9131,10 @@ class MainWindow(QMainWindow):
             )
             if matches_confirmation:
                 MainWindow._check_acquisition_stamps(confirmed[7])
-            if markers.get(source, False) and not settings.multi_day_enabled:
+            if markers.get(source, False) and prepared[2] and not settings.existing_session_dir:
+                raise ValueError(prepared[2])
+            if (markers.get(source, False) and not settings.multi_day_enabled
+                    and prepared[1] is not None and not prepared[1].np2_ports):
                 np_recordings = getattr(prepared[1], "np_recordings", None)
                 if np_recordings is None:
                     np_recordings = session_recordings(discover_subsessions(
@@ -8810,7 +9156,7 @@ class MainWindow(QMainWindow):
 
     def _preview_request(self):
         workflow = ("behavior" if self._behavior_active() else
-                    "lfp" if self.tabs.currentWidget() is self.lfp_analysis_page else
+                    "lfp" if self._lfp_analysis_active() else
                     "postprocess" if self._postprocess_active() else "preprocess")
         viewer = self._primary_recording_viewer
         previous_key = self._recording_preview_key if viewer is not None and not viewer._source_invalid else None
@@ -8909,9 +9255,13 @@ class MainWindow(QMainWindow):
                         self._remember_confirmed_basepath(settings.basepath)
                     else:
                         self._remember_basepath_confirmation = None
-            self.lfp_analysis.sync_destination(settings)
             if behavior_active:
+                self._auto_load_tracking(settings)
+                if (self._remember_basepath_confirmation is not None
+                        and self._remember_basepath_confirmation == self._confirmed_input):
+                    self._remember_confirmed_basepath(settings.basepath)
                 return
+            self.lfp_analysis.sync_destination(settings)
             viewer = self._primary_recording_viewer
             if viewer is not None and not self._postprocess_active() and viewer.recording.normalized_chanmap is not None:
                 # The visible viewer owns the verified probe layout. The unused
@@ -9018,16 +9368,107 @@ class MainWindow(QMainWindow):
                         return True
         return False
 
+    def _reset_storage_progress(self) -> None:
+        self.storage_progress.setValue(0)
+        self.storage_progress.setFormat("Copy progress")
+        self.storage_progress.setToolTip("Progress of the copy to storage")
+
+    def _show_storage_progress(self, stage: str, copied: int, total: int) -> None:
+        # The last write may still be followed by verification and cleanup.
+        percent = min(99, copied * 100 // total) if total else 0
+        self.storage_progress.setValue(percent)
+        self.storage_progress.setFormat(f"{stage} · %p%" if total and copied < total else stage)
+        self.storage_progress.setToolTip(f"{stage} · {copied:,} / {total:,} bytes copied" if total else stage)
+
+    def _review_storage_copy(self, rows, recent, source, destination, clean):
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Copy to storage")
+        dialog.resize(820, 430)
+        layout = QVBoxLayout(dialog)
+        title = QLabel("Latest analysis results" if recent else "Choose local results to copy")
+        title.setObjectName("sectionTitle")
+        layout.addWidget(title)
+        for label, path in (("Local", source), ("Storage", destination)):
+            line = QLabel(f"{label} · {path}")
+            line.setTextFormat(Qt.TextFormat.PlainText)
+            line.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            line.setWordWrap(True)
+            layout.addWidget(line)
+        layout.addWidget(self._hint_label(
+            "Only checked files will be copied. Existing recordings and unselected files stay in place."
+            if recent else
+            "Automatic selection is off. Choose only the results you want to publish."
+        ))
+        table = QTableWidget(len(rows), 4)
+        table.setHorizontalHeaderLabels(["Copy", "Action", "Local result", "Size / reason"])
+        table.verticalHeader().hide()
+        table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.Interactive)
+        table.setColumnWidth(3, 230)
+        for index, row in enumerate(rows):
+            check = QTableWidgetItem()
+            if row.eligible:
+                check.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsUserCheckable)
+                check.setCheckState(Qt.CheckState.Checked if recent else Qt.CheckState.Unchecked)
+            else:
+                check.setFlags(Qt.ItemFlag.NoItemFlags)
+            table.setItem(index, 0, check)
+            values = (row.action, str(row.source.relative_to(source)), row.note or f"{row.size:,} bytes")
+            for col, value in enumerate(values, 1):
+                cell = QTableWidgetItem(value)
+                cell.setToolTip(value)
+                if col == 1 and row.action in {"Replace", "Protected"}:
+                    cell.setForeground(QColor("#ffc46b"))
+                table.setItem(index, col, cell)
+        layout.addWidget(table, 1)
+        summary = self._hint_label("")
+        layout.addWidget(summary)
+        if clean:
+            layout.addWidget(self._hint_label(
+                "Local cleanup was requested. A partial selection cannot delete the session."
+            ))
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
+        copy = buttons.addButton("Copy selected", QDialogButtonBox.ButtonRole.AcceptRole)
+        copy.setAutoDefault(False)
+        buttons.button(QDialogButtonBox.StandardButton.Cancel).setDefault(True)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+
+        def selection():
+            return tuple(row for i, row in enumerate(rows)
+                         if row.eligible and table.item(i, 0).checkState() == Qt.CheckState.Checked)
+
+        def update():
+            chosen = selection()
+            replacements = sum(row.action == "Replace" for row in chosen)
+            summary.setText(
+                f"{len(chosen)} selected · {sum(r.size for r in chosen):,} bytes · "
+                f"{replacements} existing storage result(s) will be replaced."
+            )
+            copy.setEnabled(bool(chosen))
+
+        table.itemChanged.connect(update)
+        update()
+        chosen = selection() if dialog.exec() == QDialog.DialogCode.Accepted else ()
+        dialog.deleteLater()
+        return chosen
+
     def _move_outputs_to_storage(self) -> None:
+        if self.lfp_analysis.process is not None or not self.run_behavior.isEnabled():
+            QMessageBox.warning(self, "Analysis active", "Wait for analysis to finish before copying outputs.")
+            return
         if self._process is not None and self._process.state() != QProcess.ProcessState.NotRunning:
             QMessageBox.warning(self, "Run active", "Cannot move outputs while a pipeline job is running.")
             return
+        self._reset_storage_progress()
         try:
             settings = self._move_original_settings or self._collect_settings()
             destination = self._move_storage_override or _default_output_storage_dir(settings)
             source_dir = self._move_source_snapshot[0] if self._move_source_snapshot else None
             source_basename = self._move_source_snapshot[1] if self._move_source_snapshot else None
-            inventory_text = "Inventory will be resolved during staged transfer."
             preview_root = source_dir or settings.local_output_dir
             approved_run = self._check_run_action(preview_root)
             if approved_run is None:
@@ -9036,80 +9477,64 @@ class MainWindow(QMainWindow):
             if (preview_root is not None and self.move_clean_local.isChecked()
                     and self._viewer_blocks_output_changes(Path(preview_root))):
                 return
-            if preview_root is not None and Path(preview_root).is_dir():
-                destination_path = Path(destination).expanduser().resolve() if destination else None
-                session_xml_name = f"{preview_basename}.xml"
-                destination_has_xml = bool(
-                    destination_path
-                    and (
-                        (destination_path / session_xml_name).exists()
-                        or (destination_path / session_xml_name).is_symlink()
-                    )
-                )
-                selected: list[Path] = []
-                retained: list[Path] = []
-                for item in Path(preview_root).iterdir():
-                    keep_local = (
-                        item.name == ".preprocess-output-backups"
-                        or item.name == "@eaDir"
-                        or item.name == ".preprocess-output-contract.json"
-                        or item.suffix.lower() == ".rhd"
-                        or (
-                            item.suffix.lower() == ".xml"
-                            and (item.name != session_xml_name or destination_has_xml)
-                        )
-                        or (
-                            item.name == f"{preview_basename}.dat"
-                            and not self.move_dat_to_basepath.isChecked()
-                        )
-                    )
-                    (retained if keep_local else selected).append(item)
-                if (destination_path is not None and self.move_overwrite.isChecked()
-                        and self._viewer_blocks_output_changes(*(destination_path / item.name for item in selected))):
-                    return
-                total_bytes = sum(
-                    p.stat().st_size if p.is_file() else sum(q.stat().st_size for q in p.rglob("*") if q.is_file())
-                    for p in selected
-                )
-                inventory_text = (
-                    f"Inventory: copy {len(selected)} item(s), {total_bytes:,} bytes; "
-                    f"excluded or separately checked: {len(retained)} item(s); "
-                    f"delete local source: {'yes' if self.move_clean_local.isChecked() else 'no'}."
-                )
-            message = (
-                "Copy local output files to storage?\n\n"
-                f"Storage destination: {destination or '-'}\n"
-                f"Local output: {source_dir or settings.local_output_dir or '-'}\n"
-                f"Copy basename.dat: {'yes' if self.move_dat_to_basepath.isChecked() else 'no'}\n"
-                f"Overwrite existing files: {'yes' if self.move_overwrite.isChecked() else 'no'}\n"
-                "Delete local after verified copy: "
-                f"{'yes' if self.move_clean_local.isChecked() else 'no'}\n\n"
-                f"{inventory_text}\n\n"
-                "Overwrite applies only to recognized output files. Verified local backups are "
-                "retired after copying. With local deletion enabled, a verified regenerable "
-                "unchecked DAT will also be removed. Unknown or unverified items stop cleanup."
-            )
-            answer = QMessageBox.question(self, "Copy outputs to storage", message)
-            if answer != QMessageBox.StandardButton.Yes:
+            if preview_root is None or destination is None:
+                raise ValueError("Select the original recording and Local work before copying results.")
+            preview_root = Path(preview_root).resolve()
+            reject_links(Path(destination))
+            destination = Path(destination).resolve()
+            original = _default_output_storage_dir(settings) if settings.multi_day_enabled else settings.preprocess_source_path
+            overwrite = self.move_overwrite.isChecked()
+            include_dat = self.move_dat_to_basepath.isChecked()
+            manual = self.manual_storage_selection.isChecked()
+            clean = self.move_clean_local.isChecked()
+            reviewed = self._read_in_order_dialog("Checking local results and storage…", lambda:
+                review_copy(preview_root, destination, preview_basename, original,
+                            overwrite=overwrite, include_dat=include_dat, manual=manual))
+            if reviewed is None:
                 return
+            rows, recent = reviewed
+            if not rows:
+                QMessageBox.information(self, "Copy to storage",
+                    "No results changed in the latest analysis. Choose other results manually to review older files.")
+                return
+            selected = self._review_storage_copy(rows, recent, preview_root, destination, clean)
+            if not selected or self._viewer_blocks_output_changes(*(row.target for row in selected)):
+                return
+            replacements = [str(row.source.relative_to(preview_root)) for row in selected if row.action == "Replace"]
+            if replacements:
+                answer = QMessageBox.warning(
+                    self, "Replace storage results?",
+                    f"Replace these analysis files in {destination}?\n\n" + "\n".join(replacements)
+                    + "\n\nOriginal recordings will be preserved.",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+                    QMessageBox.StandardButton.Cancel,
+                )
+                if answer != QMessageBox.StandardButton.Yes:
+                    return
             if self._check_run_action(preview_root, expected=approved_run) is None:
                 return
 
+            self._show_storage_progress("Preparing", 0, 0)
+            self.storage_progress.repaint()
+
             def log_progress(message: str) -> None:
                 self._append_log(message + "\n")
-                # Repaint the log while copying, without accepting another user action.
+                # Repaint the bar and log without accepting another user action.
                 QApplication.processEvents(QEventLoop.ProcessEventsFlag.ExcludeUserInputEvents)
 
             result = _move_local_output_to_storage(
                 settings,
-                move_dat=self.move_dat_to_basepath.isChecked(),
-                overwrite=self.move_overwrite.isChecked(),
-                clean_after_move=self.move_clean_local.isChecked(),
+                move_dat=include_dat, overwrite=overwrite, clean_after_move=clean,
+                confirmed=selected,
                 destination_dir=self._move_storage_override,
                 source_dir=source_dir,
                 source_basename=source_basename,
                 progress_callback=log_progress,
+                transfer_progress=self._show_storage_progress,
             )
+            self.storage_progress.setValue(100)
+            self.storage_progress.setFormat("Complete · 100%" if result["moved"] else "Nothing to copy")
+            self.storage_progress.setToolTip(f"Storage destination: {result['storage_dir']}")
             lines = [
                 "Copy to storage finished",
                 f"Storage destination: {result['storage_dir']}",
@@ -9137,6 +9562,9 @@ class MainWindow(QMainWindow):
             self._settings_preview_text = text
             self._append_log(text + "\n")
         except Exception as exc:
+            self.storage_progress.setValue(0)
+            self.storage_progress.setFormat("Copy failed")
+            self.storage_progress.setToolTip(str(exc))
             self._append_log(f"Copy to storage failed: {exc}\n")
             QMessageBox.critical(self, "Copy outputs failed", str(exc))
 
@@ -9290,7 +9718,7 @@ class MainWindow(QMainWindow):
             discovered = discover_subsessions(
                 source_basepath, sort_files=True, alt_sort=None, ignore_folders=[],
                 subsession_order=settings.subsession_order, subsession_exclusions=settings.subsession_exclusions,
-                subsession_order_is_default=settings.subsession_order_is_default,
+                subsession_order_is_default=settings.subsession_order_is_default, timeline_only=True,
             )
         if not discovered:
             raise ValueError("No original recordings match the current selection for AsterSort.")
@@ -9479,8 +9907,8 @@ class MainWindow(QMainWindow):
             basepath = settings.local_output_dir
             if basepath is None or not settings.basename:
                 raise ValueError("Local output directory cannot be resolved.")
-            if not basepath.exists():
-                raise FileNotFoundError(f"Local output directory does not exist: {basepath}")
+            require_local(basepath)
+            reject_links(basepath)
             source_basepath = _resolve_cell_explorer_source_basepath(settings, basepath)
             if not VENDORED_CELLEXPLORER_ROOT.exists():
                 raise FileNotFoundError(f"Vendored CellExplorer not found: {VENDORED_CELLEXPLORER_ROOT}")
@@ -9489,9 +9917,26 @@ class MainWindow(QMainWindow):
                 raise FileNotFoundError(f"CellExplorer MATLAB wrapper not found: {wrapper_path}")
             sorting_dirs = self._resolve_cell_explorer_sorting_dirs()
             native = (sorting_dirs[0] / "native_sorting.toml").is_file()
-            if not native and not self._confirm_cell_explorer_session(sorting_dirs, basepath, source_basepath):
-                return
+            scale = None
+            if not native:
+                if not basepath.exists():
+                    raise FileNotFoundError(f"Local output directory does not exist: {basepath}")
+                if not self._confirm_cell_explorer_session(sorting_dirs, basepath, source_basepath):
+                    return
             expected_sources = self._aster_sort_source_paths(settings, source_basepath) if native else None
+            if native and not (basepath / f"{basepath.name}.session.mat").exists():
+                viewer = self._viewer_for_settings(settings)
+                if (viewer is None or not viewer.recording.np2_ports or not viewer.recording.map_path
+                        or viewer.recording.channel_mapping_issue or not self._viewer_metadata_matches(settings, viewer)):
+                    raise ValueError("Open the matching WILD-X AP preview and chanMap or prepare a local session first.")
+                self._verify_run_source(settings)
+                if [c.path.resolve() for c in viewer.recording.chunks] != expected_sources:
+                    raise ValueError("The selected recording order has changed. Reopen the signal preview.")
+                scale = self._ap_voltage_scale(expected_sources, sorting_dirs, viewer.recording.np2_ports)
+                if scale is None:
+                    return
+                require_separate_paths(basepath, source_basepath)
+                basepath.mkdir(parents=True, exist_ok=True)
             matlab_program = self._resolve_matlab_program(settings)
             from src.execution.session import acquire_manual_session_claim
 
@@ -9511,13 +9956,27 @@ class MainWindow(QMainWindow):
                 self._cell_explorer_session_claims.append((claim_dir, claim_token))
             extra = ""
             if native:
-                from ..astersort import prepare_import
+                from ..astersort import prepare_import, prepare_local_session
 
+                if scale is not None:
+                    recording = viewer.recording
+                    self._behavior_job("Checking AsterSort sources and preparing local session…", lambda:
+                        prepare_local_session(basepath, source_basepath, expected_sources, sorting_dirs,
+                                              recording.map_path, settings.preprocess.reject_channels, scale,
+                                              unconfirmed=recording.np2_unconfirmed))
+                    self._append_log(f"Prepared local session at {basepath} · {scale[0]} µV/count · "
+                                     f"offset {scale[1]:g} µV · {scale[2]}\n")
+                    if recording.np2_unconfirmed:
+                        self._append_warning_log(
+                            "A session-wide voltage scale was used. Some probe settings lack device confirmation.\n"
+                        )
                 self._aster_handoff = tempfile.TemporaryDirectory(prefix="astersort_")
                 handoff = Path(self._aster_handoff.name) / "handoff.mat"
                 self._append_log(f"Reading AsterSort labels {self._aster_labels} and segment waveforms...\n")
-                prepare_import(basepath, sorting_dirs, handoff, self._aster_labels,
-                               channel_regions=self._aster_sort_anatomy(settings), source_paths=expected_sources)
+                regions = self._aster_sort_anatomy(settings)
+                self._behavior_job("Reading AsterSort labels and original waveform windows…", lambda:
+                    prepare_import(basepath, sorting_dirs, handoff, self._aster_labels,
+                                   channel_regions=regions, source_paths=expected_sources, source_root=source_basepath))
                 extra = f", 'asterSortInput', {self._matlab_string(handoff)}"
             if self._channel_regions and not native:
                 saved = self._persist_anatomical_map_to_default()
@@ -9862,8 +10321,256 @@ class MainWindow(QMainWindow):
         release_manual_session_claim(session_dir=claim[0], token=claim[1])
         return True
 
-    def _start_run(self, mode: RunMode) -> None:
-        if self.tabs.currentWidget() is not self.ephys_page:
+    def _ap_voltage_scale(self, expected_sources, sorting_dirs, ports):
+        from ..astersort import voltage_scale
+
+        scale = voltage_scale(expected_sources, sorting_dirs, ports)
+        if scale is None:
+            text, ok = QInputDialog.getText(
+                self, "WILD-X voltage calibration",
+                "No common voltage scale could be verified.\n"
+                "Enter µV/count only if all selected AP streams share the same scale and zero offset.\n"
+                "Cancel if unsure.",
+            )
+            if not ok:
+                return
+            gain = float(text.strip())
+            if not np.isfinite(gain) or gain <= 0:
+                raise ValueError("Enter a positive, finite voltage calibration in µV/count.")
+            scale = gain, 0., "User supplied µV/count for signed AP counts"
+        return scale
+
+    def _analysis_selection(self, settings):
+        return (self._run_selection_key(), self._source_binding(settings), settings.local_output_dir,
+                self.lfp_analysis.selection(settings), self.overwrite_local.isChecked())
+
+    def _finish_selected_analysis(self, run_dir, request) -> None:
+        try:
+            if self._closing or self.basepath.isModified() or (run_dir and run_dir != self._active_run_dir):
+                raise ValueError("The selected Run changed.")
+            settings = self._collect_settings()
+            if self._analysis_selection(settings) != request:
+                raise ValueError("The recording, channels or detector options changed. Review LFP Analysis.")
+            if self._check_run_action(settings.local_output_dir) is None:
+                return
+            self.tabs.setCurrentWidget(self.ephys_pages)
+            self.ephys_pages.setCurrentWidget(self.lfp_analysis_page)
+            self._sync_workspace_panels()
+            self.lfp_analysis.start_detection(overwrite=request[-1])
+        except Exception as exc:
+            self._append_warning_log(f"LFP Analysis skipped: {exc}\n")
+            QMessageBox.warning(self, "LFP Analysis", str(exc))
+
+    def _confirm_local_overwrite(self, output, actions) -> bool:
+        from ..behavior_output import require_local
+
+        require_local(output)
+        choices = "\n".join(f"  • {action}" for action in actions)
+        return QMessageBox.warning(
+            self, "Overwrite local results?",
+            f"Recompute the selected steps and replace their local results?\n\n{choices}\n\n"
+            f"Only Local work will be changed:\n{output}\n\n"
+            "Files on Storage will not be overwritten.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Cancel,
+        ) == QMessageBox.StandardButton.Yes
+
+    def _process_selected(self) -> None:
+        if self._behavior_active():
+            return
+        try:
+            if self.lfp_analysis.process is not None or self._pending_lfp_analysis is not None:
+                raise ValueError("LFP Analysis is already running or waiting for a Run.")
+            session = self.run_session.isChecked()
+            from .config_model import spike_run_mode
+
+            pre = self.run_pre.isChecked()
+            sorting = self.run_sorter.isChecked()
+            post = self.run_post.isChecked()
+            mode = spike_run_mode(pre, sorting, post)
+            lfp = self.run_lfp.isChecked()
+            analysis = self.run_analysis.isChecked()
+            if not (session or mode or lfp or analysis):
+                raise ValueError("Select at least one step in Run.")
+            settings = self._collect_settings()
+            output = settings.local_output_dir
+            if not output or self.basepath.isModified():
+                raise ValueError("Select and verify a Basepath first.")
+            if mode and not settings.multi_day_enabled:
+                from ..behavior_output import require_local
+
+                require_local(output)
+            p = settings.preprocess
+            if sorting and (not p.sorter or p.sorter == "disabled"):
+                raise ValueError("Choose a sorter under Ephys > Sorting > Preprocess.")
+            if pre and (sorting or post) and not p.save_concatenated_dat:
+                raise ValueError("Enable Save processed raw DAT to prepare the selected spike input.")
+            if lfp and not (p.make_lfp or p.state_score):
+                raise ValueError("Select Make LFP or Run state scoring under LFP & State.")
+
+            # Only the submitted snapshot changes. A later Run retains the user's options.
+            overwrite = self.overwrite_local.isChecked()
+            p.overwrite = overwrite and (pre or sorting or session or lfp)
+            settings.postprocess.overwrite = overwrite and post
+            p.run_sorter = sorting
+            p.digital_inputs = session and p.digital_inputs
+            p.analog_inputs = session and p.analog_inputs
+            p.export_intermediate_dat = False
+            p.make_lfp = lfp and p.make_lfp
+            p.state_score = lfp and p.state_score
+            request = None
+            if analysis:
+                request = self._analysis_selection(settings)
+                saved = self.lfp_analysis.find_saved_lfp(settings, self._recording_root(settings))
+                if saved is None:
+                    p.make_lfp = True
+            if p.state_score and not (output / f"{settings.basename}.lfp").is_file():
+                p.make_lfp = True
+            if p.make_lfp and not (lfp and self.make_lfp.isChecked()):
+                self._append_log("Preparing LFP automatically for the selected steps.\n")
+            if pre and p.remove_ttl_artifacts:
+                self._append_log("Preparing digital events for TTL artifact removal.\n")
+            if pre and not overwrite:
+                from ..products import stored_preprocess
+
+                previous = self._behavior_job(
+                    "Verifying saved preprocessing…",
+                    lambda: stored_preprocess(settings, pair_existing_sorting=post and not sorting),
+                )
+                if previous is not None:
+                    self._append_log(f"Reused matching preprocessing from Storage · {previous.dat_path}\n")
+                    pre = False
+                    mode = spike_run_mode(False, sorting, post)
+            if sorting and not pre:
+                from ..products import sorting_input
+
+                prior = sorting_input(settings)
+                self._append_log(f"Sorting input · {prior.dat_path}\n")
+            if post and not sorting:
+                target = settings.postprocess_sorting_folder()
+                if target is None and not settings.postprocess_is_skipped():
+                    self.tabs.setCurrentWidget(self.ephys_pages)
+                    self.ephys_pages.setCurrentWidget(self.ephys_page)
+                    self.ephys_tabs.setCurrentIndex(1)
+                    self.sorting_phy_folder.setFocus()
+                    raise ValueError("No existing sorting result. Browse for a Phy folder or select Sorting.")
+                if target is not None:
+                    settings.postprocess.sorting_phy_folder = str(target)
+                    self._append_log(f"Postprocess input · {target}\n")
+            if overwrite:
+                actions = [step.text().replace("&&", "&") for step in (
+                    self.run_session, self.run_pre, self.run_sorter, self.run_post, self.run_lfp, self.run_analysis,
+                ) if step.isChecked()]
+                if not self._confirm_local_overwrite(output, actions):
+                    return
+            original = _default_output_storage_dir(settings) if settings.multi_day_enabled else settings.preprocess_source_path
+            changes = OutputChanges.capture(output, settings.basename, "Ephys", original)
+            prepared = set()
+            if not pre and (session or p.make_lfp or p.state_score):
+                if not self._prepare_selected_session(settings, prepared):
+                    return
+            if mode:
+                run_dir = self._start_run(mode, settings=settings)
+                if run_dir:
+                    changes.save(run_id=run_dir.name, completed=prepared)
+                if run_dir and request:
+                    self._pending_lfp_analysis = run_dir, request
+                    self._append_log("LFP Analysis queued. Keep this GUI open on the same session.\n")
+                    self.lfp_analysis.show_status("Waiting for Spike sorting. Keep this GUI open.")
+            else:
+                changes.save(completed=prepared)
+                if request:
+                    self._finish_selected_analysis(None, request)
+        except Exception as exc:
+            self._append_warning_log(f"Process selected: {exc}\n")
+            QMessageBox.warning(self, "Process selected", str(exc))
+
+    def _prepare_selected_session(self, settings: PipelineGuiSettings, prepared: set[str]) -> bool:
+        from src.execution.session import acquire_manual_session_claim, release_manual_session_claim
+        from ..behavior_output import require_local
+        from ..runtime_prep import prepare_session_products
+        from ..wildx_np import ensure_separate_output
+        from .session_locks import SessionLocks
+
+        source, output = settings.preprocess_source_path, settings.local_output_dir
+        if settings.multi_day_enabled or source is None or output is None or source.name != output.name:
+            raise ValueError("For standalone preparation, select one original Basepath and its Local work folder.")
+        if self._selection_preview_state != "ready":
+            raise ValueError("Verify the recording preview before preparing session files.")
+        require_local(output)
+        ensure_separate_output(output, source)
+        self._verify_run_source(settings)
+        viewer = self._viewer_for_settings(settings)
+        if viewer is not None:
+            if viewer.require_verified_paint and not viewer.canvas.waveform_painted:
+                raise ValueError("Wait for the verified waveform to appear.")
+            if viewer.recording.nonidentity_channels and (
+                set(settings.preprocess.reject_channels) - set(viewer.recording.pipeline_channel_ids or ())
+            ):
+                raise ValueError("Some Bad channels are outside the verified chanMap numbering.")
+            if viewer.recording.channel_mapping_issue or not self._viewer_metadata_matches(settings, viewer):
+                raise ValueError(viewer.recording.channel_mapping_issue or "Reload the selected recording metadata.")
+        merged_ap = None
+        if viewer is not None and viewer.recording.np2_ports:
+            recording = viewer.recording
+            if settings.preprocess.analog_inputs:
+                raise ValueError("Clear Analog in Session & Events for WILD-X NP2. Use Behavior > IMU (WILD-X) for motion data.")
+            paths = self._aster_sort_source_paths(settings, source)
+            if not recording.map_path or [c.path.resolve() for c in recording.chunks] != paths:
+                raise ValueError("Verify the selected WILD-X AP order and chanMap.")
+            scale = None
+            from ..products import existing_product
+
+            session_source = None if settings.preprocess.make_lfp or settings.preprocess.state_score else source
+            if existing_product(output, session_source, f"{output.name}.session.mat",
+                                overwrite=settings.preprocess.overwrite and self.run_session.isChecked()) is None:
+                scale = self._ap_voltage_scale(paths, [], recording.np2_ports)
+                if scale is None:
+                    return False
+            merged_ap = (paths, recording.map_path, scale, recording.np2_unconfirmed)
+        elif not has_wildx_np_marker(source):
+            chanmap = self._preprocess_chanmap_path(settings)
+            if chanmap is None or not chanmap.is_file():
+                raise ValueError("Load the recorded chanMap.mat under XML and channel map.")
+            settings.chanmap_path = str(chanmap)
+        if self._check_run_action(output) is None:
+            return False
+        self._verify_run_source(settings)
+        output.mkdir(parents=True, exist_ok=True)
+        locks = SessionLocks(output)
+        try:
+            token = acquire_manual_session_claim(session_dir=output, owner="Session and LFP preparation")
+            try:
+                refresh_session = self.run_session.isChecked()
+                title = "Preparing local session and selected files…"
+                if merged_ap is not None and (settings.preprocess.make_lfp or settings.preprocess.state_score):
+                    title = f"Preparing WILD-X NP2 LFP at {settings.preprocess.lfp_fs:g} Hz"
+                    title += " and scoring sleep states…" if settings.preprocess.state_score else "…"
+                files = self._behavior_job(title, lambda:
+                    prepare_session_products(settings, merged_ap=merged_ap, refresh_session=refresh_session))
+            finally:
+                release_manual_session_claim(session_dir=output, token=token)
+        finally:
+            locks.release()
+        for path in files:
+            location = "Local" if path.parent.resolve() == output.resolve() else "Storage"
+            if path.resolve().is_relative_to(output.resolve()):
+                prepared.add(path.resolve().relative_to(output.resolve()).as_posix())
+            self._append_log(f"{location} · {path}\n")
+        if settings.preprocess.digital_inputs and not any(
+            path.name.lower().endswith("digitalin.events.mat") for path in files
+        ):
+            self._append_warning_log("No digital events found for the selected recordings.\n")
+        if settings.preprocess.analog_inputs and not any(
+            path.name.lower().endswith((".analoginput.behavior.mat", ".pulses.events.mat")) for path in files
+        ):
+            self._append_warning_log("No analog events found for the selected recordings.\n")
+        self.run_detail_tabs.setCurrentWidget(self.execution_log_page)
+        self.lfp_analysis.schedule_event_scan()
+        return True
+
+    def _start_run(self, mode: RunMode, *, settings: PipelineGuiSettings | None = None) -> Path | None:
+        if self._behavior_active():
             return
         preview_ready = self._selection_preview_state == "ready" or (
             self._selection_preview_state == "postprocess-only" and mode in {"postprocess", "noise_label"}
@@ -9871,11 +10578,20 @@ class MainWindow(QMainWindow):
         if self.basepath.isModified() or not preview_ready:
             QMessageBox.information(self, "Recording preview", "Verify the selected recording metadata before running.")
             return
+        viewer = self._primary_recording_viewer
+        if mode in ("all", "preprocess", "preprocess_postprocess", "sorting", "sorting_postprocess") and viewer is not None and viewer.recording.np2_ports:
+            QMessageBox.information(
+                self, "WILD-X AP preview",
+                "For merged NP2 recordings, use Session & Events, LFP & State, LFP Analysis or Behavior. "
+                "Spike preprocessing and sorting require NP1 acquisition metadata.",
+            )
+            return
         if self._process is not None and self._process.state() != QProcess.ProcessState.NotRunning:
             QMessageBox.warning(self, "Run already active", "A pipeline job is already running.")
             return
         try:
-            settings = self._collect_settings()
+            if settings is None:
+                settings = self._collect_settings()
         except Exception as exc:
             QMessageBox.critical(self, "Invalid settings", str(exc))
             return
@@ -9894,7 +10610,7 @@ class MainWindow(QMainWindow):
         if viewer is not None and viewer.require_verified_paint and not viewer.canvas.waveform_painted:
             QMessageBox.information(self, "Recording preview", "Wait for the verified waveform to appear before running.")
             return
-        if viewer is not None and mode in {"all", "preprocess", "postprocess", "noise_label"}:
+        if viewer is not None:
             recording = viewer.recording
             issue = recording.channel_mapping_issue
             if not self._viewer_metadata_matches(settings, viewer):
@@ -9907,7 +10623,7 @@ class MainWindow(QMainWindow):
                 QMessageBox.warning(self, "Channel metadata unresolved", issue)
                 return
 
-        if mode in {"all", "preprocess"} and not settings.multi_day_enabled:
+        if mode in {"all", "preprocess", "preprocess_postprocess"} and not settings.multi_day_enabled:
             source = settings.preprocess_source_path or settings.basepath_path
             if source is not None and not has_wildx_np_marker(source):
                 loaded_map = self._preprocess_chanmap_path(settings)
@@ -9916,7 +10632,7 @@ class MainWindow(QMainWindow):
                     return
                 settings.chanmap_path = str(loaded_map)
         output_dir = settings.local_output_dir
-        if mode in {"all", "preprocess"} and settings.preprocess.overwrite and output_dir is not None:
+        if mode in {"all", "preprocess", "preprocess_postprocess"} and settings.preprocess.overwrite and output_dir is not None:
             try:
                 if self._viewer_blocks_output_changes(
                     output_dir / f"{settings.basename}.dat",
@@ -9945,7 +10661,7 @@ class MainWindow(QMainWindow):
         except (OSError, TypeError, ValueError, OverflowError) as exc:
             QMessageBox.critical(self, "Preflight failed", str(exc))
             return
-        warnings = [c for c in checks if c.status == "warn"]
+        warnings = [c for c in checks if c.status == "warn" and c.label != "Overwrite"]
         if warnings:
             answer = QMessageBox.question(
                 self,
@@ -9973,9 +10689,8 @@ class MainWindow(QMainWindow):
             return
         self._force_stop_requested = False
         self._process_stop_escalated = False
-        if mode in {"all", "preprocess", "postprocess"}:
-            self._start_persistent_run(settings, mode)
-            return
+        if mode != "noise_label":
+            return self._start_persistent_run(settings, mode)
         session_dir = self._legacy_mutating_session_dir(settings, mode)
         if session_dir is not None:
             try:
@@ -10059,7 +10774,7 @@ class MainWindow(QMainWindow):
                 )
                 return
 
-    def _start_persistent_run(self, settings: PipelineGuiSettings, mode: RunMode) -> None:
+    def _start_persistent_run(self, settings: PipelineGuiSettings, mode: RunMode) -> Path | None:
         try:
             requested = RequestedBackend(settings.execution.requested_backend.lower())
             capabilities = (
@@ -10075,12 +10790,13 @@ class MainWindow(QMainWindow):
             if requested != RequestedBackend.LOCAL:
                 self._slurm_capabilities = capabilities
             execution = settings.execution.to_execution_config(resolved_backend=resolved)
-            run_dir = create_run(
-                settings=settings,
-                execution=execution,
-                mode=mode,
-                capabilities=capabilities,
-            )
+            def submit():
+                return create_run(settings=settings, execution=execution, mode=mode, capabilities=capabilities)
+
+            if mode in ("postprocess", "preprocess_postprocess"):
+                run_dir = self._behavior_job("Verifying existing sorting inputs…", submit)
+            else:
+                run_dir = submit()
         except Exception as exc:
             QMessageBox.critical(self, "Persistent Run submission failed", str(exc))
             return
@@ -10097,10 +10813,11 @@ class MainWindow(QMainWindow):
             f"Run directory: {run_dir}\n"
             f"Requested backend: {requested.value}\n"
             f"Resolved backend: {resolved.value}\n"
-            "The GUI may be closed without cancelling this Run.\n"
+            "The spike stages continue if the GUI closes. Queued LFP Analysis requires this window.\n"
         )
         self.run_detail_tabs.setCurrentWidget(self.execution_progress_page)
         QTimer.singleShot(750, self._refresh_persistent_run_monitor)
+        return self._active_run_dir
 
     def _read_process_stdout(self) -> None:
         process = self._process
@@ -10380,13 +11097,10 @@ class MainWindow(QMainWindow):
 
     def _set_running(self, running: bool) -> None:
         for button in [
-            self.run_all,
-            self.run_pre,
-            self.run_post,
+            self.run_panel,
             self.run_phy,
             self.launch_cell_explorer,
             self.run_noise_label,
-            self.run_behavior_cleanup,
             self.run_behavior,
             self.browse_move_storage,
             self.move_outputs,
@@ -10409,16 +11123,6 @@ class MainWindow(QMainWindow):
 
     def _append_warning_log(self, text: str) -> None:
         self._append_log(text, warning=True)
-
-    def _append_behavior_warnings(self, header: str, warnings_list: list[str]) -> None:
-        new_warnings: list[str] = []
-        for item in warnings_list:
-            if item in self._reported_behavior_warnings:
-                continue
-            self._reported_behavior_warnings.add(item)
-            new_warnings.append(item)
-        if new_warnings:
-            self._append_warning_log(header + ":\n" + "\n".join(f"- {item}" for item in new_warnings) + "\n")
 
     def _queue_log(self, text: str) -> None:
         if not text:

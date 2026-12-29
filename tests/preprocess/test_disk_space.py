@@ -167,7 +167,7 @@ def test_preprocessing_rejects_before_mergepoints_or_recording_writes(tmp_path, 
     monkeypatch.setattr(pipeline, "_catalog_openephys_ttl_inputs", lambda *a: (None, None))
     def unexpected(*a, **k):
         pytest.fail("low space must stop before bulk output work")
-    monkeypatch.setattr(pipeline, "compute_mergepoints", unexpected)
+    monkeypatch.setattr(pipeline, "catalog_mergepoints", unexpected)
     with pytest.raises(OSError, match="Insufficient disk space"):
         pipeline.run_preprocess_session(PreprocessConfig(tmp_path))
     assert list(tmp_path.iterdir()) == []

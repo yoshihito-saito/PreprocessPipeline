@@ -103,6 +103,20 @@ def _expected_state_score_outputs(
     return emg_path, sleep_lfp_path, sleep_state_path, episodes_path, required
 
 
+def _check_state_ancestors(config, emg_path, sleep_lfp_path, required_outputs):
+    """Keep immutable state results tied to the intermediate files used to score them."""
+    descendants = [p for p in required_outputs if p not in (emg_path, sleep_lfp_path)]
+    emg_available = emg_path.exists()
+    sleep_lfp_available = bool(config.state_save_lfp_mat) and sleep_lfp_path.exists()
+    downstream_exists = any(path.exists() for path in descendants)
+    if not config.overwrite and (not emg_available or not sleep_lfp_available) and downstream_exists:
+        missing = "EMGFromLFP" if not emg_available else "SleepScoreLFP"
+        raise RuntimeError(
+            "Refusing to reuse immutable state-scoring descendants because required "
+            f"ancestor {missing} is missing or unrequested with overwrite=False"
+        )
+
+
 def _basename_from_basepath(basepath: Path) -> str:
     return basepath.name
 
@@ -2554,9 +2568,10 @@ def run_state_scoring(
     session_struct: dict[str, Any],
     pulses: dict[str, Any] | None,
     config: PreprocessConfig,
+    lfp_path: Path | None = None,
 ) -> StateScoreResult:
     basepath = Path(basepath)
-    lfp_candidates = [
+    lfp_candidates = [lfp_path] if lfp_path is not None else [
         basepath / f"{basename}.lfp",
         basepath / f"{basename}.eeg",
     ]
@@ -2571,27 +2586,8 @@ def run_state_scoring(
         basename=basename,
         save_lfp_mat=bool(config.state_save_lfp_mat),
     )
-    fig_paths = [
-        basepath / "StateScoreFigures" / f"{basename}_SWTHChannels.jpg",
-        basepath / "StateScoreFigures" / f"{basename}_SSResults.jpg",
-        basepath / "StateScoreFigures" / f"{basename}_SSCluster2D.jpg",
-        basepath / "StateScoreFigures" / f"{basename}_SSCluster3D.jpg",
-    ]
-    # Under overwrite=False, downstream outputs are immutable.  If an
-    # ancestor is absent (or is intentionally unrequested), do not regenerate
-    # it and then reuse stale SleepState/episodes/figures.  Fail before any
-    # producer mutation; a user can explicitly overwrite or remove/version
-    # the incompatible descendants.  The complementary case—valid ancestors
-    # with missing descendants—continues through the normal repair path.
-    emg_available = emg_path.exists()
-    sleep_lfp_available = bool(config.state_save_lfp_mat) and sleep_lfp_path.exists()
-    downstream_exists = any(path.exists() for path in [sleep_state_path, episodes_path, *fig_paths])
-    if not config.overwrite and (not emg_available or not sleep_lfp_available) and downstream_exists:
-        missing = "EMGFromLFP" if not emg_available else "SleepScoreLFP"
-        raise RuntimeError(
-            "Refusing to reuse immutable state-scoring descendants because required "
-            f"ancestor {missing} is missing or unrequested with overwrite=False"
-        )
+    fig_paths = [p for p in required_outputs if p.suffix == ".jpg"]
+    _check_state_ancestors(config, emg_path, sleep_lfp_path, required_outputs)
     if not config.overwrite and all(path.exists() for path in required_outputs):
         validate_mat_output(emg_path, "EMGFromLFP", load_payload=False)
         validate_mat_output(sleep_state_path, "SleepState", load_payload=False)

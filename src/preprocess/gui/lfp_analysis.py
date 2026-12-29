@@ -13,8 +13,8 @@ from pathlib import Path
 import numpy as np
 from PySide6.QtCore import QFileSystemWatcher, QProcess, QTimer, Qt
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QDoubleSpinBox, QFormLayout, QGridLayout, QGroupBox, QHBoxLayout, QLabel,
-    QLineEdit, QMessageBox, QProgressBar, QPushButton, QVBoxLayout, QWidget,
+    QCheckBox, QDoubleSpinBox, QFormLayout, QGridLayout, QGroupBox, QLabel,
+    QMessageBox, QProgressBar, QPushButton, QVBoxLayout, QWidget,
 )
 from scipy.io import loadmat
 from scipy.io.matlab import MatReadError
@@ -22,6 +22,7 @@ from scipy.io.matlab import MatReadError
 from src.preprocess.paths import reject_links
 from src.preprocess.session_lineage import matching_session_sources, read_aster_continuity
 from src.preprocess.transfer import file_digest
+from src.preprocess.wildx_np import independent_lf_clock
 
 from .background import start_background_read
 from .lfp_detection import (
@@ -71,32 +72,9 @@ class LfpAnalysisControls(QWidget):
         detectors.setVerticalSpacing(2)
         for index, (role, (name, *_rest)) in enumerate(TARGETS.items()):
             checkbox = QCheckBox(name)
-            checkbox.toggled.connect(self.refresh)
             self.targets[role] = checkbox
             detectors.addWidget(checkbox, index // 2, index % 2)
         layout.addLayout(detectors)
-        self.help = window._hint_label("")
-        layout.addWidget(self.help)
-
-        form = QFormLayout()
-        form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
-        self.start = QLineEdit()
-        self.start.setPlaceholderText("0")
-        form.addRow("Start (s)", self.start)
-        self.stop = QLineEdit()
-        self.stop.setPlaceholderText("Recording end")
-        form.addRow("Stop (s)", self.stop)
-        self.state = QComboBox()
-        self.state.addItems(["All", "Wake", "NREM", "REM"])
-        form.addRow("Sleep state", self.state)
-        self.metadata = QCheckBox("Use saved sleep / EMG")
-        self.metadata.setToolTip(
-            "Delta uses available NREM and low EMG. Dentate uses high EMG exclusion. "
-            "Clear this option and choose All for an LFP-only run."
-        )
-        self.metadata.setChecked(True)
-        layout.addLayout(form)
-        layout.addWidget(self.metadata)
 
         advanced = QGroupBox()
         advanced_form = QFormLayout(advanced)
@@ -125,15 +103,10 @@ class LfpAnalysisControls(QWidget):
         self.output.setAccessibleName("Local event output directory")
         run_layout.addWidget(self.output)
 
-        row = QHBoxLayout()
-        self.run = QPushButton("Run detection")
-        self.run.clicked.connect(self.start_detection)
-        row.addWidget(self.run, 1)
-        self.cancel = QPushButton("Cancel")
+        self.cancel = QPushButton("Cancel detection")
         self.cancel.clicked.connect(self.cancel_detection)
-        self.cancel.setEnabled(False)
-        row.addWidget(self.cancel)
-        run_layout.addLayout(row)
+        self.cancel.hide()
+        run_layout.addWidget(self.cancel)
         self.progress = QProgressBar()
         self.progress.setVisible(False)
         run_layout.addWidget(self.progress)
@@ -172,13 +145,12 @@ class LfpAnalysisControls(QWidget):
             self._event_settings = settings
             self.output.setToolTip("")
             self.schedule_event_scan()
-        analysis_active = viewer is not None and self.window.tabs.currentWidget() is self.window.lfp_analysis_page
+        analysis_active = viewer is not None and self.window._lfp_analysis_active()
         if analysis_active:
             self._sync_manual_bad(settings, viewer)
             if not self._tag_analysis_active:
                 self.schedule_event_scan()
         self._tag_analysis_active = analysis_active
-        self.refresh()
 
     def clear_event_binding(self) -> None:
         self.event_timer.stop()
@@ -210,21 +182,6 @@ class LfpAnalysisControls(QWidget):
         if paths - active:
             self.event_watcher.addPaths(sorted(paths - active))
 
-    def refresh(self, *_args) -> None:
-        viewer = self.window._lfp_viewer
-        checked = [target for target, widget in self.targets.items() if widget.isChecked()]
-        self.run.setEnabled(viewer is not None and bool(checked) and self.process is None)
-        detail = []
-        if viewer is not None:
-            for target in checked:
-                try:
-                    tagged_channels(target, viewer.tags, viewer.recording.count, viewer.recording.protected)
-                except ValueError as exc:
-                    detail.append(f"{TARGETS[target][0]}: {exc}")
-
-        self.help.setText("\n".join(detail))
-        self.help.setVisible(bool(detail))
-
     @staticmethod
     def _local_output(settings) -> Path:
         existing = Path(settings.existing_session_dir) if settings.existing_session_dir else None
@@ -234,7 +191,7 @@ class LfpAnalysisControls(QWidget):
         return self.resolve_saved_lfp(settings, self.window._recording_root(settings))
 
     @staticmethod
-    def resolve_saved_lfp(settings, root) -> Path:
+    def find_saved_lfp(settings, root) -> Path | None:
         if root is None or settings.multi_day_enabled:
             raise ValueError("Select one Basepath for LFP analysis.")
         roots = (LfpAnalysisControls._local_output(settings), settings.local_output_dir, root, settings.basepath_path)
@@ -244,7 +201,14 @@ class LfpAnalysisControls(QWidget):
             candidate = (folder / f"{settings.basename}.lfp").resolve()
             if candidate.is_file() and candidate.with_suffix(".session.mat").is_file():
                 return candidate
-        raise ValueError("No matching .lfp and .session.mat found in Local work output or Basepath.")
+        return None
+
+    @staticmethod
+    def resolve_saved_lfp(settings, root) -> Path:
+        path = LfpAnalysisControls.find_saved_lfp(settings, root)
+        if path is None:
+            raise ValueError("No matching .lfp and .session.mat found in Local work output or Basepath.")
+        return path
 
     def _validate_timeline(self, viewer, lfp: LfpRecording) -> None:
         recording = viewer.recording
@@ -275,7 +239,7 @@ class LfpAnalysisControls(QWidget):
             return adopted
         if not recording.event_mergepoints_current():
             raise ValueError("DAT MergePoints changed. Reload signal preview from the Recording menu.")
-        independent_lf = lfp.path.with_suffix(".lfp_metadata.json").is_file()
+        independent_lf = independent_lf_clock(lfp.path)
         raw_edges = (0, *accumulate(chunk.samples for chunk in recording.chunks))
         if len(recording.chunks) == 1 and recording.filter_edges is not None:
             raw_edges = recording.filter_edges
@@ -412,7 +376,6 @@ class LfpAnalysisControls(QWidget):
         except (KeyError, OSError, TypeError, ValueError, NotImplementedError, MatReadError, zlib.error) as exc:
             viewer.tag_copy_message = str(exc)
         viewer.refresh_state()
-        self.refresh()
 
     def _save_local_tags(self, recording, path: Path, tags, expected, request: dict) -> None:
         destination = path.parent
@@ -441,16 +404,34 @@ class LfpAnalysisControls(QWidget):
             self._session_locks.release()
             self._session_locks = None
 
-    def start_detection(self) -> None:
+    def detector_settings(self) -> dict:
+        return {
+            "swr_threshold": self.swr_threshold.value(), "noise_threshold": self.noise_threshold.value(),
+            "delta_threshold": self.delta_threshold.value(), "dentate_threshold": self.dentate_threshold.value(),
+            "theta_cycles": int(self.theta_cycles.value()),
+        }
+
+    def selection(self, settings):
+        viewer = self.window._viewer_for_settings(settings, for_analysis=True)
+        if viewer is None:
+            raise ValueError("Select a recording and assign channels under LFP Analysis.")
+        viewer.validate_channel_edits()
+        targets = tuple(target for target, check in self.targets.items() if check.isChecked())
+        if not targets:
+            raise ValueError("Choose at least one detector under LFP Analysis.")
+        for target in targets:
+            tagged_channels(target, viewer.tags, viewer.recording.count, viewer.recording.protected)
+        return (targets, self.detector_settings(),
+                {key: tuple(values) for key, values in viewer.tags.items()},
+                tuple(settings.preprocess.reject_channels))
+
+    def start_detection(self, *, overwrite=False) -> None:
         if self.process is not None:
             return
         try:
             settings, viewer, recording = self._analysis_inputs()
-            start = float(self.start.text()) if self.start.text().strip() else 0.0
-            stop = float(self.stop.text()) if self.stop.text().strip() else None
-            end = recording.duration if stop is None else stop
-            if not 0 <= start < end <= recording.duration + 1e-9:
-                raise ValueError(f"Enter a range inside the {recording.duration:.6f} s LFP.")
+            viewer.validate_channel_edits()
+            options = dict(self.detector_settings(), state="All", metadata=not independent_lf_clock(recording.path))
             targets = [target for target, check in self.targets.items() if check.isChecked()]
             if not targets:
                 raise ValueError("Choose at least one detector.")
@@ -466,23 +447,14 @@ class LfpAnalysisControls(QWidget):
             for target in targets:
                 tagged_channels(target, tags, recording.count, recording.protected)
             recording.validate_assignment_save(preview_tags)
-            blocks = list(_blocks(verified_edges(recording), recording.rate, start, min(end, recording.duration)))
+            blocks = list(_blocks(verified_edges(recording), recording.rate, 0.0, recording.duration))
             longest = max((last - first for _, _, first, last in blocks), default=0)
             minimum = 3 if set(targets) <= {"Theta", "SlowWave"} else 0.5
             if longest < max(64, round(recording.rate * minimum)):
-                raise ValueError("The selected LFP range is too short for these detectors.")
-            state = self.state.currentText()
-            use_metadata = self.metadata.isChecked()
-            use_nrem = (state == "All" and "SlowWave" in targets and use_metadata
-                        and recording.path.with_suffix(".SleepState.states.mat").is_file())
-            use_emg = (bool({"SlowWave", "DentateSpike"}.intersection(targets)) and use_metadata
-                       and recording.path.with_suffix(".EMGFromLFP.LFP.mat").is_file())
-            if recording.path.with_suffix(".lfp_metadata.json").is_file() and (
-                state != "All" or use_nrem or use_emg
-            ):
-                raise ValueError("Choose All states and clear saved sleep / EMG for this independent LFP clock.")
-            if state != "All" or use_nrem:
-                _sleep_intervals(recording, "NREM" if use_nrem else state)
+                raise ValueError("The LFP is too short for these detectors.")
+            if ("SlowWave" in targets and options["metadata"]
+                    and recording.path.with_suffix(".SleepState.states.mat").is_file()):
+                _sleep_intervals(recording, "NREM")
             copy = self._tag_copy_path(destination, recording.basename)
             copy_before = result_identity(copy)
             if copy_before is not None:
@@ -493,24 +465,54 @@ class LfpAnalysisControls(QWidget):
             raw_source = settings.preprocess_source_path
             raw_roots = [raw_source.expanduser().absolute()] if raw_source is not None else []
             verify_local_output(destination, recording.path, raw_roots)
+            sources = source_files(recording.path, recording.xml_path, recording.map_path)
+            if not overwrite:
+                from ..products import existing_product
+                from .lfp_viewer import LfpViewer
+
+                pending = []
+                for target in targets:
+                    path = existing_product(destination, recording.path.parent,
+                                            event_path(destination, recording.basename, target).name)
+                    if path is None and settings.basepath_path is not None:
+                        path = existing_product(None, settings.basepath_path,
+                                                event_path(destination, recording.basename, target).name)
+                    if path is None:
+                        pending.append(target)
+                        continue
+                    reject_links(path)
+                    field = TARGETS[target][1]
+                    payload = loadmat(path, simplify_cells=True, variable_names=[field])[field]
+                    info = json.loads(payload["detectorinfo"]["preprocessPipeline"])
+                    if (info.get("version") != DETECTOR_VERSION or info.get("lfp") != str(recording.path)
+                            or info.get("interval_seconds") != [0.0, recording.duration]
+                            or info.get("tags") != tags or info.get("settings") != options
+                            or (info.get("sources") != sources and not matching_session_sources(
+                                info.get("sources"), sources, recording.session_path,
+                                read_aster_continuity(recording.session_path)))):
+                        raise ValueError(f"Existing detector results do not match. Review before overwrite: {path}")
+                    LfpViewer.read_detected_event_lane(path, target, recording.duration, payload)
+                    self.window._append_log(f"Reused LFP events · {path}\n")
+                if not pending:
+                    self.show_status("Reused matching LFP events.")
+                    self.schedule_event_scan()
+                    return
+                targets = pending
             expected = {target: result_identity(event_path(destination, recording.basename, target))
                         for target in targets}
+            if not overwrite and any(value is not None for value in expected.values()):
+                raise ValueError("An event output appeared during preparation. Review the selected files.")
             request = {
                 "lfp": str(recording.path), "xml": str(recording.xml_path) if recording.xml_stamp else "",
                 "chanmap": str(recording.map_path) if recording.map_path else "",
-                "sources": source_files(recording.path, recording.xml_path, recording.map_path),
-                "targets": targets, "tags": tags, "start": start, "stop": stop,
+                "sources": sources,
+                "targets": targets, "tags": tags, "start": 0.0, "stop": None,
                 "output": str(destination), "local_root": str(settings.local_root_path.expanduser().absolute()),
                 "existing": str(Path(settings.existing_session_dir).expanduser().absolute())
                 if settings.existing_session_dir else "",
                 "raw_roots": [str(path) for path in raw_roots],
                 "expected": expected, "cancel_on_stdin_eof": True,
-                "settings": {
-                    "state": self.state.currentText(), "metadata": self.metadata.isChecked(),
-                    "swr_threshold": self.swr_threshold.value(), "noise_threshold": self.noise_threshold.value(),
-                    "delta_threshold": self.delta_threshold.value(), "dentate_threshold": self.dentate_threshold.value(),
-                    "theta_cycles": int(self.theta_cycles.value()),
-                },
+                "settings": options,
             }
         except ImportError as exc:
             self.show_status('Install the [lfp] extra to run detection.',
@@ -525,11 +527,11 @@ class LfpAnalysisControls(QWidget):
         if existing or cleared:
             paths = "\n".join(f"{TARGETS[target][0]}: {event_path(destination, recording.basename, target)}"
                               for target in existing)
-            message = f"Range: {start:g} to {end:g} s."
+            message = f"Full recording ({recording.duration:g} s)."
             if existing:
                 message += (
                     "\nSuccessful detection will replace each listed file in full, including manual edits. "
-                    "A partial range or zero detected events still replaces the entire file.\n\n"
+                    "This also applies if no events are detected.\n\n"
                     f"{paths}"
                 )
             if cleared:
@@ -598,14 +600,13 @@ class LfpAnalysisControls(QWidget):
             self.progress.show()
             self.show_status("Starting LFP detection…", "\n".join(self._results))
             self.cancel.setEnabled(True)
-            self.refresh()
+            self.cancel.show()
             process.start()
         except Exception as exc:
             self.process = None
             self._release_session_locks()
-            self.cancel.setEnabled(False)
+            self.cancel.hide()
             self.progress.hide()
-            self.refresh()
             self.show_status("Could not start LFP detection.", str(exc))
             self.window._append_warning_log(f"Could not start LFP detection: {exc}\n")
 
@@ -665,6 +666,13 @@ class LfpAnalysisControls(QWidget):
     def _report_saved(self, event: dict) -> None:
         label = TARGETS[event["target"]][0]
         note = f"{label}: {event['count']} saved"
+        from ..transfer import finish_output_changes
+
+        path = Path(event["path"])
+        try:
+            finish_output_changes(path.parent, path.parent.name, saved=path)
+        except (OSError, ValueError, KeyError) as exc:
+            self.window._append_warning_log(f"Review local detector files manually before copying: {exc}\n")
         self.schedule_event_scan()
         self._saved_results.append(note)
         self._results.append(note)
@@ -692,7 +700,7 @@ class LfpAnalysisControls(QWidget):
         self.process = None
         self._release_session_locks()
         process.deleteLater()
-        self.cancel.setEnabled(False)
+        self.cancel.hide()
         self.progress.hide()
         saved = len(self._saved_results)
         if self._cancelled:
@@ -706,7 +714,6 @@ class LfpAnalysisControls(QWidget):
         else:
             summary = "No event results were saved. See Log."
         self.show_status(summary, "\n".join(self._results))
-        self.refresh()
 
     def _scan_events(self) -> None:
         viewer, settings = self._event_viewer, self._event_settings
@@ -747,7 +754,7 @@ class LfpAnalysisControls(QWidget):
             return
         self._set_event_watches(watches)
         self.output.setToolTip(str(destination) if destination is not None else "")
-        if self.window.tabs.currentWidget() is self.window.lfp_analysis_page:
+        if self.window._lfp_analysis_active():
             if destination is not None:
                 self._load_local_tags(viewer, settings, destination, lfp_path)
             else:
@@ -908,7 +915,7 @@ class LfpAnalysisControls(QWidget):
     def _legacy_events_match(folder: Path, recording, matching: LfpRecording | None) -> bool:
         if (folder == recording.basepath and recording.event_timeline_verified
                 and recording.source_kind == "DAT" and recording.event_mergepoints_current()
-                and not (folder / f"{recording.basename}.lfp_metadata.json").is_file()):
+                and not independent_lf_clock(folder / f"{recording.basename}.lfp")):
             return True
         if matching is None:
             return False

@@ -18,6 +18,7 @@ import numpy as np
 from scipy.io import loadmat, savemat
 from scipy.io.matlab import MatReadError, varmats_from_mat
 
+from src.preprocess.wildx_np import independent_lf_clock
 from src.preprocess.channel_layout import channel_map_geometry_sha256
 from src.preprocess.intan_rhd import read_intan_rhd_header
 from src.preprocess.io import (
@@ -193,6 +194,10 @@ def _event_payload(path: Path, field: str) -> dict:
 
 
 class LfpRecording:
+    np2_ports: tuple[int, ...] = ()
+    np2_unconfirmed = False
+    np2_metadata_stamps: tuple = ()
+
     def __init__(
         self, path: Path, chanmap: Path | None = None, *, xml_path: Path | None = None, load_events: bool = True,
         defer_events: bool = False,
@@ -203,6 +208,8 @@ class LfpRecording:
         session = _session_struct(self.session_path)
         extra = session["extracellular"]
         _check_lfp_precision(extra)
+        if independent_lf_clock(self.path):
+            load_events = False
         count = float(extra["nChannels"])
         self.rate = float(extra["srLfp"])
         if not np.isfinite(count) or count < 1 or not count.is_integer():
@@ -369,7 +376,7 @@ class LfpRecording:
             seconds[:-1, 1], seconds[1:, 0], rtol=0, atol=tolerance,
         ):
             raise ValueError("Epochs must start at zero and be consecutive.")
-        if self.source_kind == "LFP" and len(seconds) > 1 and self.path.with_suffix(".lfp_metadata.json").is_file():
+        if self.source_kind == "LFP" and len(seconds) > 1 and independent_lf_clock(self.path):
             raise ValueError("AP MergePoints do not verify the epoch boundaries of independently recorded LF.")
         if "timestamps_samples" in data:
             raw_rate = self.rate
@@ -683,6 +690,11 @@ class LfpRecording:
         if not np.all(np.isfinite(probes) & np.isfinite(shanks)
                       & (probes == np.floor(probes)) & (shanks == np.floor(shanks))):
             raise ValueError("chanMap probe and shank IDs must be finite integers.")
+        if self.np2_ports and "probe_ids" in data:
+            by_column = probes[np.argsort(ids)].reshape(len(self.np2_ports), -1)
+            if (not np.all(by_column == by_column[:, :1])
+                    or len(set(by_column[:, 0])) != len(self.np2_ports)):
+                raise ValueError("chanMap probe groups disagree with the merged AP channel blocks.")
         contacts = [
             Contact(int(ch), int(probe), int(shank), float(px), float(py), float(pz), str(name).strip())
             for ch, probe, shank, px, py, pz, name in zip(ids, probes, shanks, x, y, z, names)
@@ -955,11 +967,17 @@ class LfpRecording:
         if digital is not None:
             try:
                 payload = loadmat(digital, variable_names=["digitalIn"])["digitalIn"]
+                onsets = payload["timestampsOn"][0, 0].reshape(-1) if "timestampsOn" in payload.dtype.names else ()
                 for channel, values in enumerate(payload["ints"][0, 0].reshape(-1)):
                     stamps = _intervals(np.asarray(values, dtype=float).T)
-                    if stamps.size:
+                    points = np.empty(0)
+                    if not stamps.size and channel < len(onsets):
+                        raw = np.asarray(onsets[channel], dtype=float).reshape(-1)
+                        points = np.sort(raw[np.isfinite(raw)])
+                    if stamps.size or points.size:
                         self.lanes.append(EventLane(
-                            f"Digital in {channel + 1}", EVENT_COLORS[3], stamps, np.empty(0)
+                            (f"GPIO {channel}" if points.size else f"Digital in {channel + 1}"),
+                            EVENT_COLORS[3], stamps, points
                         ))
             except (OSError, KeyError, TypeError, ValueError, NotImplementedError, MatReadError) as exc:
                 self.notes.append(f"{digital.name}: {exc}")
@@ -1031,6 +1049,97 @@ def _aligned_dat_events(folder: Path, basename: str, names: list[str], chunks: l
             and (samples is None or np.array_equal(samples, expected)))
 
 
+def is_merged_ap_preview(paths):
+    """The merged NP2 captures use AP row receipts instead of the NP1 probe manifest."""
+    return (bool(paths) and all(p.name == "neuropixels_ap.dat" for p in paths)
+            and all(not (p.parent / "neuropixels_probes.txt").exists() for p in paths))
+
+
+def verify_preview_order(paths):
+    if is_merged_ap_preview(paths):
+        from ..wildx_sync import ordered_ap_sources
+
+        if ordered_ap_sources([p.parent for p in paths], ()) != paths:
+            raise ValueError("WILD-X AP epochs must remain in recording order.")
+    else:
+        session_recordings(paths)
+
+
+def _merged_ap_preview(paths):
+    """Verify the stored columns for display only. Do not infer NP1 gain or electrode geometry."""
+    from ..mergepoints import merged_ap_layout
+    from ..wildx_np import _read_key_values
+    from ..wildx_sync import file_digest, metadata
+
+    stamps = []
+
+    def evidence(path):
+        stamps.append((path, source_stamp(path)))
+        return path
+
+    for path in paths:
+        for name in ("recording_settings.json", "recording_start_utc.json", "first_sample_timestamps.json",
+                     "dat_merge.json", "np2_merge_status.txt", "neuropixels_probes.txt",
+                     "np2_sd_export_status.txt", "neuropixels_np2usb_status.txt", "adc_calibration.json"):
+            evidence(path.parent / name)
+    verify_preview_order(paths)
+    rate, width, counts, ports = merged_ap_layout(paths)
+    serials, selections = {}, {}
+    unconfirmed = False
+    have_probe_info = False
+    for path, rows in zip(paths, counts, strict=True):
+        folder = path.parent
+        merge = folder / "dat_merge.json"
+        usb = folder / "np2_merge_status.txt"
+        if merge.is_file() == usb.is_file():
+            raise ValueError(f"Expected one WILD-X AP merge receipt in {folder}")
+        if merge.is_file():
+            if metadata(merge)["physical_probe_order"] != ports:
+                raise ValueError(f"AP port order disagrees with the SD merge in {folder}")
+        else:
+            status = _read_key_values(usb)
+            if (status.get("file") != path.name or status.get("merge_complete") != "True"
+                    or status.get("sample_encoding") != "np2_signed_nominal_v1"
+                    or status.get("channel_order") != "ascending physical probe; contiguous hardware channels 0..383 per probe"
+                    or int(status["rows"]) != rows or int(status["channels"]) != width
+                    or float(status["sample_hz"]) != rate):
+                raise ValueError(f"AP layout disagrees with the USB merge in {folder}")
+
+        manifest = evidence(folder / "probe_info.json")
+        if manifest.is_file():
+            info = metadata(manifest)
+            active = [p for p in info["probes"] if p["active"]]
+            if (info.get("format") != "neuropixels.probe_info" or info.get("schema_version") != 1
+                    or sorted(p["physical_port"] for p in active) != ports):
+                raise ValueError(f"Active probe ports disagree with AP columns in {folder}")
+            have_probe_info = True
+            for probe in active:
+                port = probe["physical_port"]
+                identity = probe.get("identity") or {}
+                serial = identity.get("serial")
+                if serial and serials.setdefault(port, serial) != serial:
+                    raise ValueError(f"Different probes at physical port {port} in {folder}")
+                unconfirmed |= (not serial or not identity.get("available")
+                                or probe.get("configuration_state") != "device_confirmed_requested")
+                if probe.get("imro_file") != f"probe_{port}.imro":
+                    raise ValueError(f"Unexpected electrode selection file for port {port} in {folder}")
+        else:
+            # Identity can be shared across the session. Verify the actual selection in every epoch.
+            unconfirmed = True
+        for port in ports:
+            imro = folder / f"probe_{port}.imro"
+            if not imro.is_file() or not imro.stat().st_size:
+                raise ValueError(f"Missing probe selection for port {port} in {folder}")
+            digest = file_digest(evidence(imro))
+            if selections.setdefault(port, digest) != digest:
+                raise ValueError(f"Different electrode selections at port {port} in {folder}")
+    if not have_probe_info:
+        raise ValueError("At least one selected WILD-X recording needs probe_info.json.")
+    if any(source_stamp(p) != stamp for p, stamp in stamps):
+        raise ValueError("WILD-X metadata changed during preview. Reload the recording.")
+    return rate, width, counts, tuple(ports), unconfirmed, tuple(stamps)
+
+
 class DatRecording(LfpRecording):
     def __init__(
         self, basepath: Path, *, xml_path: Path | None = None, chanmap: Path | None = None,
@@ -1049,7 +1158,7 @@ class DatRecording(LfpRecording):
         paths = preview_paths if preview_paths is not None else discover_subsessions(
             basepath, sort_files=True, alt_sort=None, ignore_folders=[],
             subsession_order=order, subsession_exclusions=exclusions,
-            subsession_order_is_default=order_is_default,
+            subsession_order_is_default=order_is_default, timeline_only=True,
         )
         self.raw_acquisition = bool(paths)
         direct = basepath / f"{self.basename}.dat"
@@ -1132,7 +1241,18 @@ class DatRecording(LfpRecording):
                 raise ValueError("Cannot verify raw DAT channel count. Load the matching XML or acquisition metadata.")
             if len(set(widths)) > 1:
                 raise ValueError("Acquisition channel counts disagree across the selected metadata or epochs.")
-            if ordinary_intan == paths:
+            if is_merged_ap_preview(paths):
+                (rate, self.count, counts, self.np2_ports, self.np2_unconfirmed,
+                 self.np2_metadata_stamps) = _merged_ap_preview(paths)
+                if widths and widths[0] != self.count:
+                    raise ValueError("AP and session channel counts differ.")
+                rates.append(rate)
+                columns = tuple(range(self.count))
+                self.chunks = [SignalChunk(p.resolve(), self.count, columns, n)
+                               for p, n in zip(paths, counts, strict=True)]
+                names = [f"{p.parent.parent.name}/{p.parent.name}" if p.parent.name.startswith("segment_")
+                         else p.parent.name for p in paths]
+            elif ordinary_intan == paths:
                 # The signal pane does not export auxiliary, ADC or digital
                 # streams. Retain Intan width and clock checks, reserving the
                 # full acquisition catalog for processing and richer formats.
@@ -1225,6 +1345,10 @@ class DatRecording(LfpRecording):
             view_session, xml_path, chanmap, hardware_map=hardware_map,
             load_events=aligned, use_saved_epochs=not paths, defer_events=defer_events,
         )
+        if self.np2_ports:
+            self.notes.append("WILD-X merged AP preview in ADC counts. Electrode positions come from the session chanMap.")
+            if self.np2_unconfirmed:
+                self.notes.append("The device did not confirm all probe identities or electrode selections.")
         if self.session_path is None:
             self.notes.append("No matching session.mat. CellExplorer session-copy actions are unavailable.")
             if session_error is not None:
@@ -1384,27 +1508,7 @@ def _viewer_copy_info(recording, tags, auto_source=None, length=None, checksum=N
     return info
 
 
-def save_session_copy(recording: LfpRecording, destination: Path, tags: dict[str, list[int]], *,
-                      auto_source: str | None = None) -> None:
-    """Publish a separate Level 5 MAT only once, after fully writing its temporary file."""
-    recording.validate_assignment_save(tags)
-    source = recording.session_path
-    destination = destination.resolve()
-    if destination.exists() or destination == source.resolve():
-        raise FileExistsError(f"Choose a new filename. Existing file is protected: {destination}")
-    if not destination.name.lower().endswith(".session.mat") or ":" in destination.name:
-        raise ValueError("Use a new filename ending in .session.mat.")
-    # Re-read the live metadata before copying and reject external changes to roles.
-    source_stat = source.stat()
-    current = _session_struct(source)
-    if (recording.read_tags(current) != recording.source_tags
-            or (set(_tag_fields(current)) & set(ROLES)) != recording.source_role_fields):
-        raise ValueError("The source channel tags changed. Reopen the LFP before copying.")
-    live_extra = current["extracellular"]
-    if not _same_metadata(live_extra, recording.extra) or not _same_metadata(
-        current.get("general", {}), recording.general
-    ):
-        raise ValueError("The source LFP metadata changed. Reopen the LFP before copying.")
+def _session_fields(source):
     with source.open("rb") as handle:
         header = handle.read(128)
         if len(header) != 128 or header[126:] != b"IM" or header[124:126] != b"\0\x01":
@@ -1426,6 +1530,73 @@ def save_session_copy(recording: LfpRecording, destination: Path, tags: dict[str
     compressed = outer[0][0] == _MI_COMPRESSED
     payload = zlib.decompress(outer[0][1]) if compressed else original
     prefix, fields = _named_struct(payload)
+    return header, variables, compressed, prefix, fields
+
+
+def set_np2_lfp_rate(source: Path, rate: float, *, overwrite: bool) -> dict:
+    """Update only the local session rate, preserving other MATLAB fields verbatim."""
+    from ..behavior_output import require_local
+    from ..io import atomic_write_path
+    from ..paths import reject_links
+
+    require_local(source)
+    reject_links(source)
+    stamp = source_stamp(source)
+    session = _session_struct(source)
+    extra = session["extracellular"]
+    if not extra.get("segmentedOnly") or "recordingSegments" not in extra:
+        raise ValueError("Expected a verified segmented NP2 session.")
+    old = extra.get("srLfp")
+    if old is not None and np.size(old) and str(old).strip():
+        if float(old) == rate:
+            return session
+        if not overwrite:
+            raise ValueError("Local session has a different LFP rate. Review the rate or select local overwrite.")
+    header, variables, compressed, prefix, fields = _session_fields(source)
+    extra_prefix, extra_fields = _named_struct(fields["extracellular"])
+    extra_fields["srLfp"] = _field(float(rate))
+    fields["extracellular"] = _pack_struct(extra_prefix, extra_fields)
+    payload = _pack_struct(prefix, fields)
+    if compressed:
+        payload = _element(_MI_COMPRESSED, zlib.compress(payload))
+
+    def write(path):
+        with path.open("wb") as handle:
+            handle.write(header)
+            for name, buffer in variables:
+                handle.write(payload if name == "session" else buffer.getbuffer()[128:])
+
+    def validate(path):
+        if source_stamp(source) != stamp or float(_session_struct(path)["extracellular"]["srLfp"]) != rate:
+            raise ValueError("Session changed during LFP preparation. Reload the recording.")
+
+    atomic_write_path(source, write, validator=validate)
+    extra["srLfp"] = rate
+    return session
+
+
+def save_session_copy(recording: LfpRecording, destination: Path, tags: dict[str, list[int]], *,
+                      auto_source: str | None = None) -> None:
+    """Publish a separate Level 5 MAT only once, after fully writing its temporary file."""
+    recording.validate_assignment_save(tags)
+    source = recording.session_path
+    destination = destination.resolve()
+    if destination.exists() or destination == source.resolve():
+        raise FileExistsError(f"Choose a new filename. Existing file is protected: {destination}")
+    if not destination.name.lower().endswith(".session.mat") or ":" in destination.name:
+        raise ValueError("Use a new filename ending in .session.mat.")
+    # Re-read the live metadata before copying and reject external changes to roles.
+    source_stat = source.stat()
+    current = _session_struct(source)
+    if (recording.read_tags(current) != recording.source_tags
+            or (set(_tag_fields(current)) & set(ROLES)) != recording.source_role_fields):
+        raise ValueError("The source channel tags changed. Reopen the LFP before copying.")
+    live_extra = current["extracellular"]
+    if not _same_metadata(live_extra, recording.extra) or not _same_metadata(
+        current.get("general", {}), recording.general
+    ):
+        raise ValueError("The source LFP metadata changed. Reopen the LFP before copying.")
+    header, variables, compressed, prefix, fields = _session_fields(source)
     tag_data = fields.get("channelTags")
     try:
         tag_prefix, tag_fields = _named_struct(tag_data if tag_data is not None else _field({}))

@@ -281,21 +281,30 @@ def test_execution_controls_are_nested_under_ephys(tmp_path: Path, monkeypatch) 
     window = MainWindow()
     try:
         assert [window.tabs.tabText(index) for index in range(window.tabs.count())] == [
-            "Ephys",
+            "Ephys", "Behavior",
+        ]
+        assert [window.ephys_pages.tabText(i) for i in range(window.ephys_pages.count())] == [
+            "Sorting",
+            "LFP && State",
             "LFP Analysis",
-            "Behavior",
         ]
         assert [
             window.ephys_tabs.tabText(index) for index in range(window.ephys_tabs.count())
-        ] == ["Preprocess", "Postprocess"]
-        assert window.run_scope_button.menu() is window.run_scope_menu
-        assert window.run_scope_menu.actions() == [window.run_pre, window.run_post, window.run_all]
+        ] == ["Preprocess", "Postprocess", "Curation"]
+        assert window.run_panel.title() == "Run"
+        assert window.run_all.text() == "Process selected"
+        assert window.lfp_state_page.isAncestorOf(window.state_score)
+        for choice in (window.run_session, window.run_pre, window.run_sorter, window.run_post, window.run_lfp, window.run_analysis):
+            assert choice.parentWidget() is window.run_panel
+            assert not choice.isChecked()
         settings_scroll = window.ephys_page.findChild(QScrollArea)
         assert settings_scroll.isAncestorOf(window.execution_backend)
-        assert window.run_scope_button.parentWidget() is window.ephys_page
-        assert window.run_phy.parentWidget().parentWidget() is window.ephys_page
-        assert window.run_pre.text() == "Run preprocess"
-        assert window.run_post.text() == "Run postprocess"
+        assert window.run_all.parentWidget() is window.run_panel
+        assert settings_scroll.isAncestorOf(window.run_phy)
+        assert window.xml_controls.title() == "XML and channel map"
+        assert not window.tabs.isAncestorOf(window.xml_controls)
+        assert window.run_pre.text() == "Preprocess"
+        assert window.run_post.text() == "Postprocess"
         assert not hasattr(window, "execution_workspace")
         assert not hasattr(window, "execution_matlab_path")
         assert not hasattr(window, "execution_shared_workspace_ack")
@@ -336,12 +345,16 @@ def test_execution_controls_are_nested_under_ephys(tmp_path: Path, monkeypatch) 
         window.resize(1200, 800)
         window.show()
         application.processEvents()
-        initial_run_geometry = window.run_scope_button.geometry()
-        preprocess_height = window.preprocess_page.height()
+        initial_run_geometry = window.run_panel.geometry()
+        assert window.preprocess_page.isVisible()
+        assert not window.postprocess_page.isVisible()
+        assert window.xml_controls.isVisible()
         window.ephys_tabs.setCurrentIndex(1)
         application.processEvents()
         assert not window.preprocess_page.isVisible()
-        assert window.postprocess_page.height() < preprocess_height
+        assert window.postprocess_page.isVisible()
+        assert window.postprocess_page.height() >= window.postprocess_page.minimumSizeHint().height()
+        assert window.xml_controls.isVisible()
         assert not window._resource_widgets["preprocess"]["cpus"].isVisible()
         assert not window._resource_widgets["sorting"]["cpus"].isVisible()
         viewport = settings_scroll.viewport()
@@ -350,8 +363,8 @@ def test_execution_controls_are_nested_under_ephys(tmp_path: Path, monkeypatch) 
         postprocess_cpu = window._resource_widgets["postprocess"]["cpus"]
         settings_scroll.ensureWidgetVisible(postprocess_cpu)
         application.processEvents()
-        assert window.run_scope_button.geometry() == initial_run_geometry
-        assert window.run_phy.isVisible()
+        assert window.run_panel.geometry() == initial_run_geometry
+        assert not window.run_phy.isVisible()
         postprocess_position = postprocess_cpu.mapTo(viewport, QPoint(0, 0))
         assert 0 <= postprocess_position.y() < viewport.height()
         assert (
@@ -359,6 +372,9 @@ def test_execution_controls_are_nested_under_ephys(tmp_path: Path, monkeypatch) 
             <= viewport.width()
         )
 
+        window.ephys_tabs.setCurrentIndex(2)
+        application.processEvents()
+        assert window.run_phy.isVisible() and window.launch_cell_explorer.isVisible()
         legacy = PipelineGuiSettings(local_root=str(tmp_path / "legacy-sorting-temp"))
         legacy.execution.sorting.walltime_minutes = 90
         window._apply_settings(legacy)
@@ -695,6 +711,7 @@ def test_persistent_monitor_handles_confirmed_cancel_and_session_switch(
         assert window._persistent_state_has_active_work(cancelled_state) is False
         assert window.force_stop.isEnabled() is False
         assert window.run_all.isEnabled() is True
+        assert window.run_sorter.isEnabled() is True
         assert window.run_pre.isEnabled() is True
         assert window.run_post.isEnabled() is True
         assert window.move_outputs.isEnabled() is True

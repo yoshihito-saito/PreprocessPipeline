@@ -161,12 +161,20 @@ def _sorting_input_identity(path: Path | None) -> str:
     resolved = path.expanduser().resolve()
     payload: dict[str, Any] = {"path": str(resolved), "exists": resolved.is_dir()}
     def _add_output(folder: Path, label: str) -> None:
+        from src.phy_metadata import phy_params_path
+        from src.preprocess.transfer import file_digest
+
+        folder = phy_params_path(folder).parent
         files: dict[str, Any] = {"path": str(folder.resolve())}
-        for name in ("params.py", "spike_times.npy", "spike_clusters.npy", "templates.npy"):
+        names = {"params.py", "spike_times.npy", "spike_clusters.npy", "spike_templates.npy", "templates.npy"}
+        names.update(p.name for p in folder.glob("*") if p.suffix.lower() in {".csv", ".tsv"} and p.is_file())
+        for name in sorted(names):
             child = folder / name
             if child.exists():
                 stat = child.stat()
                 files[name] = {"size": stat.st_size, "mtime_ns": stat.st_mtime_ns}
+                if name != "templates.npy":
+                    files[name]["sha256"] = file_digest(child)
             else:
                 files[name] = None
         payload[label] = files
@@ -280,6 +288,15 @@ def _input_provenance(settings: Any) -> dict[str, Any]:
     # preprocess result.
     input_names = {
         "structure.oebin",
+        "neuropixels_ap.dat",
+        "neuropixels_ap.dat.timestamps.calibrated.dat",
+        "timestamp_calibration.json",
+        "first_sample_timestamps.json",
+        "recording_settings.json",
+        "recording_start_utc.json",
+        "recording_start_pc_estimate.json",
+        "gpio_rtc_events.timestamps.calibrated.csv",
+        "gpio_timestamp_calibration.json",
         "amplifier.dat",
         "continuous.dat",
         "analogin.dat",
@@ -355,6 +372,12 @@ def enabled_stages_for(settings: Any, mode: str) -> list[StageName]:
         if settings.preprocess.run_sorter and str(settings.preprocess.sorter or "").lower() != "disabled":
             stages.append(StageName.SORTING)
         return stages
+    if mode == "sorting":
+        return [StageName.SORTING]
+    if mode == "sorting_postprocess":
+        return [StageName.SORTING, StageName.POSTPROCESS]
+    if mode == "preprocess_postprocess":
+        return [StageName.PREPROCESS, StageName.POSTPROCESS]
     if mode == "postprocess":
         return [StageName.POSTPROCESS]
     raise ValueError(f"Persistent execution does not support mode={mode!r}")
@@ -372,22 +395,38 @@ def create_run(
     )
 
     resolve_existing_session_settings(settings)
-    if mode in ("all", "preprocess"):
+    if mode in ("all", "preprocess", "preprocess_postprocess"):
         from src.preprocess.segments import validate_settings
 
         validate_settings(settings)
+    reuse_dat = mode in ("sorting", "sorting_postprocess")
+    if reuse_dat:
+        from src.preprocess.products import sorting_input
+
+        existing = sorting_input(settings)
+        settings.xml_path = str(existing.dat_path.with_suffix(".xml"))
+        settings.chanmap_path = str(existing.dat_path.parent / "chanMap.mat")
     resolved_xml = settings.resolved_xml_path()
     resolved_chanmap = settings.postprocess_chanmap_path() if mode == "postprocess" else settings.resolved_chanmap_path()
     if resolved_xml is not None:
         settings.xml_path = str(resolved_xml.resolve())
     if resolved_chanmap is not None and resolved_chanmap.exists():
         settings.chanmap_path = str(resolved_chanmap.resolve())
-    if mode == "postprocess":
-        resolved_dat = settings.postprocess_dat_path()
+    if mode in ("postprocess", "preprocess_postprocess"):
+        resolved_dat = settings.postprocess_dat_path() if mode == "postprocess" else None
         if resolved_dat is not None:
             settings.postprocess.dat_path = str(resolved_dat.resolve())
         resolved_sorting = settings.postprocess_sorting_folder()
         if resolved_sorting is not None:
+            if mode == "preprocess_postprocess":
+                from src.phy_metadata import resolve_phy_dat_path
+
+                reference = resolve_phy_dat_path(resolved_sorting)
+                if reference is None or not reference.is_file():
+                    raise ValueError("Existing Phy results need their original DAT to verify the new preprocessing.")
+                planned = settings.local_output_dir / f"{settings.basename}.dat"
+                if settings.preprocess.overwrite and reference == planned.resolve():
+                    raise ValueError("Preprocessing would replace the existing sorting input. Use separate Local work.")
             settings.postprocess.sorting_phy_folder = str(resolved_sorting.resolve())
             candidate_roots = [settings.local_output_dir, resolved_sorting.resolve().parent]
             manifest_root = next(
@@ -400,7 +439,8 @@ def create_run(
             )
             if manifest_root is not None:
                 settings.postprocess.sorting_search_root = str(manifest_root)
-    elif mode == "all":
+    elif mode in ("all", "sorting_postprocess"):
+        settings.postprocess.dat_path = ""
         settings.postprocess.sorting_phy_folder = ""
         settings.postprocess.sorting_search_root = ""
     execution.validate()
@@ -453,12 +493,20 @@ def create_run(
         artifact_sha256["chanmap"] = hashlib.sha256(chanmap_source_bytes).hexdigest()
     if sorter_source_bytes is not None:
         artifact_sha256["sorter_config"] = hashlib.sha256(sorter_source_bytes).hexdigest()
-    if mode == "postprocess":
+    if reuse_dat:
+        from src.preprocess.products import sorting_input_identity
+
+        artifact_sha256["existing_spike_input"] = sorting_input_identity(existing)
+    if mode in ("postprocess", "preprocess_postprocess"):
         # The captured bytes, not a second live read, identify the frozen map.
         artifact_sha256["postprocess_sorting_input"] = _sorting_input_identity(
             settings.postprocess_sorting_folder()
         )
-        dat_identity = _file_metadata_identity(settings.postprocess_dat_path())
+        if mode == "preprocess_postprocess" and resolved_sorting is not None:
+            from src.preprocess.transfer import file_digest
+
+            artifact_sha256["phy_reference_sha256"] = file_digest(reference)
+        dat_identity = _file_metadata_identity(settings.postprocess_dat_path()) if mode == "postprocess" else None
         if dat_identity:
             artifact_sha256["postprocess_dat_input"] = dat_identity
     artifact_sha256 = {key: value for key, value in artifact_sha256.items() if value}

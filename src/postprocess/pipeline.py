@@ -123,6 +123,42 @@ def _resolve_postprocess_output_folder(sorting_phy_folder: Path) -> Path:
     return spi_root
 
 
+def _analysis_output(config: PostprocessConfig, sorting: Path) -> Path:
+    if config.local_output_root is None:
+        return _resolve_postprocess_output_folder(sorting)
+    from src.preprocess.behavior_output import require_local
+    from src.preprocess.paths import reject_links
+
+    local = Path(config.local_output_root) / f"{_resolve_sorting_run_root(sorting).name}_spi"
+    require_local(local)
+    reject_links(local)
+    # The Run controller alone can adopt previous results after checking
+    # the input identity, analysis settings and validated outputs.
+    return local
+
+
+def _load_scored_sorting(config: PostprocessConfig, folder: Path, threshold: float, staging: Path):
+    """Keep low-rate relabeling local even when the selected Phy files live on Storage."""
+    def read(phy):
+        counts = _mark_low_firing_rate_clusters_as_noise(
+            phy_dir=phy, threshold_hz=threshold, fallback_sample_rate=config.sampling_frequency,
+        )
+        return se.read_phy(str(phy), exclude_cluster_groups=config.exclude_cluster_groups), counts
+
+    if config.local_output_root is None:
+        return read(folder)
+    with tempfile.TemporaryDirectory(prefix=".phy-input-", dir=staging) as tmp:
+        local = Path(tmp)
+        for path in folder.iterdir():
+            if path.name in {"params.py", "spike_times.npy", "spike_clusters.npy", "spike_templates.npy"} or (
+                path.suffix.lower() in {".csv", ".tsv"} and path.is_file()
+            ):
+                shutil.copyfile(path, local / path.name)
+        sorting, counts = read(local)
+        # The saved analyzer must not reference a deleted temporary Phy directory.
+        return si.NumpySorting.from_sorting(sorting, with_metadata=True), counts
+
+
 def _resolve_analyzer_cache_root(config: PostprocessConfig, output_folder: Path) -> Path | None:
     if config.analyzer_format != "binary_folder":
         return None
@@ -146,6 +182,8 @@ def _should_skip_postprocess_target(
     output_folder: Path,
     metrics_csv_path: Path,
 ) -> bool:
+    if config.local_output_root is not None:
+        return False
     overwrite = _postprocess_overwrite_enabled(config)
     return (not overwrite) and metrics_csv_path.exists() and _phy_export_outputs_exist(output_folder)
 
@@ -1312,7 +1350,7 @@ def _run_postprocess_single_session_impl(
     gc.collect()
 
     overwrite = _postprocess_overwrite_enabled(config)
-    output_folder = _resolve_postprocess_output_folder(sorting_phy_folder)
+    output_folder = _analysis_output(config, sorting_phy_folder)
     preprocessed_dat_path: Path | None = None
     metrics_csv_path = output_folder / config.metrics_csv_name
     analyzer_cache_root = _resolve_analyzer_cache_root(config, output_folder)
@@ -1361,6 +1399,8 @@ def _run_postprocess_single_session_impl(
             preprocessed_dat_path=preprocessed_dat_path,
         )
 
+    if config.local_output_root is not None and output_folder.parent.resolve() != Path(config.local_output_root).resolve():
+        raise ValueError("The saved Storage result changed. Review the selected input before running again.")
     _assert_postprocess_output_is_writable(
         config, output_folder=output_folder, metrics_csv_path=metrics_csv_path
     )
@@ -1449,18 +1489,14 @@ def _run_postprocess_single_session_impl(
         "marking low firing-rate clusters as noise before Phy load "
         f"(threshold={low_rate_threshold_hz:g} Hz)"
     )
-    n_clusters_total, n_clusters_low_rate = _mark_low_firing_rate_clusters_as_noise(
-        phy_dir=sorting_phy_folder,
-        threshold_hz=low_rate_threshold_hz,
-        fallback_sample_rate=config.sampling_frequency,
+    sorting, (n_clusters_total, n_clusters_low_rate) = _load_scored_sorting(
+        config, sorting_phy_folder, low_rate_threshold_hz, output_folder,
     )
     _log(
         "updated cluster_group.tsv before Phy load: "
         f"total_clusters={n_clusters_total}, low_rate_noise={n_clusters_low_rate}"
     )
 
-    _log("loading Phy sorting")
-    sorting = se.read_phy(str(sorting_phy_folder), exclude_cluster_groups=config.exclude_cluster_groups)
     n_units_initial, total_spikes_initial = _count_units_and_spikes(sorting)
     _log(f"loaded sorting: n_units={n_units_initial}, total_spikes={total_spikes_initial}")
 
@@ -1776,7 +1812,7 @@ def run_postprocess_session(config: PostprocessConfig) -> list[PostprocessResult
             sorting_phy_folder=sorting_phy_folder,
             multiple_targets=multiple_targets,
         )
-        output_folder = _resolve_postprocess_output_folder(sorting_phy_folder)
+        output_folder = _analysis_output(target_config, sorting_phy_folder)
         metrics_csv_path = output_folder / target_config.metrics_csv_name
         should_skip = _should_skip_postprocess_target(
             target_config,
