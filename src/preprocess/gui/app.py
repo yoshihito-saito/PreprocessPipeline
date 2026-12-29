@@ -3968,9 +3968,6 @@ class MainWindow(QMainWindow):
         frame.addWidget(self.lfp_analysis.run_panel)
         return page
 
-    def _refresh_lfp_analysis_options(self, *_args: Any) -> None:
-        self.lfp_analysis.refresh()
-
     def _scroll_area(self, widget: QWidget) -> QScrollArea:
         area = QScrollArea()
         area.setWidgetResizable(True)
@@ -5784,7 +5781,6 @@ class MainWindow(QMainWindow):
         self._manual_bad_signal_columns = viewer.recording.chunks[0].columns
         viewer.set_manual_bad(viewer.recording.viewer_bad_from_pipeline(sorted(self._manual_reject_channels)))
         self._update_bad_channel_field()
-        self._refresh_lfp_analysis_options()
         self._schedule_refresh()
 
     @staticmethod
@@ -5892,7 +5888,6 @@ class MainWindow(QMainWindow):
                 self._update_bad_channel_field()
         except (OSError, ValueError):
             pass
-        self._refresh_lfp_analysis_options()
         self.lfp_analysis.schedule_event_scan()
 
     def _sync_workspace_panels(self) -> None:
@@ -5926,7 +5921,6 @@ class MainWindow(QMainWindow):
             f"{viewer.recording.basename} · {viewer.recording.source_kind}" if viewer is not None else ""
         )
         self.lfp_recording_label.setToolTip(str(viewer.recording.basepath) if viewer is not None else "")
-        self._refresh_lfp_analysis_options()
         self._sync_viewer_shortcuts(None, QApplication.focusWidget())
 
     def _sync_viewer_shortcuts(self, _previous: QWidget | None, current: QWidget | None) -> None:
@@ -10423,16 +10417,10 @@ class MainWindow(QMainWindow):
                 saved = self.lfp_analysis.find_saved_lfp(settings, self._recording_root(settings))
                 if saved is None:
                     p.make_lfp = True
-                if self.lfp_analysis.state.currentText() != "All" and (
-                    saved is None or not saved.with_suffix(".SleepState.states.mat").is_file()
-                ):
-                    p.state_score = True
             if p.state_score and not (output / f"{settings.basename}.lfp").is_file():
                 p.make_lfp = True
             if p.make_lfp and not (lfp and self.make_lfp.isChecked()):
                 self._append_log("Preparing LFP automatically for the selected steps.\n")
-            if p.state_score and not (lfp and self.state_score.isChecked()):
-                self._append_log("Preparing sleep states for the selected LFP state filter.\n")
             if pre and p.remove_ttl_artifacts:
                 self._append_log("Preparing digital events for TTL artifact removal.\n")
             if pre and not overwrite:

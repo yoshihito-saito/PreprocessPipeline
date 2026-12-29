@@ -108,8 +108,8 @@ The top-level choices start unchecked. Select any combination on one recording.
   and/or **Run state scoring** under **LFP & State**, then check **LFP and
   State scoring** under **Run**. Keep **Analog** off. NP1 uses its recorded
   LF stream and requires separate AP/LF alignment evidence for state scoring.
-- **LFP Analysis** uses a compatible saved LFP or requests one. A specific sleep
-  state also requires scoring. Select the detectors and assign channels first.
+- **LFP Analysis** uses a compatible saved LFP or requests one. Select
+  the detectors and assign channels first.
   If combined with a spike Run, keep the GUI open on this recording until
   detection starts. A failed or cancelled Run does not start detection.
 
@@ -429,20 +429,21 @@ Open **LFP Analysis** for a single Basepath, choose detector targets, assign cha
 **LFP Analysis** in **Run** and click **Process selected**. Select a contact in the signal, **Geometry**, or **Channel numbers**, then
 click a role. Click that role again with the same channel selected to clear it. SWR uses one
 Ripple channel and one Sharp wave channel, with one optional Ripple noise channel.
-Leave the range blank for the entire saved LFP. LFP Analysis keeps the DAT
+Detection covers the entire saved LFP. LFP Analysis keeps the DAT
 preview when the saved LFP clock and channel layout match it. Otherwise it automatically opens
 the matching saved LFP. Each preview keeps its own unsaved channel assignments. Click the
 **Session epochs** bar above the signal to center the display at a time in the recording.
 Delta uses the existing SlowWave role. Dentate detection uses Dentate hilus
-(the existing DentateSpike role) and the separate Dentate molecular role. Select **All** states
-and clear **Use saved sleep / EMG** for LFP-only analysis.
+(the existing DentateSpike role) and the separate Dentate molecular role. When the clocks match, delta detection
+uses available NREM and EMG data and dentate detection uses available EMG.
+Independent LF recordings use the waveform alone.
 
 Each run automatically saves the channel assignments as a separate
 `<basename>.lfp-viewer.session.mat` in the Local work session folder. A matching automatic
 copy loads on opening LFP Analysis. Use **Tag files** for manual import and export.
 The original session metadata stays unchanged. Detections save one CellExplorer event file
 per type in the same local folder. Replacing an existing event file requires explicit confirmation.
-A successful rerun replaces the entire selected result, even for a partial range or zero events.
+A successful rerun replaces the entire selected result, even if no events are detected.
 Failed detection leaves the prior file in place. Matching local events load automatically when
 opening a session and when a result is saved or changed on disk. The detector metadata records the
 source LFP, input identity, intervals, channel numbers, parameters and library revision.

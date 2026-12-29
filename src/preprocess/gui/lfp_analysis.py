@@ -13,8 +13,8 @@ from pathlib import Path
 import numpy as np
 from PySide6.QtCore import QFileSystemWatcher, QProcess, QTimer, Qt
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QDoubleSpinBox, QFormLayout, QGridLayout, QGroupBox, QLabel,
-    QLineEdit, QMessageBox, QProgressBar, QPushButton, QVBoxLayout, QWidget,
+    QCheckBox, QDoubleSpinBox, QFormLayout, QGridLayout, QGroupBox, QLabel,
+    QMessageBox, QProgressBar, QPushButton, QVBoxLayout, QWidget,
 )
 from scipy.io import loadmat
 from scipy.io.matlab import MatReadError
@@ -72,32 +72,9 @@ class LfpAnalysisControls(QWidget):
         detectors.setVerticalSpacing(2)
         for index, (role, (name, *_rest)) in enumerate(TARGETS.items()):
             checkbox = QCheckBox(name)
-            checkbox.toggled.connect(self.refresh)
             self.targets[role] = checkbox
             detectors.addWidget(checkbox, index // 2, index % 2)
         layout.addLayout(detectors)
-        self.help = window._hint_label("")
-        layout.addWidget(self.help)
-
-        form = QFormLayout()
-        form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
-        self.start = QLineEdit()
-        self.start.setPlaceholderText("0")
-        form.addRow("Start (s)", self.start)
-        self.stop = QLineEdit()
-        self.stop.setPlaceholderText("Recording end")
-        form.addRow("Stop (s)", self.stop)
-        self.state = QComboBox()
-        self.state.addItems(["All", "Wake", "NREM", "REM"])
-        form.addRow("Sleep state", self.state)
-        self.metadata = QCheckBox("Use saved sleep / EMG")
-        self.metadata.setToolTip(
-            "Delta uses available NREM and low EMG. Dentate uses high EMG exclusion. "
-            "Clear this option and choose All for an LFP-only run."
-        )
-        self.metadata.setChecked(True)
-        layout.addLayout(form)
-        layout.addWidget(self.metadata)
 
         advanced = QGroupBox()
         advanced_form = QFormLayout(advanced)
@@ -174,7 +151,6 @@ class LfpAnalysisControls(QWidget):
             if not self._tag_analysis_active:
                 self.schedule_event_scan()
         self._tag_analysis_active = analysis_active
-        self.refresh()
 
     def clear_event_binding(self) -> None:
         self.event_timer.stop()
@@ -205,20 +181,6 @@ class LfpAnalysisControls(QWidget):
             self.event_watcher.removePaths(sorted(active - paths))
         if paths - active:
             self.event_watcher.addPaths(sorted(paths - active))
-
-    def refresh(self, *_args) -> None:
-        viewer = self.window._lfp_viewer
-        checked = [target for target, widget in self.targets.items() if widget.isChecked()]
-        detail = []
-        if viewer is not None:
-            for target in checked:
-                try:
-                    tagged_channels(target, viewer.tags, viewer.recording.count, viewer.recording.protected)
-                except ValueError as exc:
-                    detail.append(f"{TARGETS[target][0]}: {exc}")
-
-        self.help.setText("\n".join(detail))
-        self.help.setVisible(bool(detail))
 
     @staticmethod
     def _local_output(settings) -> Path:
@@ -414,7 +376,6 @@ class LfpAnalysisControls(QWidget):
         except (KeyError, OSError, TypeError, ValueError, NotImplementedError, MatReadError, zlib.error) as exc:
             viewer.tag_copy_message = str(exc)
         viewer.refresh_state()
-        self.refresh()
 
     def _save_local_tags(self, recording, path: Path, tags, expected, request: dict) -> None:
         destination = path.parent
@@ -445,7 +406,6 @@ class LfpAnalysisControls(QWidget):
 
     def detector_settings(self) -> dict:
         return {
-            "state": self.state.currentText(), "metadata": self.metadata.isChecked(),
             "swr_threshold": self.swr_threshold.value(), "noise_threshold": self.noise_threshold.value(),
             "delta_threshold": self.delta_threshold.value(), "dentate_threshold": self.dentate_threshold.value(),
             "theta_cycles": int(self.theta_cycles.value()),
@@ -460,7 +420,7 @@ class LfpAnalysisControls(QWidget):
             raise ValueError("Choose at least one detector under LFP Analysis.")
         for target in targets:
             tagged_channels(target, viewer.tags, viewer.recording.count, viewer.recording.protected)
-        return (targets, self.start.text(), self.stop.text(), self.detector_settings(),
+        return (targets, self.detector_settings(),
                 {key: tuple(values) for key, values in viewer.tags.items()},
                 tuple(settings.preprocess.reject_channels))
 
@@ -469,11 +429,7 @@ class LfpAnalysisControls(QWidget):
             return
         try:
             settings, viewer, recording = self._analysis_inputs()
-            start = float(self.start.text()) if self.start.text().strip() else 0.0
-            stop = float(self.stop.text()) if self.stop.text().strip() else None
-            end = recording.duration if stop is None else stop
-            if not 0 <= start < end <= recording.duration + 1e-9:
-                raise ValueError(f"Enter a range inside the {recording.duration:.6f} s LFP.")
+            options = dict(self.detector_settings(), state="All", metadata=not independent_lf_clock(recording.path))
             targets = [target for target, check in self.targets.items() if check.isChecked()]
             if not targets:
                 raise ValueError("Choose at least one detector.")
@@ -489,23 +445,14 @@ class LfpAnalysisControls(QWidget):
             for target in targets:
                 tagged_channels(target, tags, recording.count, recording.protected)
             recording.validate_assignment_save(preview_tags)
-            blocks = list(_blocks(verified_edges(recording), recording.rate, start, min(end, recording.duration)))
+            blocks = list(_blocks(verified_edges(recording), recording.rate, 0.0, recording.duration))
             longest = max((last - first for _, _, first, last in blocks), default=0)
             minimum = 3 if set(targets) <= {"Theta", "SlowWave"} else 0.5
             if longest < max(64, round(recording.rate * minimum)):
-                raise ValueError("The selected LFP range is too short for these detectors.")
-            state = self.state.currentText()
-            use_metadata = self.metadata.isChecked()
-            use_nrem = (state == "All" and "SlowWave" in targets and use_metadata
-                        and recording.path.with_suffix(".SleepState.states.mat").is_file())
-            use_emg = (bool({"SlowWave", "DentateSpike"}.intersection(targets)) and use_metadata
-                       and recording.path.with_suffix(".EMGFromLFP.LFP.mat").is_file())
-            if independent_lf_clock(recording.path) and (
-                state != "All" or use_nrem or use_emg
-            ):
-                raise ValueError("Choose All states and clear saved sleep / EMG for this independent LFP clock.")
-            if state != "All" or use_nrem:
-                _sleep_intervals(recording, "NREM" if use_nrem else state)
+                raise ValueError("The LFP is too short for these detectors.")
+            if ("SlowWave" in targets and options["metadata"]
+                    and recording.path.with_suffix(".SleepState.states.mat").is_file()):
+                _sleep_intervals(recording, "NREM")
             copy = self._tag_copy_path(destination, recording.basename)
             copy_before = result_identity(copy)
             if copy_before is not None:
@@ -536,8 +483,8 @@ class LfpAnalysisControls(QWidget):
                     payload = loadmat(path, simplify_cells=True, variable_names=[field])[field]
                     info = json.loads(payload["detectorinfo"]["preprocessPipeline"])
                     if (info.get("version") != DETECTOR_VERSION or info.get("lfp") != str(recording.path)
-                            or info.get("interval_seconds") != [start, min(end, recording.duration)]
-                            or info.get("tags") != tags or info.get("settings") != self.detector_settings()
+                            or info.get("interval_seconds") != [0.0, recording.duration]
+                            or info.get("tags") != tags or info.get("settings") != options
                             or (info.get("sources") != sources and not matching_session_sources(
                                 info.get("sources"), sources, recording.session_path,
                                 read_aster_continuity(recording.session_path)))):
@@ -557,13 +504,13 @@ class LfpAnalysisControls(QWidget):
                 "lfp": str(recording.path), "xml": str(recording.xml_path) if recording.xml_stamp else "",
                 "chanmap": str(recording.map_path) if recording.map_path else "",
                 "sources": sources,
-                "targets": targets, "tags": tags, "start": start, "stop": stop,
+                "targets": targets, "tags": tags, "start": 0.0, "stop": None,
                 "output": str(destination), "local_root": str(settings.local_root_path.expanduser().absolute()),
                 "existing": str(Path(settings.existing_session_dir).expanduser().absolute())
                 if settings.existing_session_dir else "",
                 "raw_roots": [str(path) for path in raw_roots],
                 "expected": expected, "cancel_on_stdin_eof": True,
-                "settings": self.detector_settings(),
+                "settings": options,
             }
         except ImportError as exc:
             self.show_status('Install the [lfp] extra to run detection.',
@@ -578,11 +525,11 @@ class LfpAnalysisControls(QWidget):
         if existing or cleared:
             paths = "\n".join(f"{TARGETS[target][0]}: {event_path(destination, recording.basename, target)}"
                               for target in existing)
-            message = f"Range: {start:g} to {end:g} s."
+            message = f"Full recording ({recording.duration:g} s)."
             if existing:
                 message += (
                     "\nSuccessful detection will replace each listed file in full, including manual edits. "
-                    "A partial range or zero detected events still replaces the entire file.\n\n"
+                    "This also applies if no events are detected.\n\n"
                     f"{paths}"
                 )
             if cleared:
@@ -652,14 +599,12 @@ class LfpAnalysisControls(QWidget):
             self.show_status("Starting LFP detection…", "\n".join(self._results))
             self.cancel.setEnabled(True)
             self.cancel.show()
-            self.refresh()
             process.start()
         except Exception as exc:
             self.process = None
             self._release_session_locks()
             self.cancel.hide()
             self.progress.hide()
-            self.refresh()
             self.show_status("Could not start LFP detection.", str(exc))
             self.window._append_warning_log(f"Could not start LFP detection: {exc}\n")
 
@@ -767,7 +712,6 @@ class LfpAnalysisControls(QWidget):
         else:
             summary = "No event results were saved. See Log."
         self.show_status(summary, "\n".join(self._results))
-        self.refresh()
 
     def _scan_events(self) -> None:
         viewer, settings = self._event_viewer, self._event_settings
