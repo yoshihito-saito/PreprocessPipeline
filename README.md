@@ -104,8 +104,10 @@ The top-level choices start unchecked. Select any combination on one recording.
 - **Filter and reference spike signals** controls waveform processing. TTL
   artifact removal requests digital input automatically.
 - **LFP and State scoring** uses the options under **LFP & State**. State scoring
-  prepares a missing local LFP. WILD-X AP/LF alignment is unverified, so state
-  scoring is unavailable for those streams.
+  prepares a missing local LFP. For merged WILD-X NP2, select **Make LFP**
+  and/or **Run state scoring** under **LFP & State**, then check **LFP and
+  State scoring** under **Run**. Keep **Analog** off. NP1 uses its recorded
+  LF stream and requires separate AP/LF alignment evidence for state scoring.
 - **LFP Analysis** uses a compatible saved LFP or requests one. A specific sleep
   state also requires scoring. Select the detectors and assign channels first.
   If combined with a spike Run, keep the GUI open on this recording until
@@ -171,7 +173,14 @@ For merged WILD-X NP2 AP recordings the viewer can prepare a missing local
 session, MergePoints and channel map during import. This uses the original AP
 segments and the selected session map, without concatenating or copying the DAT.
 Keep the verified preview open. **Session & Events** can also prepare this
-metadata ahead of import. Spike sorting and LF generation remain unavailable
+metadata ahead of import. Merged NP2 recordings use the original full-band
+`neuropixels_ap.dat` for LFP and sleep scoring. The default 1,250 Hz LFP uses a
+fifth-order 450 Hz Butterworth low-pass in both directions, then polyphase
+resampling. Filtering stays inside each recording and the output grid follows
+merged AP sample zero. The first output row in an epoch is the first sample
+on or after its start. Boundary waveforms can be affected by edge padding.
+The separate NP1 path reads the recorded LF rate and resamples to the same
+default. Neither path changes the acquisition files. Use an external sorter
 for merged NP2 AP.
 Other acquisitions require a prepared session. Existing analysis results are
 protected. Choose a separate output folder for a new analysis.

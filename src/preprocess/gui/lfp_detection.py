@@ -17,6 +17,7 @@ from scipy.io import loadmat, savemat
 from src.preprocess.paths import reject_links, require_separate_paths
 from src.preprocess.session_lineage import read_aster_continuity, source_stamp
 from src.preprocess.transfer import file_digest
+from src.preprocess.wildx_np import independent_lf_clock
 
 from .config_model import _raw_recording_is_present
 from .lfp_recording import LfpRecording, _interval_rows, _same_metadata, _session_struct
@@ -484,7 +485,7 @@ def run_detection(request: dict, *, cancelled: Event | None = None) -> None:
     }
     targets = request["targets"]
     options = request["settings"]
-    sidecar = lfp.with_suffix(".lfp_metadata.json")
+    independent = independent_lf_clock(lfp)
     settings = {**options, "blockSeconds": BLOCK_SECONDS, "paddingSeconds": PADDING_SECONDS,
                 "verifyFiring": False}
     with tempfile.TemporaryDirectory(prefix="preprocess-dentate-") as scratch:
@@ -498,7 +499,7 @@ def run_detection(request: dict, *, cancelled: Event | None = None) -> None:
                         and lfp.with_suffix(".SleepState.states.mat").is_file())
                 use_emg = (target in {"SlowWave", "DentateSpike"} and options["metadata"]
                            and lfp.with_suffix(".EMGFromLFP.LFP.mat").is_file())
-                if sidecar.is_file() and (nrem or use_emg or state is not None):
+                if independent and (nrem or use_emg or state is not None):
                     raise ValueError("This independent LF clock has no verified AP/state alignment. Choose LFP only and All states.")
                 if nrem:
                     _sleep_intervals(recording, "NREM")

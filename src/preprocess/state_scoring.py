@@ -2568,9 +2568,10 @@ def run_state_scoring(
     session_struct: dict[str, Any],
     pulses: dict[str, Any] | None,
     config: PreprocessConfig,
+    lfp_path: Path | None = None,
 ) -> StateScoreResult:
     basepath = Path(basepath)
-    lfp_candidates = [
+    lfp_candidates = [lfp_path] if lfp_path is not None else [
         basepath / f"{basename}.lfp",
         basepath / f"{basename}.eeg",
     ]

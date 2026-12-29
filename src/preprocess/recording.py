@@ -1273,7 +1273,7 @@ def zero_selected_channels_preserve_shape(
 class _PolyphaseLfpRecording(BasePreprocessor):
     """Stream LF resampling on a fixed rational grid, then quantize once."""
 
-    def __init__(self, recording, *, sampling_frequency, up, down, scale_factor):
+    def __init__(self, recording, *, sampling_frequency, up, down, scale_factor, source_start=0):
         BasePreprocessor.__init__(self, recording, sampling_frequency=sampling_frequency, dtype="<i2")
         up, down = int(up), int(down)
         scale_factor = float(scale_factor)
@@ -1282,19 +1282,23 @@ class _PolyphaseLfpRecording(BasePreprocessor):
             self.add_recording_segment(_PolyphaseLfpRecordingSegment(
                 parent, sampling_frequency=sampling_frequency,
                 source_frequency=recording.get_sampling_frequency(),
-                up=up, down=down, scale_factor=scale_factor))
+                up=up, down=down, scale_factor=scale_factor, source_start=source_start))
         self._kwargs = dict(recording=recording, sampling_frequency=float(sampling_frequency),
-                            up=up, down=down, scale_factor=scale_factor)
+                            up=up, down=down, scale_factor=scale_factor, source_start=int(source_start))
 
 
 class _PolyphaseLfpRecordingSegment(BaseRecordingSegment):
-    def __init__(self, parent, *, sampling_frequency, source_frequency, up, down, scale_factor):
+    def __init__(self, parent, *, sampling_frequency, source_frequency, up, down, scale_factor, source_start=0):
         BaseRecordingSegment.__init__(self, sampling_frequency=sampling_frequency)
         self.parent = parent
         self.up, self.down = up, down
         self.scale_factor = scale_factor
         self.source_samples = parent.get_num_samples()
-        self.output_samples = (self.source_samples * up + down - 1) // down
+        # For a full-band AP epoch keep the global sampling phase while
+        # reflecting only this epoch's own samples at the left boundary.
+        self.prefix = int(source_start) % down
+        self.first_output = (self.prefix * up + down - 1) // down
+        self.output_samples = ((self.source_samples + self.prefix) * up + down - 1) // down - self.first_output
         half_length = 10 * max(up, down)
         self.kernel = (None if up == down else
                        signal.firwin(2 * half_length + 1, 1. / max(up, down), window=("kaiser", 5.)))
@@ -1308,11 +1312,16 @@ class _PolyphaseLfpRecordingSegment(BaseRecordingSegment):
     def get_traces(self, start_frame, end_frame, channel_indices):
         # Source starts divisible by down map to integer output indices, so
         # independently requested chunks share the same polyphase grid.
+        start_frame += self.first_output
+        end_frame += self.first_output
         source_start = max(0, ((start_frame * self.down // self.up - self.margin)
                                // self.down) * self.down)
-        source_end = min(self.source_samples,
+        source_end = min(self.source_samples + self.prefix,
                          (end_frame * self.down + self.up - 1) // self.up + self.margin)
-        traces = self.parent.get_traces(source_start, source_end, channel_indices)
+        traces = self.parent.get_traces(max(0, source_start - self.prefix),
+                                        source_end - self.prefix, channel_indices)
+        if source_start < self.prefix:
+            traces = np.pad(traces, ((self.prefix - source_start, 0), (0, 0)), mode="reflect")
         if self.kernel is not None:
             traces = signal.resample_poly(traces, self.up, self.down, axis=0,
                                           window=self.kernel, padtype="reflect")

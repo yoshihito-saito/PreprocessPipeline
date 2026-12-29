@@ -243,7 +243,7 @@ def _preserve_storage_file(path, name):
             return True
     return (path.suffix.lower() in {".dat", ".lfp", ".xml", ".rhd", ".bin"}
             or path.name.lower() == "chanmap.mat"
-            or path.name.lower().endswith(".session.mat"))
+            or path.name.lower().endswith((".session.mat", ".lfp_metadata.json")))
 
 
 def review_copy(root, destination, name, original, *, overwrite, include_dat, manual=False):
@@ -276,6 +276,8 @@ def review_copy(root, destination, name, original, *, overwrite, include_dat, ma
         if not src.exists() and recent is None:
             continue
         try:
+            if src.name == f"{name}.lfp_metadata.json" and (destination / f"{name}.lfp").exists():
+                raise ValueError("The existing Storage LFP must retain its own metadata.")
             version = _copy_stamp(src)
             if recent is not None and _product_stamp(src, version) != recent[rel]:
                 raise ValueError("Changed since analysis. Review manually.")

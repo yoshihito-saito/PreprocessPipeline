@@ -474,3 +474,17 @@ The installed preprocess-gui now follows this editable checkout. A camera check 
 - Local checks covered equivalent MergePoints with different dates, invalid AP bounds, current local GPIO versus older Storage events, protection of session and detector edits, selection at Run completion, and subsequent changes inside a sorting directory. They also covered changed inputs of identical size, a DAT edit outside the sampled blocks, reversed recording bytes, changed spike assignments and labels, unverified metrics, missing sleep-score ancestors, timestamp precision and moved Zarr reference resolution.
 - A local Storage simulation rejected a reversed Phy input for automatic and explicit DAT selection and pinned the matching file. Copying the Run record alone preserved the previous binary without assigning its digest to the new analysis. Full binary verification can add read time when reusing large recordings.
 - The package, importable version and GUI title use 0.2.0. Checked the staged diff. No real recordings, shared storage, MATLAB sessions, GPU sorting or full local suite were used for release verification. Windows symbolic link creation remains unverified locally. See the pull request for CI results.
+
+### Merged WILD-X NP2 LFP and sleep scoring
+
+1. Reuse the verified original segment order and inspect which source signals can represent low frequencies.
+2. Connect local LFP production and state scoring to the existing session workflow. Preserve segment boundaries and reject incompatible or unverified inputs.
+3. Fix the first PR check failures in interval-only plotting and two test setups for the current pipeline and stage interfaces.
+4. Review the new path independently, check its output contract, and publish only after the PR checks pass.
+
+### NP2 integration outcome
+
+- NP2 reads original full-band AP counts. NP1 reads the dedicated LF stream at its recorded rate. Both use the existing forward-backward 450 Hz Butterworth filter and polyphase resampling, defaulting to 1,250 Hz. The cutoff matches Neurocode's default, but its sinc filter has a different response. Filter each source separately, reflecting at its ends, and derive sample positions from cumulative input rows. A missing or independent LF clock does not authorize AP overlays.
+- The independent review identified per-segment rounding, a risk of attaching the wrong timing sidecar, and premature publication of session metadata. Updated the cumulative grid, session and waveform identity checks, paired transfer selection and local staging with restoration of previous files. Session refresh is deferred when coupled to NP2 LFP generation.
+- Temporary waveform and boundary checks only. Three full-band 20 kHz epochs produced 7,501 samples at 1,250 Hz, with edges 0, 2501, 5001, 7501. At 800 counts amplitude the interior 20 and 125 Hz errors stayed below one count. A 3 kHz sinusoid rounded to zero in the interior. Three dedicated LF epochs at 20000/12 Hz produced 11,253 samples with edges 0, 3751, 7503, 11253 and a 50 Hz correlation lag of zero samples in each interior. Separate constant levels remained isolated. These checks do not measure hardware timing or exclude filter transients at edges.
+- The first CI run found a missing onset key for interval-only plots and two test setups relying on obsolete interfaces. Kept the original assertions and updated the pipeline hook and upstream attempt setup. No manual GUI runs, actual sleep scoring, live storage transfers or additional local test suite for this extension. See PR #48 for remote results.

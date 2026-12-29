@@ -122,6 +122,141 @@ def prepare_preprocess_settings(settings: Any) -> dict[str, Any]:
     return payload
 
 
+def _publish_np2_outputs(root, staged, targets, before):
+    """Publish local results together. Keep recovery copies if restoration fails."""
+    import os
+    import uuid
+    from .paths import reject_links
+    from .session_lineage import source_stamp
+
+    undo = []
+    for path in before:
+        reject_links(path)
+        if source_stamp(path) != before[path]:
+            raise ValueError(f"Local session changed during LFP preparation: {path}")
+    try:
+        for path in targets:
+            src = staged / path.relative_to(root)
+            reject_links(src)
+            reject_links(path)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if not src.is_file() or source_stamp(path) != before[path]:
+                raise ValueError(f"Incomplete or changed NP2 output: {path}")
+            backup = None
+            if before[path] is not None:
+                backup = path.with_name(f".{path.name}.prior-{uuid.uuid4().hex}")
+                os.replace(path, backup)
+            undo.append((path, backup, source_stamp(src)))
+            os.replace(src, path)
+    except BaseException:
+        for path, backup, published in reversed(undo):
+            try:
+                reject_links(path)
+                if path.exists() and source_stamp(path) != published:
+                    continue
+                if backup:
+                    os.replace(backup, path)
+                elif path.exists():
+                    os.replace(path, staged / path.relative_to(root))
+            except (OSError, ValueError):
+                # Backups live outside the temporary folder for manual recovery.
+                continue
+        raise
+    for path, backup, _ in undo:
+        if backup and source_stamp(backup) == before[path]:
+            backup.unlink()
+
+
+def _prepare_np2_lfp(settings, paths, session, refresh):
+    """Stage the wideband LFP, metadata and requested sleep products on one local volume."""
+    import shutil
+    import tempfile
+    import numpy as np
+    from .gui.lfp_recording import set_np2_lfp_rate
+    from .io import atomic_write_json
+    from .paths import reject_links
+    from .segments import read_segments
+    from .session_lineage import source_stamp
+    from .state_scoring import _expected_state_score_outputs, run_state_scoring
+    from .wildx_np import write_full_band_lfp, independent_lf_clock, _NP2_FULL_BAND
+    from .wildx_sync import fingerprint, metadata
+
+    config = settings.to_preprocess_config()
+    root, name = session.parent, settings.basename
+    info = refresh[2] if refresh else read_segments(root, require_omitted=True)
+    merge = root / f"{name}.MergePoints.events.mat"
+    lfp = root / f"{name}.lfp"
+    sidecar = lfp.with_suffix(".lfp_metadata.json")
+    _, sleep_lfp, _, _, outputs = _expected_state_score_outputs(
+        basepath=root, basename=name, save_lfp_mat=config.state_save_lfp_mat,
+    )
+    before = {}
+    for path in [session, merge, root / "chanMap.mat", lfp, sidecar, *outputs, sleep_lfp]:
+        reject_links(path)
+        if path.exists() and (not path.is_file() or path.stat().st_nlink != 1):
+            raise ValueError(f"Unexpected or linked NP2 product: {path}")
+        before[path] = source_stamp(path)
+    prior = any(p.exists() for p in [*outputs, sleep_lfp])
+    overwrite_signal = config.overwrite and config.make_lfp
+    generate = overwrite_signal or not lfp.exists()
+    if prior and generate and not (config.state_score and config.overwrite):
+        raise ValueError("Existing sleep scores depend on this LFP. Include state scoring and local overwrite.")
+    if generate and (lfp.exists() or sidecar.exists()) and (
+        not overwrite_signal or not sidecar.is_file() or metadata(sidecar).get("source") != _NP2_FULL_BAND
+    ):
+        raise ValueError("Preserving an incomplete or unrecognized LFP. Review Local work.")
+
+    files = [lfp, sidecar]
+    with tempfile.TemporaryDirectory(dir=root, prefix=".np2-lfp-") as tmp:
+        stage = Path(tmp)
+        draft = stage / session.name
+        if refresh:
+            if session.read_bytes() != refresh[0]:
+                raise ValueError("Local session changed before the NP2 LFP refresh.")
+            draft.write_bytes(refresh[1])
+        else:
+            shutil.copyfile(session, draft)
+        data = set_np2_lfp_rate(draft, config.lfp_fs, overwrite=overwrite_signal)
+        targets = []
+        if generate:
+            shutil.copyfile(merge, stage / merge.name)
+            targets.extend(files)
+        signal = write_full_band_lfp(
+            paths, info, output_path=stage / lfp.name if generate else lfp,
+            lfp_fs=config.lfp_fs, overwrite=False, job_kwargs=config.job_kwargs,
+        )
+        if independent_lf_clock(signal):
+            raise ValueError("The saved LF clock is independent of this NP2 recording.")
+        if config.state_score:
+            contract = metadata(signal.with_suffix(".lfp_metadata.json"))
+            previous = contract.pop("state_scoring_input", None)
+            options = {k: v for k, v in vars(config).items() if k.startswith("state_") or
+                       k in {"sw_channels", "theta_channels", "emg_th_alpha", "useEMG_NREM"}}
+            stamp = fingerprint([contract, info["bad_channels"], options])
+            reuse = prior and not config.overwrite
+            if reuse and (previous != stamp or not all(p.is_file() for p in outputs)):
+                raise ValueError("Saved state scoring inputs differ or are incomplete. Review local overwrite.")
+            # scipy simplifies a one-cell spike group to a flat numeric vector.
+            extra = data["extracellular"]
+            if int(extra["nSpikeGroups"]) == 1:
+                group = np.empty(1, dtype=object)
+                group[0] = extra["spikeGroups"]["channels"]
+                extra["spikeGroups"]["channels"] = group
+            run_state_scoring(basepath=root if reuse else stage, basename=name, session_struct=data,
+                              lfp_path=signal, pulses=None, config=config)
+            if not reuse:
+                atomic_write_json(stage / sidecar.name, {**contract, "state_scoring_input": stamp})
+                if sidecar not in targets:
+                    targets.append(sidecar)
+                targets.extend(outputs)
+            files.extend(outputs)
+        if draft.read_bytes() != session.read_bytes():
+            targets.append(session)
+        _publish_np2_outputs(root, stage, targets, before)
+    return files
+
+
+
 def prepare_session_products(settings, *, merged_ap=None, refresh_session=False) -> list[Path]:
     """Prepare session and signal products independently of spike sorting."""
     from .behavior_output import require_local
@@ -142,7 +277,9 @@ def prepare_session_products(settings, *, merged_ap=None, refresh_session=False)
                  output / "analogin.dat", output / "digitalin.dat", output / "digitalIn.events.mat"):
         reject_links(path)
     if merged_ap is not None:
-        prior = existing_product(output, source, session.name, overwrite=p.overwrite and refresh_session)
+        needs_lfp = p.make_lfp or p.state_score
+        prior = existing_product(output, None if needs_lfp else source, session.name,
+                                 overwrite=p.overwrite and refresh_session)
         if prior is not None:
             session = prior
             merge = session.parent / merge.name
@@ -152,8 +289,8 @@ def prepare_session_products(settings, *, merged_ap=None, refresh_session=False)
         from .segments import read_segments
 
         paths, chanmap, scale, unconfirmed = merged_ap
-        if p.make_lfp or p.state_score or p.analog_inputs:
-            raise ValueError("Merged WILD-X AP supports Session & Events with Digital. Use Behavior for IMU.")
+        if p.analog_inputs:
+            raise ValueError("WILD-X NP2 does not use Analog for IMU. Clear Analog and select Behavior > IMU (WILD-X).")
         if session.exists():
             info = read_segments(session.parent, require_omitted=True)
             if [Path(row["path"]).resolve() for row in info["segments"]] != paths:
@@ -165,17 +302,22 @@ def prepare_session_products(settings, *, merged_ap=None, refresh_session=False)
             bad = set(p.reject_channels) | set(layout["chanMap0ind"][~layout["connected"]])
             if not (p.overwrite and refresh_session) and set(info["bad_channels"]) != bad:
                 raise ValueError("The local WILD-X session uses a different bad-channel selection.")
+        refresh = None
         if not session.exists() or (p.overwrite and refresh_session):
             if scale is None:
                 raise ValueError("The local session changed. Review the WILD-X recording again.")
-            prepare_local_session(output, source.resolve(), paths, [], chanmap, p.reject_channels,
-                                  scale, unconfirmed=unconfirmed, refresh=p.overwrite and refresh_session)
+            refresh = prepare_local_session(
+                output, source.resolve(), paths, [], chanmap, p.reject_channels, scale,
+                unconfirmed=unconfirmed, refresh=p.overwrite and refresh_session, defer_refresh=needs_lfp,
+            )
         files = [session, merge, session.parent / "chanMap.mat"]
         if p.digital_inputs:
             if prepare_gpio(source, output, name, save=True, overwrite=p.overwrite,
                             require_local=p.overwrite) is None:
                 raise ValueError("Missing WILD-X recording order for digital export.")
             files.append(existing_product(output, source, "digitalIn.events.mat"))
+        if needs_lfp:
+            files.extend(_prepare_np2_lfp(settings, paths, session, refresh))
         return files
 
     from copy import deepcopy

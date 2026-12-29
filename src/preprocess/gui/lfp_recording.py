@@ -18,6 +18,7 @@ import numpy as np
 from scipy.io import loadmat, savemat
 from scipy.io.matlab import MatReadError, varmats_from_mat
 
+from src.preprocess.wildx_np import independent_lf_clock
 from src.preprocess.channel_layout import channel_map_geometry_sha256
 from src.preprocess.intan_rhd import read_intan_rhd_header
 from src.preprocess.io import (
@@ -207,6 +208,8 @@ class LfpRecording:
         session = _session_struct(self.session_path)
         extra = session["extracellular"]
         _check_lfp_precision(extra)
+        if independent_lf_clock(self.path):
+            load_events = False
         count = float(extra["nChannels"])
         self.rate = float(extra["srLfp"])
         if not np.isfinite(count) or count < 1 or not count.is_integer():
@@ -373,7 +376,7 @@ class LfpRecording:
             seconds[:-1, 1], seconds[1:, 0], rtol=0, atol=tolerance,
         ):
             raise ValueError("Epochs must start at zero and be consecutive.")
-        if self.source_kind == "LFP" and len(seconds) > 1 and self.path.with_suffix(".lfp_metadata.json").is_file():
+        if self.source_kind == "LFP" and len(seconds) > 1 and independent_lf_clock(self.path):
             raise ValueError("AP MergePoints do not verify the epoch boundaries of independently recorded LF.")
         if "timestamps_samples" in data:
             raw_rate = self.rate
@@ -1505,27 +1508,7 @@ def _viewer_copy_info(recording, tags, auto_source=None, length=None, checksum=N
     return info
 
 
-def save_session_copy(recording: LfpRecording, destination: Path, tags: dict[str, list[int]], *,
-                      auto_source: str | None = None) -> None:
-    """Publish a separate Level 5 MAT only once, after fully writing its temporary file."""
-    recording.validate_assignment_save(tags)
-    source = recording.session_path
-    destination = destination.resolve()
-    if destination.exists() or destination == source.resolve():
-        raise FileExistsError(f"Choose a new filename. Existing file is protected: {destination}")
-    if not destination.name.lower().endswith(".session.mat") or ":" in destination.name:
-        raise ValueError("Use a new filename ending in .session.mat.")
-    # Re-read the live metadata before copying and reject external changes to roles.
-    source_stat = source.stat()
-    current = _session_struct(source)
-    if (recording.read_tags(current) != recording.source_tags
-            or (set(_tag_fields(current)) & set(ROLES)) != recording.source_role_fields):
-        raise ValueError("The source channel tags changed. Reopen the LFP before copying.")
-    live_extra = current["extracellular"]
-    if not _same_metadata(live_extra, recording.extra) or not _same_metadata(
-        current.get("general", {}), recording.general
-    ):
-        raise ValueError("The source LFP metadata changed. Reopen the LFP before copying.")
+def _session_fields(source):
     with source.open("rb") as handle:
         header = handle.read(128)
         if len(header) != 128 or header[126:] != b"IM" or header[124:126] != b"\0\x01":
@@ -1547,6 +1530,73 @@ def save_session_copy(recording: LfpRecording, destination: Path, tags: dict[str
     compressed = outer[0][0] == _MI_COMPRESSED
     payload = zlib.decompress(outer[0][1]) if compressed else original
     prefix, fields = _named_struct(payload)
+    return header, variables, compressed, prefix, fields
+
+
+def set_np2_lfp_rate(source: Path, rate: float, *, overwrite: bool) -> dict:
+    """Update only the local session rate, preserving other MATLAB fields verbatim."""
+    from ..behavior_output import require_local
+    from ..io import atomic_write_path
+    from ..paths import reject_links
+
+    require_local(source)
+    reject_links(source)
+    stamp = source_stamp(source)
+    session = _session_struct(source)
+    extra = session["extracellular"]
+    if not extra.get("segmentedOnly") or "recordingSegments" not in extra:
+        raise ValueError("Expected a verified segmented NP2 session.")
+    old = extra.get("srLfp")
+    if old is not None and np.size(old) and str(old).strip():
+        if float(old) == rate:
+            return session
+        if not overwrite:
+            raise ValueError("Local session has a different LFP rate. Review the rate or select local overwrite.")
+    header, variables, compressed, prefix, fields = _session_fields(source)
+    extra_prefix, extra_fields = _named_struct(fields["extracellular"])
+    extra_fields["srLfp"] = _field(float(rate))
+    fields["extracellular"] = _pack_struct(extra_prefix, extra_fields)
+    payload = _pack_struct(prefix, fields)
+    if compressed:
+        payload = _element(_MI_COMPRESSED, zlib.compress(payload))
+
+    def write(path):
+        with path.open("wb") as handle:
+            handle.write(header)
+            for name, buffer in variables:
+                handle.write(payload if name == "session" else buffer.getbuffer()[128:])
+
+    def validate(path):
+        if source_stamp(source) != stamp or float(_session_struct(path)["extracellular"]["srLfp"]) != rate:
+            raise ValueError("Session changed during LFP preparation. Reload the recording.")
+
+    atomic_write_path(source, write, validator=validate)
+    extra["srLfp"] = rate
+    return session
+
+
+def save_session_copy(recording: LfpRecording, destination: Path, tags: dict[str, list[int]], *,
+                      auto_source: str | None = None) -> None:
+    """Publish a separate Level 5 MAT only once, after fully writing its temporary file."""
+    recording.validate_assignment_save(tags)
+    source = recording.session_path
+    destination = destination.resolve()
+    if destination.exists() or destination == source.resolve():
+        raise FileExistsError(f"Choose a new filename. Existing file is protected: {destination}")
+    if not destination.name.lower().endswith(".session.mat") or ":" in destination.name:
+        raise ValueError("Use a new filename ending in .session.mat.")
+    # Re-read the live metadata before copying and reject external changes to roles.
+    source_stat = source.stat()
+    current = _session_struct(source)
+    if (recording.read_tags(current) != recording.source_tags
+            or (set(_tag_fields(current)) & set(ROLES)) != recording.source_role_fields):
+        raise ValueError("The source channel tags changed. Reopen the LFP before copying.")
+    live_extra = current["extracellular"]
+    if not _same_metadata(live_extra, recording.extra) or not _same_metadata(
+        current.get("general", {}), recording.general
+    ):
+        raise ValueError("The source LFP metadata changed. Reopen the LFP before copying.")
+    header, variables, compressed, prefix, fields = _session_fields(source)
     tag_data = fields.get("channelTags")
     try:
         tag_prefix, tag_fields = _named_struct(tag_data if tag_data is not None else _field({}))

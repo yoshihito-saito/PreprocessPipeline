@@ -503,8 +503,12 @@ def _move_local_output_to_storage(
         if not confirmed:
             raise ValueError("No eligible outputs selected.")
         verify_copy_items(src_root, dst_root, basename, confirmed, overwrite=overwrite, include_dat=move_dat)
+        selected = {row.source for row in confirmed}
+        lfp = src_root / f"{basename}.lfp"
+        sidecar = lfp.with_suffix(".lfp_metadata.json")
+        if sidecar.exists() and ((lfp in selected) != (sidecar in selected)):
+            raise ValueError("Select the WILD-X LFP and its timing metadata together.")
         if clean_after_move:
-            selected = {row.source for row in confirmed}
             if any(item.name != COPY_RECORD and item not in selected for item in src_root.iterdir()):
                 raise ValueError("Partial copy retains local files. Clear Delete local after verified copy.")
 
@@ -10521,15 +10525,16 @@ class MainWindow(QMainWindow):
         merged_ap = None
         if viewer is not None and viewer.recording.np2_ports:
             recording = viewer.recording
-            if settings.preprocess.make_lfp or settings.preprocess.state_score or settings.preprocess.analog_inputs:
-                raise ValueError("Merged WILD-X AP supports Session & Events with Digital. Use Behavior for IMU.")
+            if settings.preprocess.analog_inputs:
+                raise ValueError("Clear Analog in Session & Events for WILD-X NP2. Use Behavior > IMU (WILD-X) for motion data.")
             paths = self._aster_sort_source_paths(settings, source)
             if not recording.map_path or [c.path.resolve() for c in recording.chunks] != paths:
                 raise ValueError("Verify the selected WILD-X AP order and chanMap.")
             scale = None
             from ..products import existing_product
 
-            if existing_product(output, source, f"{output.name}.session.mat",
+            session_source = None if settings.preprocess.make_lfp or settings.preprocess.state_score else source
+            if existing_product(output, session_source, f"{output.name}.session.mat",
                                 overwrite=settings.preprocess.overwrite and self.run_session.isChecked()) is None:
                 scale = self._ap_voltage_scale(paths, [], recording.np2_ports)
                 if scale is None:
@@ -10549,7 +10554,11 @@ class MainWindow(QMainWindow):
             token = acquire_manual_session_claim(session_dir=output, owner="Session and LFP preparation")
             try:
                 refresh_session = self.run_session.isChecked()
-                files = self._behavior_job("Preparing local session and selected files…", lambda:
+                title = "Preparing local session and selected files…"
+                if merged_ap is not None and (settings.preprocess.make_lfp or settings.preprocess.state_score):
+                    title = f"Preparing WILD-X NP2 LFP at {settings.preprocess.lfp_fs:g} Hz"
+                    title += " and scoring sleep states…" if settings.preprocess.state_score else "…"
+                files = self._behavior_job(title, lambda:
                     prepare_session_products(settings, merged_ap=merged_ap, refresh_session=refresh_session))
             finally:
                 release_manual_session_claim(session_dir=output, token=token)
@@ -10585,7 +10594,7 @@ class MainWindow(QMainWindow):
         if mode in ("all", "preprocess", "preprocess_postprocess", "sorting", "sorting_postprocess") and viewer is not None and viewer.recording.np2_ports:
             QMessageBox.information(
                 self, "WILD-X AP preview",
-                "For merged NP2 recordings, use Session & Events with Digital or Behavior. "
+                "For merged NP2 recordings, use Session & Events, LFP & State, LFP Analysis or Behavior. "
                 "Spike preprocessing and sorting require NP1 acquisition metadata.",
             )
             return

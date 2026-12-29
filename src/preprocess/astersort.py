@@ -791,7 +791,8 @@ def _protect_results(base):
         raise ValueError("Existing CellExplorer results left untouched. Use a fresh processed session.")
 
 
-def prepare_local_session(base, source, paths, folders, map_path, bad_channels, scale, *, unconfirmed=False, refresh=False):
+def prepare_local_session(base, source, paths, folders, map_path, bad_channels, scale, *,
+                          unconfirmed=False, refresh=False, defer_refresh=False):
     """Stage missing WILD-X merged AP metadata beside local Behavior results, without copying DATs."""
     import os
     import shutil
@@ -815,6 +816,13 @@ def prepare_local_session(base, source, paths, folders, map_path, bad_channels, 
     prior = existing_session.read_bytes() if refresh and existing_session.is_file() else None
     if (base / f"{base.name}.dat").exists() or (existing_session.exists() and prior is None):
         raise ValueError("Use a fresh local session for the segmented WILD-X import.")
+    lfp_rate = None
+    if prior is not None and (base / f"{base.name}.lfp").is_file():
+        from scipy.io import loadmat
+        existing = loadmat(existing_session, simplify_cells=True, variable_names=["session"])["session"]
+        old = existing["extracellular"].get("srLfp")
+        if old is not None and np.size(old) and str(old).strip():
+            lfp_rate = float(old)
     ap = merged_ap_layout(paths)
     rate, width, counts, _ = ap
     merge = _merged_ap_timeline(paths, layout=ap)
@@ -848,7 +856,7 @@ def prepare_local_session(base, source, paths, folders, map_path, bad_channels, 
         xml = SessionXmlMeta(None, None, "Original WILD-X AP segments", "AsterSort", ordered, ordered, bad)
         session = build_session_struct(
             source_basepath=source, local_basepath=base, session_basepath_mode="local", basename=name,
-            dat_path=None, sr=rate, sr_lfp=None, n_channels=width, bad_channels_1based=[c+1 for c in bad],
+            dat_path=None, sr=rate, sr_lfp=lfp_rate, n_channels=width, bad_channels_1based=[c+1 for c in bad],
             merge_data=merge, xml_meta=xml, detect_sorting=False,
         )
         n = len(paths)
@@ -888,6 +896,9 @@ def prepare_local_session(base, source, paths, folders, map_path, bad_channels, 
             if key == session_name and prior is not None:
                 if target.read_bytes() != prior:
                     raise ValueError(f"Local session changed during refresh: {target}")
+                if defer_refresh:
+                    # The caller will publish the session with the matching LFP.
+                    return prior, (stage / key).read_bytes(), info
                 os.replace(stage / key, target)
             else:
                 os.link(stage / key, target)

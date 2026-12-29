@@ -7,6 +7,8 @@ from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 
+from src.preprocess.wildx_np import independent_lf_clock
+
 import numpy as np
 from PySide6.QtCore import QElapsedTimer, QFileSystemWatcher, QPointF, QRectF, QSignalBlocker, QTimer, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QImage, QMouseEvent, QPainter, QPainterPath, QPen, QPixmap
@@ -998,7 +1000,7 @@ class EpochOverview(QWidget):
             and (getattr(recording, "acquisition_clock_verified", False) or recording.filter_edges is not None)
         )
         if (recording.event_timeline_verified and not raw_epochs_verified
-                and not recording.path.with_suffix(".lfp_metadata.json").is_file()):
+                and not independent_lf_clock(recording.path)):
             for index, epoch in enumerate(recording.session_epochs, 1):
                 try:
                     start, stop = float(epoch["startTime"]), float(epoch["stopTime"])

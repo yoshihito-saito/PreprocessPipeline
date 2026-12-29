@@ -540,21 +540,13 @@ def _recorded_lfp_metadata(recordings: list[WildxNpRecording], lfp_fs: float) ->
     source_gain = nominal_gain_to_uV(first, "lfp")
     output_gain = nominal_gain_to_uV(first, "ap")
     source_counts = [recording.lfp_sample_count for recording in recordings]
-    output_counts = [(count * ratio.numerator + ratio.denominator - 1) // ratio.denominator
-                     for count in source_counts]
     source_edges = np.r_[0, np.cumsum(source_counts)]
-    output_edges = np.r_[0, np.cumsum(output_counts)]
+    output_edges = (source_edges * ratio.numerator + ratio.denominator - 1) // ratio.denominator
+    output_counts = np.diff(output_edges).tolist()
     return {
         "format": "WILDX NP derived LFP", "format_version": 1,
         "source": "recorded WILDX NP LF", "dtype": "<i2", "num_channels": first.num_channels,
-        "sampling_frequency": output_rate, "source_sampling_frequency": float(source_rate),
-        "source_rate_numerator": source_rate.numerator, "source_rate_denominator": source_rate.denominator,
-        "resample_up": ratio.numerator, "resample_down": ratio.denominator,
-        "lowpass": {"type": "Butterworth", "order": 5, "cutoff_hz": 450.,
-                    "direction": "forward-backward", "intermediate_dtype": "float32"},
-        "resample": {"method": "polyphase FIR", "window": ["kaiser", 5.],
-                     "half_length": 10 * max(ratio.numerator, ratio.denominator),
-                     "padtype": "reflect", "processing_overlap_ms": 100.},
+        **_lfp_filter_metadata(source_rate, output_rate, ratio),
         "gain_to_uV": output_gain, "source_gain_to_uV": source_gain,
         "count_scale_factor": source_gain / output_gain,
         "binary_units": "AP-equivalent counts", "source_binary_units": "ADC counts",
@@ -562,7 +554,7 @@ def _recorded_lfp_metadata(recordings: list[WildxNpRecording], lfp_fs: float) ->
         "integer_conversion": "round to nearest even; reject int16 overflow",
         "gain_calibration_applied": False, "adc_calibration_status": "unknown",
         "source_adc_zero_code": 0 if first.metadata["codes"] == SIGNED_CODES else None,
-        "time_origin": "first saved LF row in each segment", "ap_alignment_verified": False,
+        "time_origin": "first saved row on concatenated recorded LF grid", "ap_alignment_verified": False,
         "source_files": [str(recording.lfp_path) if recording.lfp_path else None for recording in recordings],
         "epoch_names": [recording.epoch_name for recording in recordings],
         "source_sample_counts": source_counts, "sample_counts": output_counts,
@@ -570,8 +562,8 @@ def _recorded_lfp_metadata(recordings: list[WildxNpRecording], lfp_fs: float) ->
         "source_concatenated_sample_intervals": np.column_stack((source_edges[:-1], source_edges[1:])).tolist(),
         "concatenated_sample_intervals": np.column_stack((output_edges[:-1], output_edges[1:])).tolist(),
         "sample_interval_convention": "zero-based half-open",
-        "output_length_rule": "ceil(source_samples * up / down) independently per segment",
-        "sample_index_mapping": "source_position = local_output_sample * down / up",
+        "output_length_rule": "ceil(cumulative LF samples * up / down) at each boundary",
+        "sample_index_mapping": "merged LF row = merged output row * down / up",
         "ap_time_axis_resampling_applied": False,
     }
 
@@ -703,7 +695,7 @@ def prepare_session_metadata(
         "sample_interval_convention": "zero-based, half-open [start, stop)",
         "time_axis": "concatenated saved AP samples / AP sampling frequency; real gaps omitted",
         "pc_time_required": False, "ap_lfp_alignment_verified": False,
-        "lfp_time_origin": "first saved LF row in each segment; source and resampled LF ranges in lfp_output_contract",
+        "lfp_time_origin": "first saved row on concatenated recorded LF grid; source and resampled LF ranges in lfp_output_contract",
         "boundary_policy": {"preprocess_filter": "independent segment and probe views before concatenation",
                             "sorter_filter": "Kilosort4 may internally filter across concatenated boundaries",
                             "sorter_spikes": "raw Phy arrays retained without automatic boundary exclusion",
@@ -719,19 +711,179 @@ def prepare_session_metadata(
         atomic_write_json(metadata_path, payload)
     return xml_path, chanmap_path
 
+_NP2_FULL_BAND = "WILD-X NP2 full-band AP"
+
+
+def _lfp_filter_metadata(source_rate, output_rate, ratio):
+    return {
+        "sampling_frequency": output_rate, "source_sampling_frequency": float(source_rate),
+        "source_rate_numerator": source_rate.numerator, "source_rate_denominator": source_rate.denominator,
+        "resample_up": ratio.numerator, "resample_down": ratio.denominator,
+        "lowpass": {"type": "Butterworth", "order": 5, "cutoff_hz": 450.,
+                    "direction": "forward-backward", "intermediate_dtype": "float32"},
+        "resample": {"method": "polyphase FIR", "window": ["kaiser", 5.],
+                     "half_length": 10 * max(ratio.numerator, ratio.denominator),
+                     "padtype": "reflect", "processing_overlap_ms": 100.},
+    }
+
+
+def independent_lf_clock(lfp: Path) -> bool:
+    """Only a derived NP2 grid can use AP-bound events and sleep states."""
+    from scipy.io import loadmat
+    from .transfer import file_evidence
+
+    sidecar = lfp.with_suffix(".lfp_metadata.json")
+    merge = lfp.with_suffix(".MergePoints.events.mat")
+    if not sidecar.is_file():
+        if (lfp.parent / "wildx_np_metadata.json").is_file():
+            return True
+        if merge.is_file() and lfp.suffix.lower() == ".lfp":
+            source = loadmat(merge, simplify_cells=True, variable_names=["MergePoints"])["MergePoints"]
+            if "sourceEpochs" in source:
+                return True
+        return False
+    data = _json(sidecar)
+    if data.get("source") != _NP2_FULL_BAND:
+        return True
+    source = loadmat(merge, simplify_cells=True)["MergePoints"]
+    epochs = np.atleast_1d(source.get("sourceEpochs", [])).tolist()
+    files = [Path(item["sourceFile"]).resolve() for item in epochs]
+    if not files or files != [Path(p).resolve() for p in data["source_files"]]:
+        raise ValueError("NP2 LFP input paths or order do not match MergePoints.")
+    rows = np.atleast_2d(source["timestamps_samples"])
+    up, down = data["resample_up"], data["resample_down"]
+    rate = data["source_sampling_frequency"]
+    if (data.get("ap_alignment_verified") is not True or data.get("format") != "WILDX NP derived LFP"
+            or data.get("format_version") != 1 or up <= 0 or down <= 0 or data["dtype"] != "<i2"
+            or rate * up != data["sampling_frequency"] * down
+            or not np.array_equal(rows, data["source_concatenated_sample_intervals"])
+            or not np.array_equal(np.atleast_2d(source["timestamps"]), rows / rate)
+            or not np.array_equal((rows.astype(np.int64) * up + down - 1) // down,
+                                  data["concatenated_sample_intervals"])
+            or data.get("output_sample_sha256") != file_evidence(lfp)["sample_sha256"]
+            or lfp.stat().st_size != data["concatenated_sample_intervals"][-1][1] * data["num_channels"] * 2):
+        raise ValueError("The NP2 LFP sampling grid disagrees with its original AP epochs.")
+    return False
+
+
+def _full_band_metadata(paths, info, output_rate):
+    from fractions import Fraction
+    from .transfer import file_evidence
+
+    rate = float(info["rate"])
+    if not rate.is_integer() or not float(output_rate).is_integer() or not 900 < output_rate < rate:
+        raise ValueError("Choose an integer NP2 LFP rate above 900 Hz and below the wideband rate.")
+    ratio = Fraction(int(output_rate), int(rate))
+    up, down = ratio.numerator, ratio.denominator
+    rows = info["segments"]
+    bounds = np.asarray([(r["start"], r["stop"]) for r in rows], dtype=np.int64)
+    grid = (bounds * up + down - 1) // down
+    if (not rows or len(paths) != len(rows) or bounds[0, 0] != 0
+            or not np.array_equal(bounds[1:, 0], bounds[:-1, 1])
+            or np.any(bounds[:, 1] - bounds[:, 0] < 2) or np.any(grid[:, 1] <= grid[:, 0])):
+        raise ValueError("The selected NP2 segments cannot form a continuous LFP grid.")
+    evidence = []
+    for path, row in zip(paths, rows, strict=True):
+        if path.name != "neuropixels_ap.dat" or path.resolve() != Path(row["path"]).resolve():
+            raise ValueError("NP2 LFP requires the original, ordered wideband files.")
+        status = path.parent / ("np2_sd_export_status.txt" if (path.parent / "dat_merge.json").is_file()
+                                else "neuropixels_np2usb_status.txt")
+        if not status.is_file() or _read_key_values(status).get("sample_encoding") != "np2_signed_nominal_v1":
+            raise ValueError(f"Cannot verify NP2 full-band encoding in {status}. NP1 requires its recorded LF file.")
+        proof = file_evidence(path)
+        if (proof["size"] != (row["stop"] - row["start"]) * info["channels"] * 2
+                or proof["mtime_ns"] != row["mtime_ns"]):
+            raise ValueError(f"Original NP2 recording changed: {path}")
+        evidence.append({k: proof[k] for k in ("size", "mtime_ns", "sample_sha256")})
+    gain = float(info["gain"][0][0])
+    if not np.all(np.asarray(info["gain"]) == gain) or not np.all(np.asarray(info["offset"]) == info["offset"][0][0]):
+        raise ValueError("The NP2 session must have consistent calibration across channels and epochs.")
+    return {
+        "format": "WILDX NP derived LFP", "format_version": 1, "source": _NP2_FULL_BAND,
+        "dtype": "<i2", "num_channels": info["channels"], "ap_alignment_verified": True,
+        **_lfp_filter_metadata(Fraction(int(rate)), float(output_rate), ratio),
+        "source_gain_to_uV": gain, "gain_to_uV": gain, "count_scale_factor": 1.,
+        "offset_to_uV": float(info["offset"][0][0]), "binary_units": "AP counts",
+        "source_files": [str(p.resolve()) for p in paths], "input_evidence": evidence,
+        "epoch_names": [r["name"] for r in rows],
+        "source_concatenated_sample_intervals": bounds.tolist(),
+        "concatenated_sample_intervals": grid.tolist(),
+        "source_sample_counts": (bounds[:, 1] - bounds[:, 0]).tolist(),
+        "sample_counts": (grid[:, 1] - grid[:, 0]).tolist(),
+        "sample_interval_convention": "zero-based half-open",
+        "sample_index_mapping": "merged AP row = merged LFP row * down / up",
+    }
+
+
+def write_full_band_lfp(paths, info, *, output_path, lfp_fs, overwrite, job_kwargs):
+    """NP2 records one unfiltered stream. Never feed a spike-processed DAT here."""
+    from .behavior_output import require_local
+    from .disk_space import require_disk_space
+    from .io import atomic_write_json
+    from .paths import reject_links
+    from .transfer import file_evidence
+
+    require_local(output_path)
+    sidecar = output_path.with_suffix(".lfp_metadata.json")
+    for path in (output_path, sidecar):
+        reject_links(path)
+    metadata = _full_band_metadata(paths, info, lfp_fs)
+    expected = sum(metadata["sample_counts"]) * info["channels"] * 2
+    if output_path.exists() or sidecar.exists():
+        saved = _json(sidecar) if sidecar.is_file() else {}
+        if saved.get("source") != _NP2_FULL_BAND:
+            raise ValueError("Preserving an unrecognized or independently recorded LF file. Choose fresh Local work.")
+        if not overwrite:
+            saved.pop("state_scoring_input", None)
+            digest = saved.pop("output_sample_sha256", None)
+            if (saved != metadata or not output_path.is_file() or output_path.stat().st_size != expected
+                    or file_evidence(output_path)["sample_sha256"] != digest):
+                raise ValueError("The existing NP2 LFP differs from this recording. Check Local work or select overwrite.")
+            return output_path
+    require_disk_space(output_path.parent, {"NP2 LFP": expected}, stage="NP2 LFP")
+    _write_filtered_lfp(paths, metadata, output_path, overwrite, job_kwargs)
+    if output_path.stat().st_size != expected or metadata != _full_band_metadata(paths, info, lfp_fs):
+        raise ValueError("NP2 input or output changed during LFP creation. Check the recording before using this LFP.")
+    metadata["output_sample_sha256"] = file_evidence(output_path)["sample_sha256"]
+    atomic_write_json(sidecar, metadata)
+    return output_path
+
+
+def _write_filtered_lfp(paths, metadata, output_path, overwrite, job_kwargs):
+    from scipy import signal
+    import spikeinterface.preprocessing as spre
+    from .recording import (
+        _PolyphaseLfpRecording, load_subsession_recordings,
+        concatenate_recordings_si, write_concatenated_dat,
+    )
+
+    inputs = load_subsession_recordings(
+        paths,
+        sampling_frequency=metadata["source_sampling_frequency"],
+        num_channels=metadata["num_channels"], dtype="<i2",
+        gain_to_uV=metadata["source_gain_to_uV"], offset_to_uV=metadata.get("offset_to_uV", 0.))
+    sos = signal.iirfilter(5, 450., btype="lowpass", ftype="butter",
+                          fs=metadata["source_sampling_frequency"], output="sos")
+    outputs = []
+    for index, recording in enumerate(inputs):
+        start = metadata["source_concatenated_sample_intervals"][index][0]
+        filtered = spre.filter(recording, coeff=sos, filter_mode="sos",
+                               direction="forward-backward", dtype="float32")
+        outputs.append(_PolyphaseLfpRecording(
+            filtered, sampling_frequency=metadata["sampling_frequency"],
+            up=metadata["resample_up"], down=metadata["resample_down"],
+            scale_factor=metadata["count_scale_factor"], source_start=start))
+    write_concatenated_dat(
+        recording=concatenate_recordings_si(outputs), output_dat_path=output_path,
+        dtype="int16", overwrite=overwrite, job_kwargs=job_kwargs)
+
 
 def write_recorded_lfp(
     recordings: list[WildxNpRecording], *, output_path: Path, lfp_fs: float,
     overwrite: bool, job_kwargs: dict,
 ) -> Path:
     """Low-pass/resample saved LF independently per segment in AP storage units."""
-    from scipy import signal
-    import spikeinterface.preprocessing as spre
     from .io import atomic_write_json
-    from .recording import (
-        _PolyphaseLfpRecording, load_subsession_recordings,
-        concatenate_recordings_si, write_concatenated_dat,
-    )
 
     first = recordings[0]
     if any(recording.lfp_path is None or recording.lfp_sample_count < 2 for recording in recordings):
@@ -746,24 +898,7 @@ def write_recorded_lfp(
             if not metadata_path.exists() or output_path.stat().st_size != expected_bytes:
                 raise ValueError(f"Existing LFP lacks matching processing metadata or sample count: {output_path}")
             return output_path
-    inputs = load_subsession_recordings(
-        [recording.lfp_path for recording in recordings],
-        sampling_frequency=metadata["source_sampling_frequency"],
-        num_channels=first.num_channels, dtype="<i2",
-        gain_to_uV=metadata["source_gain_to_uV"], offset_to_uV=0.)
-    sos = signal.iirfilter(5, 450., btype="lowpass", ftype="butter",
-                          fs=metadata["source_sampling_frequency"], output="sos")
-    outputs = []
-    for recording in inputs:
-        filtered = spre.filter(recording, coeff=sos, filter_mode="sos",
-                               direction="forward-backward", dtype="float32")
-        outputs.append(_PolyphaseLfpRecording(
-            filtered, sampling_frequency=metadata["sampling_frequency"],
-            up=metadata["resample_up"], down=metadata["resample_down"],
-            scale_factor=metadata["count_scale_factor"]))
-    write_concatenated_dat(
-        recording=concatenate_recordings_si(outputs), output_dat_path=output_path,
-        dtype="int16", overwrite=overwrite, job_kwargs=job_kwargs)
+    _write_filtered_lfp([r.lfp_path for r in recordings], metadata, output_path, overwrite, job_kwargs)
     atomic_write_json(metadata_path, metadata)
     return output_path
 

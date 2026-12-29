@@ -22,6 +22,7 @@ from scipy.io.matlab import MatReadError
 from src.preprocess.paths import reject_links
 from src.preprocess.session_lineage import matching_session_sources, read_aster_continuity
 from src.preprocess.transfer import file_digest
+from src.preprocess.wildx_np import independent_lf_clock
 
 from .background import start_background_read
 from .lfp_detection import (
@@ -276,7 +277,7 @@ class LfpAnalysisControls(QWidget):
             return adopted
         if not recording.event_mergepoints_current():
             raise ValueError("DAT MergePoints changed. Reload signal preview from the Recording menu.")
-        independent_lf = lfp.path.with_suffix(".lfp_metadata.json").is_file()
+        independent_lf = independent_lf_clock(lfp.path)
         raw_edges = (0, *accumulate(chunk.samples for chunk in recording.chunks))
         if len(recording.chunks) == 1 and recording.filter_edges is not None:
             raw_edges = recording.filter_edges
@@ -499,7 +500,7 @@ class LfpAnalysisControls(QWidget):
                         and recording.path.with_suffix(".SleepState.states.mat").is_file())
             use_emg = (bool({"SlowWave", "DentateSpike"}.intersection(targets)) and use_metadata
                        and recording.path.with_suffix(".EMGFromLFP.LFP.mat").is_file())
-            if recording.path.with_suffix(".lfp_metadata.json").is_file() and (
+            if independent_lf_clock(recording.path) and (
                 state != "All" or use_nrem or use_emg
             ):
                 raise ValueError("Choose All states and clear saved sleep / EMG for this independent LFP clock.")
@@ -968,7 +969,7 @@ class LfpAnalysisControls(QWidget):
     def _legacy_events_match(folder: Path, recording, matching: LfpRecording | None) -> bool:
         if (folder == recording.basepath and recording.event_timeline_verified
                 and recording.source_kind == "DAT" and recording.event_mergepoints_current()
-                and not (folder / f"{recording.basename}.lfp_metadata.json").is_file()):
+                and not independent_lf_clock(folder / f"{recording.basename}.lfp")):
             return True
         if matching is None:
             return False
