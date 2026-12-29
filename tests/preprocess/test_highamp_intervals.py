@@ -106,6 +106,63 @@ def test_interval_merge_checkbox_round_trips_from_gui(tmp_path, monkeypatch) -> 
         application.processEvents()
 
 
+def test_highamp_filters_once_across_excluded_columns(tmp_path, monkeypatch) -> None:
+    from spikeinterface.preprocessing.filter import FilterRecordingSegment
+    from src.preprocess.metafile import PreprocessConfig
+
+    raw = tmp_path / "raw" / "session"
+    epoch = raw / "epoch"
+    epoch.mkdir(parents=True)
+    traces = np.random.default_rng(0).integers(-100, 101, size=(2048, 8), dtype=np.int16)
+    traces.tofile(epoch / "amplifier.dat")
+    np.arange(len(traces), dtype=np.int32).tofile(epoch / "time.dat")
+    xml = raw / "session.xml"
+    xml.write_text(
+        "<session><acquisitionSystem><nChannels>8</nChannels><samplingRate>20000</samplingRate>"
+        "</acquisitionSystem></session>"
+    )
+    chanmap = raw / "chanMap.mat"
+    ids = np.arange(8)
+    good = [0, 2, 5, 6, 7]
+    savemat(chanmap, {
+        "chanMap": ids + 1, "chanMap0ind": ids, "connected": np.isin(ids, good),
+        "xcoords": ids * 30, "ycoords": np.zeros(8), "kcoords": [1, 1, 1, 2, 2, 3, 3, 3],
+        "probe_ids": np.ones(8),
+    })
+    config = PreprocessConfig(
+        basepath=raw, localpath=tmp_path / "out", xml_path=xml, chanmap_mat_path=chanmap,
+        artifact_highamp_group_mode="shank", highamp_merge_intervals=True,
+        highamp_estimate_windows=1, highamp_estimate_window_s=0.05, highamp_n_jobs=1,
+        make_lfp=False, job_kwargs={"n_jobs": 1, "chunk_duration": "1s"},
+    )
+    detect = preprocess_pipeline.detect_high_amplitude_artifacts
+    get_traces = FilterRecordingSegment.get_traces
+    requests = []
+
+    def count_window(self, start_frame, end_frame, channel_indices):
+        result = get_traces(self, start_frame, end_frame, channel_indices)
+        requests.append((start_frame, end_frame, result.shape[1]))
+        return result
+
+    def inspect_input(recording, **kwargs):
+        np.testing.assert_array_equal(recording.get_channel_ids(), good)
+        np.testing.assert_array_equal(recording.get_property("group"), [0, 0, 2, 2, 2])
+        assert recording.get_channel_offsets().dtype == np.dtype("float64")
+        with monkeypatch.context() as observer:
+            observer.setattr(FilterRecordingSegment, "get_traces", count_window)
+            return detect(recording, **kwargs)
+
+    monkeypatch.setattr(preprocess_pipeline, "detect_high_amplitude_artifacts", inspect_input)
+    result = preprocess_pipeline.run_preprocess_session(config)
+    # Two shorter threshold windows, then one full-width scan of this recording.
+    assert [(stop - start, width) for start, stop, width in requests] == [
+        (1000, len(good)), (1000, len(good)), (len(traces), len(good)),
+    ]
+    event = loadmat(result.intermediate_dat_paths["artifact_high_events"], simplify_cells=True)["artifactHigh"]
+    np.testing.assert_array_equal(event["display_scope"]["dat_columns"], good)
+    np.testing.assert_array_equal(event["recording_channel_ids0"], ids)
+
+
 def test_pipeline_saves_merged_intervals_and_reuses_them(tmp_path, monkeypatch) -> None:
     raw = tmp_path / "raw" / "session"
     epoch = raw / "epoch"

@@ -234,31 +234,23 @@ def detect_high_amplitude_artifacts(
         for gid in unique_groups
         for start in group_estimation_starts[int(gid)]
     ]
-    threshold_batch_size = max(1, int(effective_n_jobs(n_jobs)))
-    threshold_window_items = []
+    threshold_samples_by_group = {int(gid): [] for gid in unique_groups}
     threshold_progress = _make_progress(
         total=len(threshold_tasks),
         desc="Estimating thresholds",
         disable=False,
     )
-    for batch_start in range(0, len(threshold_tasks), threshold_batch_size):
-        task_batch = threshold_tasks[batch_start: batch_start + threshold_batch_size]
-        batch_items = Parallel(n_jobs=n_jobs, backend="loky")(
-            delayed(_estimate_threshold_for_window_inner)(
-                gid,
-                group_to_inds[gid],
-                start,
-                ch_ids,
-            )
-            for gid, start in task_batch
-        )
-        threshold_window_items.extend(batch_items)
-        threshold_progress.update(len(task_batch))
-    threshold_progress.close()
-    threshold_samples_by_group = {int(gid): [] for gid in unique_groups}
-    for gid, abs_vals in threshold_window_items:
+    # The ordered generator keeps the sampled window order while letting a
+    # free worker start its next window without waiting for the whole batch.
+    windows = Parallel(n_jobs=n_jobs, backend="loky", return_as="generator")(
+        delayed(_estimate_threshold_for_window_inner)(gid, group_to_inds[gid], start, ch_ids)
+        for gid, start in threshold_tasks
+    )
+    for gid, abs_vals in windows:
         if abs_vals.size > 0:
             threshold_samples_by_group[int(gid)].append(abs_vals)
+        threshold_progress.update(1)
+    threshold_progress.close()
     thresholds = {}
     for gid in unique_groups:
         pool_abs = threshold_samples_by_group[int(gid)]

@@ -37,6 +37,7 @@ from .recording import (
     load_binary_recording,
     load_subsession_recordings,
     preprocess_selected_channels_preserve_shape,
+    select_recording_channels,
     zero_selected_channels_preserve_shape,
     write_concatenated_dat_analogin,
     write_concatenated_dat_digitalin,
@@ -1095,30 +1096,44 @@ def run_preprocess_session(
     else:
         channel_ids_for_processing = list(range(effective_n_channels))
 
-    good_channels_0based = [int(ch) for ch in channel_ids_for_processing if int(ch) not in set(bad_0)]
+    excluded = set(bad_0)
+    good_columns = [i for i, ch in enumerate(channel_ids_for_processing) if ch not in excluded]
+    good_channels_0based = [channel_ids_for_processing[i] for i in good_columns]
     recording_preprocessed = recording_raw
     artifact_ttl_timestamps_sec = np.empty(0, dtype=np.float64)
     artifact_high_timestamps_sec = np.empty(0, dtype=np.float64)
     artifact_high_group_ids = np.empty(0, dtype=np.int64)
     _step("Run CMR preprocess (optional)")
+    existing_high_events_path = output_dir / f"{basename}.artifactHigh.events.mat"
+    reuse_high_events = highamp_artifact_enabled and existing_high_events_path.exists() and not config.overwrite
+    # A common reference requests the full bandpass window for each good-column
+    # run. Without a reference, filtering the runs separately limits peak memory.
+    filter_in_highamp = (
+        highamp_artifact_enabled
+        and not (ttl_artifact_enabled or reuse_high_events)
+        and str(config.reference).strip().lower() in {"local", "global"}
+        and len(good_columns) > 1
+        and good_columns[-1] - good_columns[0] + 1 > len(good_columns)
+    )
     if config.do_preprocess and (config.save_concatenated_dat or ttl_artifact_enabled or highamp_artifact_enabled):
-        if hasattr(recording_raw, "get_channel_ids"):
+        filter_options = dict(
+            bandpass_min_hz=config.bandpass_min_hz,
+            bandpass_max_hz=config.bandpass_max_hz,
+            reference=config.reference,
+            local_radius_um=config.local_radius_um,
+        )
+        if filter_in_highamp:
+            # Assign groups on a separate full-width view before selecting good
+            # channels so even a completely excluded shank retains its ID slot.
+            recording_preprocessed = select_recording_channels(recording_raw, channel_ids_for_processing)
+        elif hasattr(recording_raw, "get_channel_ids"):
             recording_preprocessed = preprocess_selected_channels_preserve_shape(
                 recording_raw=recording_raw,
                 selected_channel_ids=good_channels_0based,
-                bandpass_min_hz=config.bandpass_min_hz,
-                bandpass_max_hz=config.bandpass_max_hz,
-                reference=config.reference,
-                local_radius_um=config.local_radius_um,
+                **filter_options,
             )
         else:
-            recording_preprocessed = apply_preprocessing(
-                recording_raw=recording_raw,
-                bandpass_min_hz=config.bandpass_min_hz,
-                bandpass_max_hz=config.bandpass_max_hz,
-                reference=config.reference,
-                local_radius_um=config.local_radius_um,
-            )
+            recording_preprocessed = apply_preprocessing(recording_raw=recording_raw, **filter_options)
     if (ttl_artifact_enabled or highamp_artifact_enabled) and not config.do_preprocess:
         raise ValueError(
             "Artifact removal requires CMR output. Set do_preprocess=True when "
@@ -1254,8 +1269,7 @@ def run_preprocess_session(
 
     _step("Run high-amplitude artifact removal (optional)")
     if highamp_artifact_enabled:
-        existing_high_events_path = output_dir / f"{basename}.artifactHigh.events.mat"
-        if existing_high_events_path.exists() and not config.overwrite:
+        if reuse_high_events:
             print(f"Reusing high-amplitude artifact events and applying removal: {existing_high_events_path}")
             event_struct = loadmat(existing_high_events_path, simplify_cells=True).get("artifactHigh")
             if not isinstance(event_struct, dict):
@@ -1316,6 +1330,14 @@ def run_preprocess_session(
             )
 
             def _apply_highamp_artifacts(rec_sel):
+                if filter_in_highamp:
+                    raw_offsets = rec_sel.get_channel_offsets()
+                    rec_sel = apply_preprocessing(recording_raw=rec_sel, **filter_options)
+                    # SI resets filtered offsets to integer zero. Preserve the
+                    # dtype promotion from the original merge with raw columns.
+                    if raw_offsets is not None:
+                        offsets = rec_sel.get_channel_offsets()
+                        rec_sel.set_channel_offsets(offsets.astype(np.result_type(offsets, raw_offsets), copy=False))
                 detected = detect_high_amplitude_artifacts(
                     rec_sel,
                     by_group=(highamp_group_mode != "all"),
