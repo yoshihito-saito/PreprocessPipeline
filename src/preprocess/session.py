@@ -270,7 +270,7 @@ def build_session_struct(
     local_basepath: Path,
     session_basepath_mode: str,
     basename: str,
-    dat_path: Path,
+    dat_path: Path | None,
     dat_dtype: str = "int16",
     sr: float,
     sr_lfp: float | None,
@@ -290,7 +290,8 @@ def build_session_struct(
     else:
         animal_name = source_basepath.name
 
-    n_samples = _compute_sample_count(dat_path=dat_path, n_channels=n_channels, dtype=dat_dtype)
+    n_samples = (int(merge_data.timestamps_samples[-1, 1]) if dat_path is None else
+                 _compute_sample_count(dat_path=dat_path, n_channels=n_channels, dtype=dat_dtype))
     duration = float(n_samples) / float(sr)
 
     anat_groups = _as_1based_group_arrays(xml_meta.anatomical_groups_0based, n_channels)
@@ -406,6 +407,11 @@ def save_session_mat(path: Path, session_struct: dict[str, Any], *, overwrite: b
             extracellular = existing["extracellular"]
             expected_general = session_struct["general"]
             expected_extra = session_struct["extracellular"]
+            if bool(extracellular.get("segmentedOnly")) != bool(expected_extra.get("segmentedOnly")):
+                raise ValueError("Incompatible concatenated DAT mode")
+            if "recordingSegments" in extracellular or expected_extra.get("segmentedOnly"):
+                if extracellular.get("recordingSegments") != expected_extra.get("recordingSegments"):
+                    raise ValueError("Existing session refers to different source segments")
             same_identity = str(general["name"]) == str(expected_general["name"])
             same_extra = all(
                 np.isclose(float(np.asarray(extracellular[key]).reshape(-1)[0]), float(np.asarray(expected_extra[key]).reshape(-1)[0]))

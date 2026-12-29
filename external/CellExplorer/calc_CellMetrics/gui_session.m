@@ -716,7 +716,9 @@ uiwait(UI.fig)
 % % % % % % % % % % % % % % % % % % % % %
 
     function generateSessionTemplate(~,~)
-        readBackFields;
+        if ~tryReadBackFields
+            return
+        end
         listing = fieldnames(session);
         filename1 = session.general.name;
         output = dialog_general('dialog_title','Create template file','list_options',listing,'list_title','Select the data types to save to the template file','list_value',1:numel(listing),'list_max',numel(listing),'text1_value',filename1,'text1_title','Filename (*.session.mat)');
@@ -873,7 +875,13 @@ uiwait(UI.fig)
                         else
                             string1 = '';
                         end
-                        fields1.(animalMetaType.field_names{i}) = uicontrol('Parent',UI.dialog.animal,'Style', 'Edit','Tag',animalMetaType.field_names{i}, 'String', string1, 'Position', [10, numel(animalMetaType.field_names)*50+50-i*50, 300, 25],'HorizontalAlignment','left');
+                        editField = uicontrol('Parent',UI.dialog.animal,'Style', 'Edit','Tag',animalMetaType.field_names{i}, 'Position', [10, numel(animalMetaType.field_names)*50+50-i*50, 300, 25],'HorizontalAlignment','left');
+                        if strcmp(animalMetaType.column_format{i},'numeric')
+                            setNumericEdit(editField,string1);
+                        else
+                            editField.String = string1;
+                        end
+                        fields1.(animalMetaType.field_names{i}) = editField;
                         
                     elseif strcmp(animalMetaType.field_style{i},'popup')
                         
@@ -966,7 +974,18 @@ uiwait(UI.fig)
                 end
                 if strcmp(animalMetaType.field_style{i},'edit')
                     if strcmp(animalMetaType.column_format{i},'numeric')
-                        session.animal.(src.Tag){entry}.(animalMetaType.field_names{i}) = str2num(fields1.(animalMetaType.field_names{i}).String);
+                        fieldName = animalMetaType.field_names{i};
+                        control = fields1.(fieldName);
+                        [unchanged,value] = originalEditValue(control);
+                        if ~unchanged || ~(isnumeric(value) || islogical(value))
+                            [isLiteral,parsed] = numericEditLiteral(control.String,value);
+                            if ~isLiteral
+                                parsed = str2num(control.String);
+                                rejectLargeFloatingEdit(parsed);
+                            end
+                            value = parsed;
+                        end
+                        session.animal.(src.Tag){entry}.(fieldName) = value;
                     else
                         session.animal.(src.Tag){entry}.(animalMetaType.field_names{i}) = fields1.(animalMetaType.field_names{i}).String;
                     end
@@ -1217,45 +1236,46 @@ uiwait(UI.fig)
         
     end
     function updateChanCoords
+        coords = struct();
         if isfield(session,'extracellular') && isfield(session.extracellular,'chanCoords')
-            if isfield(session.extracellular.chanCoords,'x')
-                UI.edit.chanCoords_x.String = num2strCommaSeparated(session.extracellular.chanCoords.x(:)');
+            coords = session.extracellular.chanCoords;
+        end
+        fields = {'x','y','shankSpacing','verticalSpacing'};
+        for fieldIndex = 1:numel(fields)
+            fieldName = fields{fieldIndex};
+            value = '';
+            if isfield(coords,fieldName)
+                value = coords.(fieldName);
             end
-            if isfield(session.extracellular.chanCoords,'y')
-                UI.edit.chanCoords_y.String = num2strCommaSeparated(session.extracellular.chanCoords.y(:)');
-            end
-            if isfield(session.extracellular.chanCoords,'source')
-                UI.edit.chanCoords_source.String = session.extracellular.chanCoords.source;
-            end
-            if isfield(session.extracellular.chanCoords,'layout')
-                UI.edit.chanCoords_layout.String = session.extracellular.chanCoords.layout;
-            end
-            if isfield(session.extracellular.chanCoords,'shankSpacing')
-                UI.edit.chanCoords_shankSpacing.String = num2str(session.extracellular.chanCoords.shankSpacing);
-            end
-            if isfield(session.extracellular.chanCoords,'verticalSpacing')
-                UI.edit.chanCoords_verticalSpacing.String = num2str(session.extracellular.chanCoords.verticalSpacing);
-            end
+            setNumericEdit(UI.edit.(['chanCoords_',fieldName]),value);
+        end
+        if isfield(coords,'source')
+            UI.edit.chanCoords_source.String = coords.source;
+        end
+        if isfield(coords,'layout')
+            UI.edit.chanCoords_layout.String = coords.layout;
         end
     end
 
     function readBackChanCoords
-        session.extracellular.chanCoords.x = eval(['[',UI.edit.chanCoords_x.String,']']);
-        session.extracellular.chanCoords.y = eval(['[',UI.edit.chanCoords_y.String,']']);
-        session.extracellular.chanCoords.x = session.extracellular.chanCoords.x(:);
-        session.extracellular.chanCoords.y = session.extracellular.chanCoords.y(:);
+        for name = {'x','y'}
+            fieldName = name{1};
+            control = UI.edit.(['chanCoords_',fieldName]);
+            [unchanged,value] = originalEditValue(control);
+            if ~unchanged || ~(isnumeric(value) || islogical(value))
+                [isLiteral,parsed] = numericEditLiteral(control.String,value);
+                if ~isLiteral
+                    parsed = eval(['[',control.String,']']);
+                    rejectLargeFloatingEdit(parsed);
+                end
+                value = parsed(:);
+            end
+            session.extracellular.chanCoords.(fieldName) = value;
+        end
         session.extracellular.chanCoords.source = UI.edit.chanCoords_source.String;
         session.extracellular.chanCoords.layout = UI.edit.chanCoords_layout.String;
-        if ~isempty(UI.edit.chanCoords_shankSpacing.String)
-            session.extracellular.chanCoords.shankSpacing = str2double(UI.edit.chanCoords_shankSpacing.String);
-        else
-            session.extracellular.chanCoords.shankSpacing = [];
-        end
-        if ~isempty(UI.edit.chanCoords_verticalSpacing.String)
-            session.extracellular.chanCoords.verticalSpacing = str2double(UI.edit.chanCoords_verticalSpacing.String);
-        else
-            session.extracellular.chanCoords.verticalSpacing = [];
-        end
+        session.extracellular.chanCoords.shankSpacing = readNumericEdit(UI.edit.chanCoords_shankSpacing);
+        session.extracellular.chanCoords.verticalSpacing = readNumericEdit(UI.edit.chanCoords_verticalSpacing);
     end
 
     function updateStrain
@@ -1323,7 +1343,9 @@ uiwait(UI.fig)
 
 
     function performStructValidation(~,~)
-        readBackFields;
+        if ~tryReadBackFields
+            return
+        end
         validateSessionStruct(session);
     end
 
@@ -1336,7 +1358,9 @@ uiwait(UI.fig)
         [indx,~] = listdlg('PromptString','Select the data types to upload to the database','ListString',listing,'SelectionMode','multiple','ListSize',[300,220],'InitialValue',1,'Name','Upload session changes to DB');
         if ~isempty(indx)
             MsgLog('Uploading to db',0)
-            readBackFields;
+            if ~tryReadBackFields
+                return
+            end
             try
                 success = db_upload_session(session,'fields',listing(indx));
                 if success
@@ -1402,7 +1426,9 @@ uiwait(UI.fig)
                 return
         end
         
-        readBackFields;
+        if ~tryReadBackFields
+            return
+        end
         try
             save(fullfile(filepath1, filename1),'session');
             MsgLog(['Session struct saved: ' fullfile(filepath1, filename1)],2)
@@ -1413,10 +1439,183 @@ uiwait(UI.fig)
     end
 
     function UIsetString(StructName,StringName,StringName2)
-        if isfield(StructName,StringName) && exist('StringName2','var')
+        if ~exist('StringName2','var')
+            StringName2 = StringName;
+        end
+        if any(strcmp(StringName,{'duration','nChannels','sr','srLfp','nSamples','leastSignificantBit'}))
+            value = '';
+            if isfield(StructName,StringName2)
+                value = StructName.(StringName2);
+            end
+            setNumericEdit(UI.edit.(StringName),value);
+        elseif isfield(StructName,StringName2)
             UI.edit.(StringName).String = StructName.(StringName2);
-        elseif isfield(StructName,StringName)
-            UI.edit.(StringName).String = StructName.(StringName);
+        end
+    end
+
+    function setNumericEdit(control,value)
+        control.String = formatNumericEdit(value);
+        % Keep the original class and shape independently of the text control.
+        setappdata(control,'CellExplorerNumericEdit',struct('text',{control.String},'value',{value}));
+    end
+
+    function text = formatNumericEdit(value)
+        if isempty(value)
+            text = '';
+        elseif isnumeric(value) || islogical(value)
+            if isvector(value)
+                values = reshape(value,1,[]);
+            else
+                values = reshape(value,size(value,1),[]);
+            end
+            rows = cell(1,size(values,1));
+            for rowIndex = 1:size(values,1)
+                row = values(rowIndex,:);
+                if isa(value,'uint8') || isa(value,'uint16') || isa(value,'uint32') || isa(value,'uint64')
+                    rows{rowIndex} = strtrim(sprintf('%u ',row));
+                elseif isinteger(value) || islogical(value)
+                    rows{rowIndex} = strtrim(sprintf('%d ',row));
+                elseif isreal(value)
+                    rows{rowIndex} = strtrim(sprintf('%.17g ',row));
+                else
+                    rows{rowIndex} = strtrim(sprintf('%.17g%+.17gi ',[real(row);imag(row)]));
+                end
+            end
+            text = strjoin(rows,'; ');
+        else
+            text = value;
+        end
+    end
+
+    function [unchanged,value] = originalEditValue(control)
+        initial = getappdata(control,'CellExplorerNumericEdit');
+        unchanged = ~isempty(initial) && isequal(control.String,initial.text);
+        if isempty(initial)
+            value = [];
+        else
+            value = initial.value;
+        end
+    end
+
+    function value = readNumericEdit(control)
+        [unchanged,original] = originalEditValue(control);
+        if unchanged && (isnumeric(original) || islogical(original))
+            value = original;
+            return
+        end
+        text = strtrim(control.String);
+        if isempty(text)
+            value = [];
+            return
+        end
+        if isempty(regexp(text,'[,;\s\[\]]','once'))
+            [matched,value] = numericEditLiteral(text,original);
+            if matched
+                return
+            end
+        end
+        value = str2double(text);
+        rejectLargeFloatingEdit(value);
+    end
+
+    function rejectLargeFloatingEdit(value)
+        if isfloat(value) && any(abs(value(:)) >= flintmax)
+            error('CellExplorer:IntegerEditPrecision','Enter large integer values as decimal digits to preserve all digits.');
+        end
+    end
+
+    function [matched,value] = numericEditLiteral(text,original)
+        matched = false;
+        value = [];
+        if isstring(text) && isscalar(text)
+            text = char(text);
+        end
+        if ~ischar(text) || ~isrow(text)
+            return
+        end
+        text = strtrim(text);
+        if startsWith(text,'[') && endsWith(text,']')
+            text = text(2:end-1);
+        end
+        rows = regexp(text,';','split');
+        if any(~cellfun(@isempty,regexp(rows,'^\s*,|,\s*,|,\s*$','once')))
+            return
+        end
+        entries = cellfun(@(row) regexp(strtrim(row),'[ ,\t]+','split'),rows,'UniformOutput',false);
+        widths = cellfun(@numel,entries);
+        if any(widths ~= widths(1))
+            return
+        end
+        tokens = vertcat(entries{:});
+        number = '^[+-]?(([0-9]+(\.[0-9]*)?|\.[0-9]+)([eE][+-]?[0-9]+)?|Inf|NaN)$';
+        if any(cellfun(@isempty,regexpi(tokens(:),number,'once')))
+            return
+        end
+
+        matched = true;
+        value = str2double(tokens);
+        integerTokens = ~cellfun(@isempty,regexp(tokens(:),'^[+-]?[0-9]+(\.0*)?$','once'));
+        literalInf = ~cellfun(@isempty,regexpi(tokens(:),'^[+-]?Inf$','once'));
+        largeValue = any(abs(value(:)) >= flintmax & ~literalInf);
+        if ~all(integerTokens)
+            if largeValue
+                error('CellExplorer:IntegerEditPrecision','Enter large integer values as decimal digits to preserve all digits.');
+            end
+            return
+        end
+        if ~isinteger(original) && ~largeValue
+            return
+        end
+
+        % Scan integer literals directly into a 64-bit integer, including
+        % inputs ending in .0. Verify the digits to detect saturation.
+        signedInput = any(~cellfun(@isempty,regexp(tokens(:),'^-0*[1-9]','once')));
+        if ~signedInput && (startsWith(class(original),'uint') || ~isinteger(original))
+            inputFormat = '%lu';
+            outputFormat = '%u';
+            wide = zeros(size(tokens),'uint64');
+        else
+            inputFormat = '%ld';
+            outputFormat = '%d';
+            wide = zeros(size(tokens),'int64');
+        end
+        for index = 1:numel(tokens)
+            token = regexprep(tokens{index},'\.0*$','');
+            token = regexprep(token,'^\+','');
+            token = regexprep(token,'^(-?)0+(?=[0-9])','$1');
+            if strcmp(token,'-0')
+                token = '0';
+            end
+            integer = sscanf(token,inputFormat,1);
+            if isempty(integer) || ~strcmp(sprintf(outputFormat,integer),token)
+                error('CellExplorer:IntegerEditRange','Integer value %s cannot be stored exactly in a 64-bit integer.',tokens{index});
+            end
+            wide(index) = integer;
+        end
+        value = wide;
+        if isinteger(original) && ~(startsWith(class(original),'uint') && signedInput)
+            narrow = cast(wide,class(original));
+            if isequal(cast(narrow,class(wide)),wide)
+                value = narrow;
+            end
+        end
+    end
+
+    function value = readNumericTableEdit(evnt,original)
+        if nargin < 2
+            original = evnt.PreviousData;
+        end
+        text = evnt.EditData;
+        if isnumeric(text)
+            value = text;
+            rejectLargeFloatingEdit(value);
+            return
+        end
+        [matched,value] = numericEditLiteral(text,original);
+        if ~matched
+            % Retain the numeric tables' existing expression entry behavior.
+            value = eval(['[',text,']']);
+            rejectLargeFloatingEdit(value);
         end
     end
 
@@ -1432,10 +1631,26 @@ uiwait(UI.fig)
     end
 
     function CloseMetricsWindow
-        readBackFields;
+        if ~tryReadBackFields
+            return
+        end
         delete(UI.fig);
         statusExit = 1;
         trackGoogleAnalytics('gui_session',1,'session',session); % Anonymous tracking of usage
+    end
+
+    function success = tryReadBackFields
+        success = false;
+        try
+            readBackFields;
+        catch editError
+            if startsWith(editError.identifier,'CellExplorer:IntegerEdit')
+                helpdlg(editError.message,'Invalid numeric value')
+                return
+            end
+            rethrow(editError)
+        end
+        success = true;
     end
 
     function readBackFields
@@ -1462,7 +1677,15 @@ uiwait(UI.fig)
         session.general.time = UI.edit.time.String;
         session.general.name = UI.edit.session.String;
         session.general.basePath = UI.edit.basepath.String;
-        session.general.duration = UI.edit.duration.String;
+        [durationUnchanged,durationValue] = originalEditValue(UI.edit.duration);
+        if ~durationUnchanged
+            durationText = UI.edit.duration.String;
+            durationValue = readNumericEdit(UI.edit.duration);
+            if isempty(durationValue) || (isnan(durationValue) && ~strcmpi(strtrim(durationText),'NaN'))
+                durationValue = durationText;
+            end
+        end
+        session.general.duration = durationValue;
         session.general.location = UI.edit.location.String;
         session.general.experimenters = UI.edit.experimenters.String;
         session.general.notes = UI.edit.notes.String;
@@ -1480,19 +1703,19 @@ uiwait(UI.fig)
         
         % Extracellular
         if ~strcmp(UI.edit.leastSignificantBit.String,'')
-            session.extracellular.leastSignificantBit = str2double(UI.edit.leastSignificantBit.String);
+            session.extracellular.leastSignificantBit = readNumericEdit(UI.edit.leastSignificantBit);
         end
         if ~strcmp(UI.edit.sr.String,'')
-            session.extracellular.sr = str2double(UI.edit.sr.String);
+            session.extracellular.sr = readNumericEdit(UI.edit.sr);
         end
         if ~strcmp(UI.edit.srLfp.String,'')
-            session.extracellular.srLfp = str2double(UI.edit.srLfp.String);
+            session.extracellular.srLfp = readNumericEdit(UI.edit.srLfp);
         end
         if ~strcmp(UI.edit.nSamples.String,'')
-            session.extracellular.nSamples = str2double(UI.edit.nSamples.String);
+            session.extracellular.nSamples = readNumericEdit(UI.edit.nSamples);
         end
         if ~strcmp(UI.edit.nChannels.String,'')
-            session.extracellular.nChannels = str2double(UI.edit.nChannels.String);
+            session.extracellular.nChannels = readNumericEdit(UI.edit.nChannels);
         end
         session.extracellular.nElectrodeGroups = numel(session.extracellular.electrodeGroups.channels);
         session.extracellular.nSpikeGroups = numel(session.extracellular.spikeGroups.channels);
@@ -2266,13 +2489,13 @@ uiwait(UI.fig)
             end
             % start time
             if isfield(session.epochs{epochIn},'startTime')
-                initStartTime = num2str(session.epochs{epochIn}.startTime);
+                initStartTime = session.epochs{epochIn}.startTime;
             else
                 initStartTime = '';
             end
             % stop time
             if isfield(session.epochs{epochIn},'stopTime')
-                initStopTime = num2str(session.epochs{epochIn}.stopTime);
+                initStopTime = session.epochs{epochIn}.stopTime;
             else
                 initStopTime = '';
             end
@@ -2313,10 +2536,12 @@ uiwait(UI.fig)
         epochsManipulation = uicontrol('Parent',UI.dialog.epochs,'Style', 'Edit', 'String', initManipulation, 'Position', [250, 150, 240, 25],'HorizontalAlignment','left');
         
         uicontrol('Parent',UI.dialog.epochs,'Style', 'text', 'String', 'Start time (sec)', 'Position', [10, 123, 230, 20],'HorizontalAlignment','left');
-        epochsStartTime = uicontrol('Parent',UI.dialog.epochs,'Style', 'Edit', 'String', initStartTime, 'Position', [10, 100, 230, 25],'HorizontalAlignment','left');
+        epochsStartTime = uicontrol('Parent',UI.dialog.epochs,'Style', 'Edit', 'String', '', 'Position', [10, 100, 230, 25],'HorizontalAlignment','left');
+        setNumericEdit(epochsStartTime,initStartTime);
         
         uicontrol('Parent',UI.dialog.epochs,'Style', 'text', 'String', 'Stop time (sec)', 'Position', [250, 123, 240, 20],'HorizontalAlignment','left');
-        epochsStopTime = uicontrol('Parent',UI.dialog.epochs,'Style', 'Edit', 'String', initStopTime, 'Position', [250, 100, 240, 25],'HorizontalAlignment','left');
+        epochsStopTime = uicontrol('Parent',UI.dialog.epochs,'Style', 'Edit', 'String', '', 'Position', [250, 100, 240, 25],'HorizontalAlignment','left');
+        setNumericEdit(epochsStopTime,initStopTime);
         
         uicontrol('Parent',UI.dialog.epochs,'Style', 'text', 'String', 'Notes', 'Position', [10, 73, 440, 20],'HorizontalAlignment','left');
         epochsNotes = uicontrol('Parent',UI.dialog.epochs,'Style', 'Edit', 'String', initNotes, 'Position', [10, 50, 480, 25],'HorizontalAlignment','left');
@@ -2343,10 +2568,10 @@ uiwait(UI.fig)
                     session.epochs{SelectedEpoch}.manipulation = epochsManipulation.String;
                 end
                 if ~isempty(epochsStartTime.String)
-                    session.epochs{SelectedEpoch}.startTime = str2double(epochsStartTime.String);
+                    session.epochs{SelectedEpoch}.startTime = readNumericEdit(epochsStartTime);
                 end
                 if ~isempty(epochsStopTime.String)
-                    session.epochs{SelectedEpoch}.stopTime = str2double(epochsStopTime.String);
+                    session.epochs{SelectedEpoch}.stopTime = readNumericEdit(epochsStopTime);
                 end
                 if ~isempty(epochsNotes.String)
                     session.epochs{SelectedEpoch}.notes = epochsNotes.String;
@@ -2431,7 +2656,7 @@ uiwait(UI.fig)
             end
             % framerate
             if isfield(session.behavioralTracking{behaviorIn},'framerate')
-                initFramerate = num2str(session.behavioralTracking{behaviorIn}.framerate);
+                initFramerate = session.behavioralTracking{behaviorIn}.framerate;
             else
                 initFramerate = '';
             end
@@ -2473,7 +2698,8 @@ uiwait(UI.fig)
         behaviorsType = uicontrol('Parent',UI.dialog.behaviors,'Style', 'Edit', 'String', initType, 'Position', [250, 100, 240, 25],'HorizontalAlignment','left');
         
         uicontrol('Parent',UI.dialog.behaviors,'Style', 'text', 'String', 'Frame rate', 'Position', [10, 73, 230, 20],'HorizontalAlignment','left');
-        behaviorsFramerate = uicontrol('Parent',UI.dialog.behaviors,'Style', 'Edit', 'String', initFramerate, 'Position', [10, 50, 230, 25],'HorizontalAlignment','left');
+        behaviorsFramerate = uicontrol('Parent',UI.dialog.behaviors,'Style', 'Edit', 'String', '', 'Position', [10, 50, 230, 25],'HorizontalAlignment','left');
+        setNumericEdit(behaviorsFramerate,initFramerate);
         
         uicontrol('Parent',UI.dialog.behaviors,'Style', 'text', 'String', 'Notes', 'Position', [250, 73, 240, 20],'HorizontalAlignment','left');
         behaviorsNotes = uicontrol('Parent',UI.dialog.behaviors,'Style', 'Edit', 'String', initNotes, 'Position', [250, 50, 240, 25],'HorizontalAlignment','left');
@@ -2500,7 +2726,7 @@ uiwait(UI.fig)
                     session.behavioralTracking{SelectedBehavior}.type = behaviorsType.String;
                 end
                 if ~isempty(behaviorsFramerate.String)
-                    session.behavioralTracking{SelectedBehavior}.framerate = str2double(behaviorsFramerate.String);
+                    session.behavioralTracking{SelectedBehavior}.framerate = readNumericEdit(behaviorsFramerate);
                 end
                 if ~isempty(behaviorsNotes.String)
                     session.behavioralTracking{SelectedBehavior}.notes = behaviorsNotes.String;
@@ -2604,7 +2830,7 @@ uiwait(UI.fig)
             end
             % channels
             if isfield(session.spikeSorting{behaviorIn},'channels')
-                initChannels = num2str(session.spikeSorting{behaviorIn}.channels);
+                initChannels = session.spikeSorting{behaviorIn}.channels;
             else
                 initChannels = '';
             end
@@ -2665,7 +2891,8 @@ uiwait(UI.fig)
         spikeSortingRelativePath = uicontrol('Parent',UI.dialog.spikeSorting,'Style', 'Edit', 'String', initRelativePath, 'Position', [10, 275, 480, 25],'HorizontalAlignment','left');
         
         uicontrol('Parent',UI.dialog.spikeSorting,'Style', 'text', 'String', 'Channels', 'Position', [10, 248, 240, 20],'HorizontalAlignment','left');
-        spikeSortingChannels = uicontrol('Parent',UI.dialog.spikeSorting,'Style', 'Edit', 'String', initChannels, 'Position', [10, 125, 480, 125],'HorizontalAlignment','left','Min',1,'Max',10);
+        spikeSortingChannels = uicontrol('Parent',UI.dialog.spikeSorting,'Style', 'Edit', 'String', '', 'Position', [10, 125, 480, 125],'HorizontalAlignment','left','Min',1,'Max',10);
+        setNumericEdit(spikeSortingChannels,initChannels);
         
         uicontrol('Parent',UI.dialog.spikeSorting,'Style', 'text', 'String', 'Spike sorter', 'Position', [10, 98, 230, 20],'HorizontalAlignment','left');
         spikeSortingSpikeSorter = uicontrol('Parent',UI.dialog.spikeSorting,'Style', 'Edit', 'String', initSpikeSorter, 'Position', [10, 75, 230, 25],'HorizontalAlignment','left');
@@ -2687,16 +2914,34 @@ uiwait(UI.fig)
         
         function CloseSorting_dialog
             if strcmp(spikeSortingRelativePath.String,'') || isempty(regexp(spikeSortingRelativePath.String, '[/\*:?"<>|]', 'once'))
+                [unchanged,channels] = originalEditValue(spikeSortingChannels);
+                if ~unchanged || ~isnumeric(channels)
+                    text = spikeSortingChannels.String;
+                    if iscell(text)
+                        text = strjoin(text(:)',' ');
+                    elseif ischar(text) && size(text,1) > 1
+                        text = strjoin(cellstr(text)',' ');
+                    end
+                    if isempty(strtrim(text))
+                        channels = [];
+                    else
+                        try
+                            [matched,channels] = numericEditLiteral(text,channels);
+                            if ~matched || ~isvector(channels) || ~isreal(channels)
+                                error('CellExplorer:ChannelEditFormat','Enter a numeric vector of channels.');
+                            end
+                        catch editError
+                            helpdlg(editError.message,'Error')
+                            return
+                        end
+                    end
+                end
                 SelectedBehavior = behaviorIn;
                 session.spikeSorting{SelectedBehavior}.method = spikeSortingMethod.String{spikeSortingMethod.Value};
                 session.spikeSorting{SelectedBehavior}.format = spikeSortinFormat.String{spikeSortinFormat.Value};
                 session.spikeSorting{SelectedBehavior}.relativePath = spikeSortingRelativePath.String;
                 
-                if ~isempty(spikeSortingChannels.String)
-                    session.spikeSorting{SelectedBehavior}.channels = str2double(spikeSortingChannels.String);
-                else
-                    session.spikeSorting{SelectedBehavior}.channels = [];
-                end
+                session.spikeSorting{SelectedBehavior}.channels = channels;
                 session.spikeSorting{SelectedBehavior}.spikeSorter = spikeSortingSpikeSorter.String;
                 session.spikeSorting{SelectedBehavior}.notes = spikeSortingNotes.String;
                 session.spikeSorting{SelectedBehavior}.cellMetrics = spikeSortingCellMetrics.Value;
@@ -2742,7 +2987,7 @@ uiwait(UI.fig)
         if exist('regionIn','var')
             InitAnalysis = regionIn;
             if ~isempty(session.analysisTags.(regionIn))
-                initValue = num2str(session.analysisTags.(regionIn));
+                initValue = session.analysisTags.(regionIn);
             else
                 initValue = '';
             end
@@ -2760,7 +3005,8 @@ uiwait(UI.fig)
             analysisName.Enable = 'off';
         end
         uicontrol('Parent',UI.dialog.analysis,'Style', 'text', 'String', 'Value', 'Position', [10, 73, 480, 20],'HorizontalAlignment','left');
-        analysisValue = uicontrol('Parent',UI.dialog.analysis,'Style', 'Edit', 'String', initValue, 'Position', [10, 50, 480, 25],'HorizontalAlignment','left');
+        analysisValue = uicontrol('Parent',UI.dialog.analysis,'Style', 'Edit', 'String', '', 'Position', [10, 50, 480, 25],'HorizontalAlignment','left');
+        setNumericEdit(analysisValue,initValue);
         
         uicontrol('Parent',UI.dialog.analysis,'Style','pushbutton','Position',[10, 10, 230, 30],'String','Save tag','Callback',@(src,evnt)CloseAnalysis_dialog);
         uicontrol('Parent',UI.dialog.analysis,'Style','pushbutton','Position',[250, 10, 240, 30],'String','Cancel','Callback',@(src,evnt)CancelAnalysis_dialog);
@@ -2773,11 +3019,24 @@ uiwait(UI.fig)
                 SelectedTag = analysisName.String;
                 if ~isempty(analysisValue.String)
                     try
-                        if any(isletter(analysisValue.String))
-                            session.analysisTags.(SelectedTag) = analysisValue.String;
-                        else
-                            session.analysisTags.(SelectedTag) = eval(['[',analysisValue.String,']']);
+                        [unchanged,value] = originalEditValue(analysisValue);
+                        if ~unchanged
+                            input = analysisValue.String;
+                            letters = any(isletter(input));
+                            isLiteral = false;
+                            if isnumeric(value) || ~letters
+                                [isLiteral,parsed] = numericEditLiteral(input,value);
+                            end
+                            if isLiteral
+                                value = parsed;
+                            elseif letters
+                                value = input;
+                            else
+                                value = eval(['[',input,']']);
+                                rejectLargeFloatingEdit(value);
+                            end
                         end
+                        session.analysisTags.(SelectedTag) = value;
                     catch
                         helpdlg('Values not formatted correctly','Error')
                         uicontrol(analysisValue);
@@ -2840,7 +3099,7 @@ uiwait(UI.fig)
             end
             % nChannels
             if isfield(session.timeSeries.(behaviorIn),'nChannels')
-                initnChannels = num2str(session.timeSeries.(behaviorIn).nChannels);
+                initnChannels = session.timeSeries.(behaviorIn).nChannels;
             else
                 initnChannels = '';
             end
@@ -2895,16 +3154,20 @@ uiwait(UI.fig)
         timeSeriesPrecision = uicontrol('Parent',UI.dialog.timeSeries,'Style', 'popup', 'String', UI.list.precision,'Value',initPrecision_value, 'Position', [10, 150, 230, 25],'HorizontalAlignment','left');
         
         uicontrol('Parent',UI.dialog.timeSeries,'Style', 'text', 'String', 'nChannels', 'Position', [250, 173, 240, 20],'HorizontalAlignment','left');
-        timeSeriesnChannels = uicontrol('Parent',UI.dialog.timeSeries,'Style', 'Edit', 'String', initnChannels, 'Position', [250, 150, 240, 25],'HorizontalAlignment','left');
+        timeSeriesnChannels = uicontrol('Parent',UI.dialog.timeSeries,'Style', 'Edit', 'String', '', 'Position', [250, 150, 240, 25],'HorizontalAlignment','left');
+        setNumericEdit(timeSeriesnChannels,initnChannels);
         
         uicontrol('Parent',UI.dialog.timeSeries,'Style', 'text', 'String', 'Sample rate', 'Position', [10, 123, 230, 20],'HorizontalAlignment','left');
-        timeSeriesSr = uicontrol('Parent',UI.dialog.timeSeries,'Style', 'Edit', 'String', initSr, 'Position', [10, 100, 230, 25],'HorizontalAlignment','left');
+        timeSeriesSr = uicontrol('Parent',UI.dialog.timeSeries,'Style', 'Edit', 'String', '', 'Position', [10, 100, 230, 25],'HorizontalAlignment','left');
+        setNumericEdit(timeSeriesSr,initSr);
         
         uicontrol('Parent',UI.dialog.timeSeries,'Style', 'text', 'String', 'nSamples', 'Position', [250, 123, 240, 20],'HorizontalAlignment','left');
-        timeSeriesnSamples = uicontrol('Parent',UI.dialog.timeSeries,'Style', 'Edit', 'String', initnSamples, 'Position', [250, 100, 240, 25],'HorizontalAlignment','left');
+        timeSeriesnSamples = uicontrol('Parent',UI.dialog.timeSeries,'Style', 'Edit', 'String', '', 'Position', [250, 100, 240, 25],'HorizontalAlignment','left');
+        setNumericEdit(timeSeriesnSamples,initnSamples);
         
         uicontrol('Parent',UI.dialog.timeSeries,'Style', 'text', 'String', 'Least significant bit', 'Position', [10, 73, 230, 20],'HorizontalAlignment','left');
-        timeSeriesLeastSignificantBit = uicontrol('Parent',UI.dialog.timeSeries,'Style', 'Edit','String',initLeastSignificantBit, 'Position', [10, 50, 230, 25],'HorizontalAlignment','left');
+        timeSeriesLeastSignificantBit = uicontrol('Parent',UI.dialog.timeSeries,'Style', 'Edit','String','', 'Position', [10, 50, 230, 25],'HorizontalAlignment','left');
+        setNumericEdit(timeSeriesLeastSignificantBit,initLeastSignificantBit);
         
         uicontrol('Parent',UI.dialog.timeSeries,'Style', 'text', 'String', 'Equipment', 'Position', [250, 73, 240, 20],'HorizontalAlignment','left');
         timeSerieEquipment = uicontrol('Parent',UI.dialog.timeSeries,'Style', 'edit','String',initEquipment, 'Position', [250, 50, 240, 25],'HorizontalAlignment','left');
@@ -2918,28 +3181,21 @@ uiwait(UI.fig)
         function CloseTimeSeries_dialog
             if isvarname(timeSeriesType.String{timeSeriesType.Value})
                 SelectedBehavior = timeSeriesType.String{timeSeriesType.Value};
+                try
+                    nChannels = readNumericEdit(timeSeriesnChannels);
+                    sr = readNumericEdit(timeSeriesSr);
+                    nSamples = readNumericEdit(timeSeriesnSamples);
+                    leastSignificantBit = readNumericEdit(timeSeriesLeastSignificantBit);
+                catch editError
+                    helpdlg(editError.message,'Invalid Time Series value')
+                    return
+                end
                 session.timeSeries.(SelectedBehavior).fileName = timeSeriesFileName.String;
                 session.timeSeries.(SelectedBehavior).precision = timeSeriesPrecision.String{timeSeriesPrecision.Value};
-                if ~isempty(timeSeriesnChannels.String)
-                    session.timeSeries.(SelectedBehavior).nChannels = str2double(timeSeriesnChannels.String);
-                else
-                    session.timeSeries.(SelectedBehavior).nChannels = [];
-                end
-                if ~isempty(timeSeriesSr.String)
-                    session.timeSeries.(SelectedBehavior).sr = str2double(timeSeriesSr.String);
-                else
-                    session.timeSeries.(SelectedBehavior).sr = [];
-                end
-                if ~isempty(timeSeriesnSamples.String)
-                    session.timeSeries.(SelectedBehavior).nSamples = str2double(timeSeriesnSamples.String);
-                else
-                    session.timeSeries.(SelectedBehavior).nSamples = [];
-                end
-                if ~isempty(timeSeriesLeastSignificantBit.String)
-                    session.timeSeries.(SelectedBehavior).leastSignificantBit = str2double(timeSeriesLeastSignificantBit.String);
-                else
-                    session.timeSeries.(SelectedBehavior).leastSignificantBit = [];
-                end
+                session.timeSeries.(SelectedBehavior).nChannels = nChannels;
+                session.timeSeries.(SelectedBehavior).sr = sr;
+                session.timeSeries.(SelectedBehavior).nSamples = nSamples;
+                session.timeSeries.(SelectedBehavior).leastSignificantBit = leastSignificantBit;
                 session.timeSeries.(SelectedBehavior).equipment = timeSerieEquipment.String;
                 delete(UI.dialog.timeSeries);
                 updateTimeSeriesList;
@@ -3090,7 +3346,7 @@ uiwait(UI.fig)
             session.epochs{edit_group}.name = evnt.NewData;
         elseif evnt.Indices(1,2)==4
             try
-                newNumber = eval(['[',evnt.EditData,']']);
+                newNumber = readNumericTableEdit(evnt);
                 if isnumeric(newNumber) && numel(newNumber)==1
                     session.epochs{edit_group}.startTime = newNumber;
                 end
@@ -3100,7 +3356,7 @@ uiwait(UI.fig)
             updateEpochsList
         elseif evnt.Indices(1,2)==5
             try
-                newNumber = eval(['[',evnt.EditData,']']);
+                newNumber = readNumericTableEdit(evnt);
                 if isnumeric(newNumber) && numel(newNumber)==1
                     session.epochs{edit_group}.stopTime = newNumber;
                 end
@@ -3209,7 +3465,7 @@ uiwait(UI.fig)
         if evnt.Indices(1,2)==3
             if isnumeric(session.analysisTags.(tag))
                 try
-                    session.analysisTags.(tag) = eval(['[',evnt.EditData,']']);
+                    session.analysisTags.(tag) = readNumericTableEdit(evnt,session.analysisTags.(tag));
                 catch
                     helpdlg('analysis tag not formatted correctly. Must be numeric','Error')
                 end
@@ -3246,32 +3502,13 @@ uiwait(UI.fig)
             session.timeSeries.(timeSeries).fileName = evnt.EditData;
         elseif evnt.Indices(1,2)==4
             session.timeSeries.(timeSeries).precision = evnt.EditData;
-        elseif evnt.Indices(1,2)==5
+        elseif ismember(evnt.Indices(1,2),5:8)
+            fields = {'nChannels','sr','nSamples','leastSignificantBit'};
+            fieldName = fields{evnt.Indices(1,2)-4};
             try
-                session.timeSeries.(timeSeries).nChannels = eval(['[',evnt.EditData,']']);
-            catch
-                helpdlg('nChannels not formatted correctly. Must be numeric','Error')
-            end
-            updateTimeSeriesList
-        elseif evnt.Indices(1,2)==6
-            try
-                session.timeSeries.(timeSeries).sr = eval(['[',evnt.EditData,']']);
-            catch
-                helpdlg('Sampling rate not formatted correctly. Must be numeric','Error')
-            end
-            updateTimeSeriesList
-        elseif evnt.Indices(1,2)==7
-            try
-                session.timeSeries.(timeSeries).nSamples = eval(['[',evnt.EditData,']']);
-            catch
-                helpdlg('nSamples not formatted correctly. Must be numeric','Error')
-            end
-            updateTimeSeriesList
-        elseif evnt.Indices(1,2)==8
-            try
-                session.timeSeries.(timeSeries).leastSignificantBit = eval(['[',evnt.EditData,']']);
-            catch
-                helpdlg('Least significant bit not formatted correctly. Must be numeric','Error')
+                session.timeSeries.(timeSeries).(fieldName) = readNumericTableEdit(evnt);
+            catch editError
+                helpdlg(editError.message,'Invalid Time Series value')
             end
             updateTimeSeriesList
         elseif evnt.Indices(1,2)==9
@@ -3301,7 +3538,7 @@ uiwait(UI.fig)
             session.behavioralTracking{edit_group}.type = evnt.EditData;
         elseif evnt.Indices(1,2)==6
             try
-                session.behavioralTracking{edit_group}.framerate = eval(['[',evnt.EditData,']']);
+                session.behavioralTracking{edit_group}.framerate = readNumericTableEdit(evnt);
             catch
                 helpdlg('Framerate not formatted correctly. Must be numeric','Error')
             end
@@ -3523,8 +3760,10 @@ uiwait(UI.fig)
         readBackChanCoords
         if isfield(session,'extracellular') && isfield(session.extracellular,'chanCoords')
             chanCoords = session.extracellular.chanCoords;
-            x_range = range(chanCoords.x);
-            y_range = range(chanCoords.y);
+            x = double(chanCoords.x(:));
+            y = double(chanCoords.y(:));
+            x_range = range(x);
+            y_range = range(y);
             if x_range > y_range                
                 fig_width = 1600;
                 fig_height = 2*(ceil(fig_width*y_range/x_range)+200);
@@ -3539,7 +3778,7 @@ uiwait(UI.fig)
             else
                 ax1 = subplot(1,2,1, 'Parent', fig1);
             end
-            plot(ax1,chanCoords.x,chanCoords.y,'.k','markersize',12), hold on
+            plot(ax1,x,y,'.k','markersize',12), hold on
             title(ax1,{' ','Channel coordinates',' '}), xlabel(ax1,'X (um)'), ylabel(ax1,'Y (um)'), axis padded
             
             if x_range > y_range
@@ -3547,8 +3786,8 @@ uiwait(UI.fig)
             else
                 ax1 = subplot(1,2,2, 'Parent', fig1);
             end
-            plot(ax1,chanCoords.x,chanCoords.y,'.k'), hold on
-            text(ax1,chanCoords.x,chanCoords.y,num2str([1:numel(chanCoords.x)]'),'VerticalAlignment', 'bottom','HorizontalAlignment','center');
+            plot(ax1,x,y,'.k'), hold on
+            text(ax1,x,y,num2str([1:numel(x)]'),'VerticalAlignment', 'bottom','HorizontalAlignment','center');
             title(ax1,{' ','Channel coordinates',' '}), xlabel(ax1,'X (um)'), ylabel(ax1,'Y (um)'), axis padded
             set(fig1,'visible','on');
         else

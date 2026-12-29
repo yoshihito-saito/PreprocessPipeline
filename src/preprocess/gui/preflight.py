@@ -8,7 +8,7 @@ import tempfile
 import numpy as np
 from scipy.io import loadmat
 
-from src.preprocess.io import build_channel_map_data, chanmap_exclusions, find_rhd_source, discover_subsessions
+from src.preprocess.io import _infer_sample_count_from_binary, build_channel_map_data, chanmap_exclusions, find_rhd_source, discover_subsessions
 from src.preprocess.wildx_np import (
     has_wildx_np_marker, session_recordings, channel_map_data,
     nominal_gain_to_uV, ensure_separate_output, discover_wildx_np_recordings, verified_probe_serial,
@@ -89,7 +89,7 @@ def _local_cmr_check(settings: PipelineGuiSettings, *, apply_preprocess: bool | 
     enabled = p.do_preprocess if apply_preprocess is None else apply_preprocess
     if not enabled or str(p.reference).strip().lower() != "local":
         return None
-    basepath = settings.basepath_path
+    basepath = settings.preprocess_source_path or settings.basepath_path
     if basepath is None:
         return None
 
@@ -104,7 +104,8 @@ def _local_cmr_check(settings: PipelineGuiSettings, *, apply_preprocess: bool | 
         elif has_wildx_np_marker(basepath):
             recordings = session_recordings(discover_subsessions(
                 basepath, sort_files=True, alt_sort=None, ignore_folders=[],
-                subsession_order=settings.subsession_order))
+                subsession_order=settings.subsession_order, subsession_exclusions=settings.subsession_exclusions,
+                subsession_order_is_default=settings.subsession_order_is_default))
             data = channel_map_data(recordings[0], p.reject_channels, probe_assignments=p.probe_assignments)
         else:
             data = build_channel_map_data(
@@ -146,7 +147,14 @@ def _local_cmr_check(settings: PipelineGuiSettings, *, apply_preprocess: bool | 
             raise ValueError("chanMap coordinates, connected mask and channel IDs must have equal lengths")
         rejected = set(p.reject_channels)
         if str(np.asarray(data.get("recording_format", "")).reshape(-1)[0]) != "wildx_np":
-            rejected.update(settings.xml_excluded_channels(device_ch.tolist()))
+            if use_existing:
+                _, _, xml_bad = chanmap_exclusions(
+                    data, settings.resolved_xml_path(),
+                    basepath=settings.preprocess_source_path or settings.basepath_path,
+                )
+                rejected.update(xml_bad)
+            else:
+                rejected.update(settings.xml_excluded_channels(device_ch.tolist()))
         connected = connected & ~np.isin(device_ch, list(rejected))
     except (KeyError, OSError, ValueError, SyntaxError) as exc:
         return CheckResult("Local CMR radius", "error", f"could not inspect chanMap geometry: {exc}")
@@ -198,10 +206,38 @@ def _local_cmr_check(settings: PipelineGuiSettings, *, apply_preprocess: bool | 
     )
 
 
+def postprocess_binary_identity(settings: PipelineGuiSettings) -> tuple | None:
+    """Validate the exact binary selected by the Postprocess configuration."""
+    from src.preprocess.session_lineage import source_stamp
+
+    if settings.postprocess.noise_label_only or settings.postprocess_is_skipped():
+        return None
+    config = settings.to_postprocess_config()
+    path = config.dat_path
+    if path is None or not path.is_file():
+        raise FileNotFoundError(f"Select the recording binary corresponding to this sorting: {path or 'not set'}")
+    if config.num_channels is None:
+        raise ValueError("Cannot verify the selected Postprocess DAT without its channel count.")
+    before = source_stamp(path)
+    if not _infer_sample_count_from_binary(
+        path, n_channels=config.num_channels, dtype=config.dtype, offset=config.binary_offset,
+    ):
+        raise ValueError(f"Postprocess DAT contains no complete frames: {path}")
+    if before is None or before != source_stamp(path):
+        raise ValueError(f"Postprocess DAT changed during validation: {path}")
+    return path.resolve(), config.num_channels, np.dtype(config.dtype).str, config.binary_offset, tuple(before)
+
+
 def run_preflight(settings: PipelineGuiSettings, mode: RunMode) -> list[CheckResult]:
     checks: list[CheckResult] = []
     basepath = settings.basepath_path
     output_dir = settings.local_output_dir
+    if mode in ("all", "preprocess"):
+        from ..segments import validate_settings
+        try:
+            validate_settings(settings)
+        except (ValueError, OSError, KeyError, TypeError) as exc:
+            checks.append(CheckResult("Segmented recording", "error", str(exc)))
     try:
         chanmap_path = (
             settings.postprocess_chanmap_path()
@@ -227,14 +263,18 @@ def run_preflight(settings: PipelineGuiSettings, mode: RunMode) -> list[CheckRes
         )
     source = settings.preprocess_source_path
     if mode in ("all", "preprocess") and output_dir is not None:
-        from src.preprocess.multiday import _common_parent, _safe_name, check_multiday_outputs
+        from src.preprocess.multiday import _common_parent, _safe_name, active_multi_day_sessions, check_multiday_outputs
 
         try:
             if source is not None:
                 ensure_separate_output(output_dir, source)
             if settings.multi_day_enabled and settings.multi_day_session_paths:
                 sessions = list(map(Path, settings.multi_day_session_paths))
-                server = _common_parent(sessions) / _safe_name(settings.multi_day_name)
+                selected = list(map(Path, settings.multi_day_selected_subepoch_paths))
+                active = active_multi_day_sessions(sessions, selected)
+                if not active:
+                    raise ValueError("No selected epochs belong to the Multi-day session folders.")
+                server = _common_parent(active) / _safe_name(settings.multi_day_name)
                 check_multiday_outputs(sessions, output_dir, server)
         except (ValueError, OSError) as exc:
             checks.append(CheckResult("Local output", "error", str(exc)))
@@ -243,13 +283,30 @@ def run_preflight(settings: PipelineGuiSettings, mode: RunMode) -> list[CheckRes
     elif not any(check.label == "Local output" for check in checks):
         checks.append(CheckResult("Local output", "ok" if output_dir.parent.exists() else "warn", str(output_dir)))
 
+    selected_paths = None
+    if mode in ("all", "preprocess") and not settings.multi_day_enabled and source is not None and (
+        settings.subsession_order or settings.subsession_exclusions
+    ):
+        try:
+            selected_paths = discover_subsessions(
+                source, sort_files=True, alt_sort=None, ignore_folders=[],
+                subsession_order=settings.subsession_order, subsession_exclusions=settings.subsession_exclusions,
+                subsession_order_is_default=settings.subsession_order_is_default,
+            )
+        except (OSError, ValueError) as exc:
+            checks.append(CheckResult("Subsession selection", "error", str(exc)))
+        else:
+            checks.append(CheckResult("Subsession selection", "ok", f"{len(selected_paths)} recordings selected"))
+
     np_recordings = []
     if basepath is not None:
-        if mode in ("all", "preprocess") and has_wildx_np_marker(basepath):
+        acquisition_root = source or basepath
+        if mode in ("all", "preprocess") and has_wildx_np_marker(acquisition_root):
             try:
-                np_recordings = session_recordings(discover_subsessions(
-                    basepath, sort_files=True, alt_sort=None, ignore_folders=[],
-                    subsession_order=settings.subsession_order))
+                np_recordings = session_recordings(selected_paths if selected_paths is not None else discover_subsessions(
+                    acquisition_root, sort_files=True, alt_sort=None, ignore_folders=[],
+                    subsession_order=settings.subsession_order, subsession_exclusions=settings.subsession_exclusions,
+                    subsession_order_is_default=settings.subsession_order_is_default))
                 first = np_recordings[0]
                 _, excluded = discover_wildx_np_recordings(basepath)
                 connected = np.asarray(channel_map_data(
@@ -291,9 +348,13 @@ def run_preflight(settings: PipelineGuiSettings, mode: RunMode) -> list[CheckRes
                     str(xml) if xml is not None and xml.exists() else "not set. Load XML before running."),
             )
         )
-        if not np_recordings and not _has_openephys_recording(basepath):
-            rhd = find_rhd_source(basepath, basepath.name)
-            if rhd is None and output_dir is not None:
+        has_open_ephys = (any((path / "structure.oebin").is_file() for path in selected_paths)
+                          if selected_paths is not None else _has_openephys_recording(basepath))
+        if not np_recordings and not has_open_ephys:
+            rhd_root = source if selected_paths is not None and source is not None else basepath
+            rhd_scope = selected_paths if settings.custom_subsession_selection else None
+            rhd = find_rhd_source(rhd_root, rhd_root.name, subsession_paths=rhd_scope)
+            if rhd is None and output_dir is not None and rhd_scope is None:
                 local_rhd = output_dir / f"{basepath.name}.rhd"
                 if local_rhd.exists():
                     rhd = local_rhd
@@ -381,7 +442,10 @@ def run_preflight(settings: PipelineGuiSettings, mode: RunMode) -> list[CheckRes
             settings,
             apply_preprocess=settings.postprocess.apply_preprocess if mode == "postprocess" else None,
         )
-        if local_cmr is not None:
+        if local_cmr is not None and (
+            mode == "postprocess" or settings.preprocess.save_concatenated_dat
+            or settings.preprocess.remove_ttl_artifacts or settings.preprocess.remove_highamp_artifacts
+        ):
             checks.append(local_cmr)
         sorter = (
             settings.preprocess.sorter
@@ -457,7 +521,7 @@ def run_preflight(settings: PipelineGuiSettings, mode: RunMode) -> list[CheckRes
                     CheckResult(
                         "chanMap",
                         "error",
-                        f"not found: {chanmap_path or 'not set'}. Load or generate chanMap before postprocess.",
+                        f"not found: {chanmap_path or 'not set'}. Load chanMap.mat before postprocessing.",
                     )
                 )
             else:
@@ -465,9 +529,9 @@ def run_preflight(settings: PipelineGuiSettings, mode: RunMode) -> list[CheckRes
                 checks.append(_chanmap_bad_channel_check(settings, chanmap_path))
 
             try:
-                dat_path = settings.postprocess_dat_path()
-                settings.to_postprocess_config()
-            except (OSError, ValueError, SyntaxError) as exc:
+                binary = postprocess_binary_identity(settings)
+                dat_path = binary[0] if binary is not None else None
+            except (OSError, TypeError, ValueError, SyntaxError, OverflowError) as exc:
                 dat_path = None
                 checks.append(CheckResult("Recording metadata", "error", str(exc)))
             if dat_path is not None and dat_path.exists():
@@ -507,7 +571,7 @@ def run_preflight(settings: PipelineGuiSettings, mode: RunMode) -> list[CheckRes
                     )
         else:
             checks.append(CheckResult("basename.dat", "error", "basepath is required to resolve local_root/<basename>/<basename>.dat"))
-    elif mode == "all":
+    elif mode == "all" and settings.preprocess.save_concatenated_dat:
         checks.append(CheckResult("Postprocess target", "ok", "will use sorter output from this run"))
 
     if settings.preprocess.overwrite or settings.postprocess.overwrite:

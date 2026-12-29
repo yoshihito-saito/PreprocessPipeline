@@ -1,7 +1,8 @@
 ﻿from __future__ import annotations
 
-from pathlib import Path
 from dataclasses import replace
+import json
+from pathlib import Path
 
 import numpy as np
 from scipy.io import loadmat, savemat
@@ -36,6 +37,7 @@ from .recording import (
     load_binary_recording,
     load_subsession_recordings,
     preprocess_selected_channels_preserve_shape,
+    select_recording_channels,
     zero_selected_channels_preserve_shape,
     write_concatenated_dat_analogin,
     write_concatenated_dat_digitalin,
@@ -411,9 +413,18 @@ def _prepare_effective_chanmap_for_final_channel_space(
 
     loaded = loadmat(str(source_chanmap))
     payload = {key: value for key, value in loaded.items() if not key.startswith("__")}
+    remapped_payload, source_to_final = remap_acquisition_chanmap(payload, selections, n_final, source_chanmap)
+    if remapped_payload is None:
+        return source_chanmap, None
+    publish(remapped_payload)
+    return canonical_path, source_to_final
+
+
+def remap_acquisition_chanmap(payload, selections, n_final, source_chanmap):
+    """Apply the preprocessing column convention without publishing a new map."""
     raw_channels = _chanmap_payload_channel_indices(payload)
     if raw_channels is None:
-        return source_chanmap, None
+        return None, None
     if raw_channels.size == 0:
         raise ValueError(f"chanMap has no channel entries: {source_chanmap}")
 
@@ -470,8 +481,7 @@ def _prepare_effective_chanmap_for_final_channel_space(
     remapped_payload["chanMap0ind"] = final_channels.reshape(-1, 1)
     remapped_payload["chanMap"] = final_channels.astype(np.float64).reshape(-1, 1) + 1.0
 
-    publish(remapped_payload)
-    return canonical_path, source_to_final
+    return remapped_payload, source_to_final
 
 
 def _normalize_reject_channels_for_final_channel_space(
@@ -505,6 +515,51 @@ def _save_artifact_events_mat(
     if extra_fields:
         payload.update(extra_fields)
     return atomic_savemat(output_path, {struct_name: payload}, required_key=struct_name)
+
+
+def _artifact_display_scope(
+    recording, channels: list[int], mode: str, raw_channel_selections: list[list[int] | None] | None,
+    *, shared_intervals: bool = False,
+) -> dict:
+    """Bind processed groups to their hardware IDs and interleaved binary columns."""
+    groups = recording.get_property("group")
+    if groups is None:
+        return {}
+    recording_ids = [int(channel) for channel in recording.get_channel_ids()]
+    by_channel = {channel: column for column, channel in enumerate(recording_ids)}
+    columns = [by_channel[channel] for channel in channels]
+    channel_ids = np.asarray(channels, dtype=np.int64)
+    channel_groups = np.asarray(groups, dtype=np.int64)[columns]
+    # Recorded probe and shank identifiers are copied from the effective chanMap.
+    # A recording-wide group does not require geometry, so unknown IDs are -1.
+    probes = recording.get_property("artifact_group_probe")
+    shanks = recording.get_property("artifact_shank_id")
+    unknown = np.full(len(recording_ids), -1, dtype=np.int64)
+    identity = tuple(range(len(recording_ids)))
+    raw_layouts = list(dict.fromkeys(
+        identity if selection is None else tuple(selection)
+        for selection in (raw_channel_selections or [None])
+    ))
+    return {
+        "group_mode": mode,
+        "recording_channel_ids0": np.asarray(recording_ids, dtype=np.int64),
+        "channel_ids0": channel_ids,
+        "channel_group_ids": channel_groups,
+        "display_scope": {
+            "version": 1,
+            "scope_type": mode,
+            "interval_groups": "all_listed_groups" if shared_intervals else "group_id",
+            "recording_channel_id_base": 0,
+            "dat_column_index_base": 0,
+            "group_ids": channel_groups,
+            "recording_channel_ids": channel_ids,
+            "probe_ids": np.asarray(probes if probes is not None else unknown, dtype=np.int64)[columns],
+            "shank_ids": np.asarray(shanks if shanks is not None else unknown, dtype=np.int64)[columns],
+            "dat_columns": np.asarray(columns, dtype=np.int64),
+            # Each row maps the final DAT columns (in order) to original acquisition columns.
+            "raw_dat_columns_by_layout": np.asarray(raw_layouts, dtype=np.int64),
+        },
+    }
 
 
 def _artifact_windows_from_peaks(
@@ -631,19 +686,23 @@ def run_preprocess_session(
     _step("Make session metafile context")
     basepath, basename = resolve_basepath_and_basename(config.basepath)
     output_dir = resolve_local_output_dir(basepath, basename, config)
-    # Persistent workers carry their own inventory. Direct runs publish the
-    # same evidence via the legacy manifest.
+    from .segments import describe_segments, validate_dat_mode
     from .transfer import reusable_dat_files
 
+    validate_dat_mode(config, output_dir, basename, sorter_for_disk_check)
+    # Persistent workers carry their own inventory. Direct runs publish the
+    # same evidence via the legacy manifest.
     reused_dat = reusable_dat_files(output_dir, basename, config.overwrite) if config.save_manifest_json else None
+    subsession_paths = discover_subsessions(
+        basepath=basepath, sort_files=config.sort_files, alt_sort=config.alt_sort,
+        ignore_folders=config.ignore_folders, subsession_order=config.subsession_order,
+        subsession_exclusions=config.subsession_exclusions,
+        subsession_order_is_default=config.subsession_order_is_default,
+    )
+    if not subsession_paths:
+        raise FileNotFoundError(f"No subsession dat files found under {basepath}")
     # NP receipts determine the actual stream width/rate before XML is read.
-    np_paths = None
-    np_recordings = []
-    if has_wildx_np_marker(basepath):
-        np_paths = discover_subsessions(
-            basepath=basepath, sort_files=config.sort_files, alt_sort=config.alt_sort,
-            ignore_folders=config.ignore_folders, subsession_order=config.subsession_order)
-        np_recordings = session_recordings(np_paths)
+    np_recordings = session_recordings(subsession_paths) if has_wildx_np_marker(basepath) else []
     if np_recordings:
         if config.analog_inputs or config.digital_inputs:
             raise ValueError("WILDX NP mixed sensor/event streams require their own decoder; disable analog/digital export")
@@ -678,6 +737,7 @@ def run_preprocess_session(
         basename,
         use_first_child_match=bool(config.rhd_use_first_child_match),
         overwrite=config.overwrite,
+        subsession_paths=subsession_paths if config.subsession_order and not config.subsession_order_is_default else None,
     )
     xml_meta = load_xml_metadata(xml_path)
     session_xml_meta = load_session_xml_metadata(xml_path)
@@ -689,9 +749,6 @@ def run_preprocess_session(
             print(f"Warning: failed to parse info.rhd ({rhd_path}): {exc}")
 
     _step("Discover input recordings")
-    subsession_paths = np_paths if np_paths is not None else discover_subsessions(
-        basepath=basepath, sort_files=config.sort_files, alt_sort=config.alt_sort,
-        ignore_folders=config.ignore_folders, subsession_order=config.subsession_order)
     print("Subsession file order:")
     for idx, path in enumerate(subsession_paths, start=1):
         try:
@@ -699,15 +756,26 @@ def run_preprocess_session(
         except Exception:
             display_path = path
         print(f"  [{idx}] {display_path}")
-    if not subsession_paths:
-        raise FileNotFoundError(f"No subsession dat files found under {basepath}")
-
     catalog = build_acquisition_catalog(
         amplifier_paths=subsession_paths,
         n_amplifier_channels=int(xml_meta.n_channels),
         dtype=config.dtype,
         intan_header=intan_header,
     )
+    source_subsession_paths = [path.resolve() for path in catalog.amplifier_paths]
+    if reused_dat is not None:
+        manifest_path = output_dir / "preprocessSession_manifest.json"
+        if manifest_path.is_file():
+            inventory = json.loads(manifest_path.read_text(encoding="utf-8"))
+            recorded_sources = inventory.get("source_subsession_paths")
+            if recorded_sources is not None or (basepath / "multi_day_manifest.json").is_file():
+                previous = [Path(path) for path in (recorded_sources or inventory.get("subsession_paths", []))]
+            else:
+                previous = [Path(path).resolve() for path in inventory.get("subsession_paths", [])]
+            if previous != source_subsession_paths:
+                raise ValueError("Existing DATs use a different subsession selection or order. Use Overwrite or a new output.")
+        elif config.subsession_order:
+            raise ValueError("Cannot verify the subsession order of existing DATs. Use Overwrite or a new output.")
     print_catalog_summary(catalog)
     catalog_source_types = _catalog_source_types(catalog)
     source_ephys_rates = _catalog_aligned_optional_values(
@@ -789,6 +857,23 @@ def run_preprocess_session(
         foldernames=catalog.subsession_names,
         sample_counts=catalog.sample_counts,
     )
+    ephys_channel_indices_by_subsession = getattr(catalog, "ephys_channel_indices_by_subsession", None)
+    if not ephys_channel_indices_by_subsession:
+        ephys_channel_indices_by_subsession = None
+    recordings = load_subsession_recordings(
+        dat_paths=catalog.amplifier_paths,
+        sampling_frequency=effective_sr,
+        num_channels=effective_n_channels,
+        dtype=config.dtype,
+        gain_to_uV=config.gain_to_uV,
+        offset_to_uV=config.offset_to_uV,
+        recording_paths=catalog.recording_paths,
+        recording_stream_names=catalog.recording_stream_names,
+        ephys_channel_indices_by_subsession=ephys_channel_indices_by_subsession,
+    )
+    segments = None
+    if not np_recordings and np.dtype(config.dtype) == np.dtype("<i2"):
+        segments = describe_segments(catalog, merge_data, effective_sr, effective_n_channels, recordings)
     if np_recordings:
         merge_data.source_epochs = epoch_metadata(np_recordings)
     mergepoints_path = output_dir / f"{basename}.MergePoints.events.mat"
@@ -950,9 +1035,6 @@ def run_preprocess_session(
     )
 
     _step("Load and concatenate amplifier dat")
-    ephys_channel_indices_by_subsession = getattr(catalog, "ephys_channel_indices_by_subsession", None)
-    if not ephys_channel_indices_by_subsession:
-        ephys_channel_indices_by_subsession = None
     effective_chanmap_mat_path, reject_channel_remap = _prepare_effective_chanmap_for_final_channel_space(
         chanmap_mat_path=config.chanmap_mat_path,
         output_dir=output_dir,
@@ -960,17 +1042,6 @@ def run_preprocess_session(
         ephys_channel_indices_by_subsession=ephys_channel_indices_by_subsession,
         overwrite=config.overwrite,
         basename=basename,
-    )
-    recordings = load_subsession_recordings(
-        dat_paths=catalog.amplifier_paths,
-        sampling_frequency=effective_sr,
-        num_channels=effective_n_channels,
-        dtype=config.dtype,
-        gain_to_uV=config.gain_to_uV,
-        offset_to_uV=config.offset_to_uV,
-        recording_paths=catalog.recording_paths,
-        recording_stream_names=catalog.recording_stream_names,
-        ephys_channel_indices_by_subsession=ephys_channel_indices_by_subsession,
     )
     recording_concat = concatenate_recordings_si(recordings)
 
@@ -1025,30 +1096,44 @@ def run_preprocess_session(
     else:
         channel_ids_for_processing = list(range(effective_n_channels))
 
-    good_channels_0based = [int(ch) for ch in channel_ids_for_processing if int(ch) not in set(bad_0)]
+    excluded = set(bad_0)
+    good_columns = [i for i, ch in enumerate(channel_ids_for_processing) if ch not in excluded]
+    good_channels_0based = [channel_ids_for_processing[i] for i in good_columns]
     recording_preprocessed = recording_raw
     artifact_ttl_timestamps_sec = np.empty(0, dtype=np.float64)
     artifact_high_timestamps_sec = np.empty(0, dtype=np.float64)
     artifact_high_group_ids = np.empty(0, dtype=np.int64)
     _step("Run CMR preprocess (optional)")
-    if config.do_preprocess:
-        if hasattr(recording_raw, "get_channel_ids"):
+    existing_high_events_path = output_dir / f"{basename}.artifactHigh.events.mat"
+    reuse_high_events = highamp_artifact_enabled and existing_high_events_path.exists() and not config.overwrite
+    # A common reference requests the full bandpass window for each good-column
+    # run. Without a reference, filtering the runs separately limits peak memory.
+    filter_in_highamp = (
+        highamp_artifact_enabled
+        and not (ttl_artifact_enabled or reuse_high_events)
+        and str(config.reference).strip().lower() in {"local", "global"}
+        and len(good_columns) > 1
+        and good_columns[-1] - good_columns[0] + 1 > len(good_columns)
+    )
+    if config.do_preprocess and (config.save_concatenated_dat or ttl_artifact_enabled or highamp_artifact_enabled):
+        filter_options = dict(
+            bandpass_min_hz=config.bandpass_min_hz,
+            bandpass_max_hz=config.bandpass_max_hz,
+            reference=config.reference,
+            local_radius_um=config.local_radius_um,
+        )
+        if filter_in_highamp:
+            # Assign groups on a separate full-width view before selecting good
+            # channels so even a completely excluded shank retains its ID slot.
+            recording_preprocessed = select_recording_channels(recording_raw, channel_ids_for_processing)
+        elif hasattr(recording_raw, "get_channel_ids"):
             recording_preprocessed = preprocess_selected_channels_preserve_shape(
                 recording_raw=recording_raw,
                 selected_channel_ids=good_channels_0based,
-                bandpass_min_hz=config.bandpass_min_hz,
-                bandpass_max_hz=config.bandpass_max_hz,
-                reference=config.reference,
-                local_radius_um=config.local_radius_um,
+                **filter_options,
             )
         else:
-            recording_preprocessed = apply_preprocessing(
-                recording_raw=recording_raw,
-                bandpass_min_hz=config.bandpass_min_hz,
-                bandpass_max_hz=config.bandpass_max_hz,
-                reference=config.reference,
-                local_radius_um=config.local_radius_um,
-            )
+            recording_preprocessed = apply_preprocessing(recording_raw=recording_raw, **filter_options)
     if (ttl_artifact_enabled or highamp_artifact_enabled) and not config.do_preprocess:
         raise ValueError(
             "Artifact removal requires CMR output. Set do_preprocess=True when "
@@ -1174,14 +1259,17 @@ def run_preprocess_session(
                 extra_fields={
                     "channel": float(int(ttl_ch_1based)),
                     "source": source_label,
+                    **_artifact_display_scope(
+                        recording_for_ttl, good_channels_0based, ttl_group_mode,
+                        ephys_channel_indices_by_subsession, shared_intervals=True,
+                    ),
                 },
             )
             intermediate_dat_paths["artifact_ttl_events"] = ttl_events_path
 
     _step("Run high-amplitude artifact removal (optional)")
     if highamp_artifact_enabled:
-        existing_high_events_path = output_dir / f"{basename}.artifactHigh.events.mat"
-        if existing_high_events_path.exists() and not config.overwrite:
+        if reuse_high_events:
             print(f"Reusing high-amplitude artifact events and applying removal: {existing_high_events_path}")
             event_struct = loadmat(existing_high_events_path, simplify_cells=True).get("artifactHigh")
             if not isinstance(event_struct, dict):
@@ -1242,6 +1330,14 @@ def run_preprocess_session(
             )
 
             def _apply_highamp_artifacts(rec_sel):
+                if filter_in_highamp:
+                    raw_offsets = rec_sel.get_channel_offsets()
+                    rec_sel = apply_preprocessing(recording_raw=rec_sel, **filter_options)
+                    # SI resets filtered offsets to integer zero. Preserve the
+                    # dtype promotion from the original merge with raw columns.
+                    if raw_offsets is not None:
+                        offsets = rec_sel.get_channel_offsets()
+                        rec_sel.set_channel_offsets(offsets.astype(np.result_type(offsets, raw_offsets), copy=False))
                 detected = detect_high_amplitude_artifacts(
                     rec_sel,
                     by_group=(highamp_group_mode != "all"),
@@ -1320,11 +1416,15 @@ def run_preprocess_session(
                     "group_id": artifact_high_group_ids.reshape(-1, 1),
                     "source": "detect_high_amplitude_artifacts",
                     "merged_intervals": int(config.highamp_merge_intervals),
+                    **_artifact_display_scope(
+                        recording_for_highamp, good_channels_0based, highamp_group_mode,
+                        ephys_channel_indices_by_subsession,
+                    ),
                 },
             )
             intermediate_dat_paths["artifact_high_events"] = high_events_path
 
-    _step("Write final dat output")
+    _step("Write final dat output (optional)")
     if config.zero_bad and bad_0 and hasattr(recording_preprocessed, "get_channel_ids"):
         recording_preprocessed = zero_selected_channels_preserve_shape(
             recording_raw=recording_preprocessed,
@@ -1335,14 +1435,16 @@ def run_preprocess_session(
         if hasattr(recording_preprocessed, "get_num_channels")
         else int(effective_n_channels)
     )
-    dat_path: Path | None = output_dir / f"{basename}.dat"
-    write_concatenated_dat(
-        recording=recording_preprocessed,
-        output_dat_path=dat_path,
-        dtype=config.dtype,
-        overwrite=config.overwrite,
-        job_kwargs=config.job_kwargs,
-    )
+    dat_path = None
+    if config.save_concatenated_dat:
+        dat_path = output_dir / f"{basename}.dat"
+        write_concatenated_dat(
+            recording=recording_preprocessed,
+            output_dat_path=dat_path,
+            dtype=config.dtype,
+            overwrite=config.overwrite,
+            job_kwargs=config.job_kwargs,
+        )
 
     _step("Write LFP output (optional)")
     lfp_path: Path | None = None
@@ -1363,13 +1465,6 @@ def run_preprocess_session(
                 job_kwargs=config.job_kwargs,
             )
 
-    session_dat_path = output_dir / f"{basename}.dat"
-    if not session_dat_path.exists():
-        raise FileNotFoundError(
-            "neurocode_strict session generation requires concatenated dat. "
-            "Enable save_raw or sorter, or ensure basename.dat exists in output_dir."
-        )
-
     _step("Build session.mat")
     session_sr_lfp = float(config.lfp_fs) if config.make_lfp else (
         xml_meta.sr_lfp if xml_meta.sr_lfp is not None else config.lfp_fs
@@ -1379,7 +1474,7 @@ def run_preprocess_session(
         local_basepath=output_dir,
         session_basepath_mode=config.session_basepath_mode,
         basename=basename,
-        dat_path=session_dat_path,
+        dat_path=dat_path,
         dat_dtype=config.dtype,
         sr=effective_sr,
         sr_lfp=session_sr_lfp,
@@ -1388,6 +1483,11 @@ def run_preprocess_session(
         merge_data=merge_data,
         xml_meta=session_xml_meta,
     )
+    if segments is not None:
+        session_struct["extracellular"].update(
+            recordingSegments=segments, segmentedOnly=not config.save_concatenated_dat,
+            leastSignificantBit=float(recordings[0].get_channel_gains()[0]),
+        )
     if np_recordings:
         np_geometry = channel_map_data(np_recordings[0], config.reject_channels,
                                        probe_assignments=config.probe_assignments)
@@ -1474,7 +1574,7 @@ def run_preprocess_session(
         state_score_figure_paths=state_score_figure_paths,
         gain_to_uV=config.gain_to_uV if np_recordings else None,
         offset_to_uV=config.offset_to_uV if np_recordings else None,
-        recording_format="wildx_np" if np_recordings else None,
+        recording_format="wildx_np" if np_recordings else ("segments" if dat_path is None else None),
     )
 
     if config.sorter:
@@ -1491,6 +1591,7 @@ def run_preprocess_session(
         output_dir=output_dir,
         script_path=Path(__file__).resolve(),
         reused_dat=reused_dat,
+        source_subsession_paths=source_subsession_paths,
     )
     _make_tree_world_rw(output_dir)
     return result

@@ -61,6 +61,8 @@ def stage_fingerprints(analysis: Any) -> dict[str, str]:
         else dict(analysis.get("artifact_sha256", {}))
     )
     preprocess = dict(settings.get("preprocess", {}))
+    if preprocess.get("save_concatenated_dat") is True:
+        preprocess.pop("save_concatenated_dat")  # preserve legacy fingerprints
     sorting_keys = {
         "run_sorter",
         "sorter",
@@ -77,10 +79,15 @@ def stage_fingerprints(analysis: Any) -> dict[str, str]:
         if key not in sorting_keys | runtime_keys
     }
     preprocess_payload["multi_day_enabled"] = settings.get("multi_day_enabled", False)
+    if preprocess_payload["multi_day_enabled"]:
+        preprocess_payload["multi_day_order_contract"] = 1
     preprocess_payload["multi_day_session_paths"] = settings.get("multi_day_session_paths", [])
     preprocess_payload["multi_day_selected_subepoch_paths"] = settings.get(
         "multi_day_selected_subepoch_paths", []
     )
+    for key in ("subsession_order", "subsession_exclusions"):
+        if settings.get(key):
+            preprocess_payload[key] = settings[key]
     preprocess_payload["xml_sha256"] = artifacts.get("xml", "")
     preprocess_payload["chanmap_sha256"] = artifacts.get("chanmap", "")
     sorting_payload = {
@@ -94,6 +101,7 @@ def stage_fingerprints(analysis: Any) -> dict[str, str]:
         "overwrite",
         "worker_count",
         "cell_explorer_sorting_folders",
+        "astersort_labels",
     ):
         postprocess.pop(key, None)
     postprocess["chanmap_sha256"] = artifacts.get("chanmap", "")
@@ -128,6 +136,28 @@ def _prior_stage_fingerprints(session_dir: Path) -> dict[str, str] | None:
     return None
 
 
+_SUBSESSION_SELECTION_KEYS = ("subsession_order", "subsession_exclusions")
+
+
+def _subsession_selection(settings: dict) -> dict:
+    return {key: settings.get(key, []) for key in _SUBSESSION_SELECTION_KEYS}
+
+
+def _recorded_subsession_selection(record: dict) -> dict | None:
+    if not isinstance(record, dict):
+        return None
+    provenance = (record.get("stage_provenance") or {}).get("preprocess") or {}
+    if isinstance(provenance.get("subsession_selection"), dict):
+        return provenance["subsession_selection"]
+    analysis = record.get("analysis") or {}
+    stage = (record.get("stages") or {}).get("preprocess") or {}
+    stage_hash = (stage.get("spec") or {}).get("analysis_sha256")
+    settings = analysis.get("settings")
+    if not isinstance(settings, dict) or (stage_hash and stage_hash != analysis.get("sha256")):
+        return None
+    return _subsession_selection(settings)
+
+
 def _persistent_input_provenance_compatible(
     session_dir: Path, store: RunStore, settings: Any
 ) -> bool:
@@ -139,6 +169,8 @@ def _persistent_input_provenance_compatible(
         import yaml
 
         prior_record = yaml.safe_load(prior_path.read_text(encoding="utf-8")) or {}
+        if _recorded_subsession_selection(prior_record) != _subsession_selection(store.load_analysis().settings):
+            return False
         prior_snapshot = (prior_record.get("provenance") or {}).get("inputs") or {}
         current_snapshot = read_json(current_path)
         return _input_snapshots_compatible(
@@ -326,6 +358,36 @@ def _input_snapshots_compatible(
     return True
 
 
+def _legacy_multi_day_order_matches(session_dir: Path, settings: Any) -> bool:
+    from src.preprocess.multiday import MULTI_DAY_MANIFEST, discover_multi_day_subepochs
+
+    try:
+        staged = read_json(session_dir / MULTI_DAY_MANIFEST)
+        produced = read_json(session_dir / "preprocessSession_manifest.json")
+        sessions = [Path(path).resolve() for path in settings.multi_day_session_paths]
+        if [Path(path).resolve() for path in staged["source_sessions"]] != sessions:
+            return False
+        rows = staged["subepochs"]
+        actual = [Path(row["source_subepoch_path"]).resolve() for row in rows]
+        if len(set(actual)) != len(actual):
+            return False
+        requested = [Path(path).resolve() for path in settings.multi_day_selected_subepoch_paths]
+        if requested:
+            days = {path: sessions.index(Path(row["source_session_path"]).resolve())
+                    for path, row in zip(actual, rows, strict=True)}
+            if set(requested) != set(actual) or sorted(requested, key=days.__getitem__) != actual:
+                return False
+        else:
+            discovered = discover_multi_day_subepochs(sessions, require_subepochs=True)
+            if [Path(row.source_subepoch_path).resolve() for row in discovered] != actual:
+                return False
+        source_data = [Path(row["source_dat_path"]).resolve() for row in rows]
+        processed_sources = produced.get("source_subsession_paths", produced["subsession_paths"])
+        return [Path(path) for path in processed_sources] == source_data
+    except (OSError, KeyError, TypeError, ValueError):
+        return False
+
+
 def _legacy_preprocess_compatible(session_dir: Path, settings: Any) -> bool:
     path = session_dir / "preprocessSession_params.json"
     if not path.exists():
@@ -355,7 +417,17 @@ def _legacy_preprocess_compatible(session_dir: Path, settings: Any) -> bool:
         "save_params_json",
         "save_manifest_json",
         "save_log_mat",
+        "subsession_order_is_default",
     }
+    if not isinstance(prior, dict):
+        return False
+    prior.setdefault("save_concatenated_dat", True)
+    prior.setdefault("subsession_exclusions", [])
+    if settings.multi_day_enabled:
+        if not _legacy_multi_day_order_matches(session_dir, settings):
+            return False
+        # The legacy parameter order refers to staged links, not the source selection.
+        excluded.add("subsession_order")
     comparable_keys = set(current) - excluded
     if not comparable_keys.issubset(prior):
         return False
@@ -434,7 +506,8 @@ def preprocess_output_inventory(result: Any, config: Any, *, reused_dat=None) ->
         entries.append(entry)
         return entry
 
-    add(result.dat_path, "dat")
+    if getattr(config, "save_concatenated_dat", True):
+        add(result.dat_path, "dat")
     add(result.session_mat_path, "session_mat")
     add(result.mergepoints_mat_path, "mergepoints_mat")
     add(output_dir / f"{basename}.xml", "xml")
@@ -729,6 +802,7 @@ _BINARY_PARTIAL_TOKEN = re.compile(r"^(?:[0-9a-fA-F]{12}|[0-9a-fA-F]{32})$")
 def cleanup_preprocess_binary_partials(
     session_dir: Path | str,
     basename: str,
+    *, include_ephys: bool = True,
 ) -> dict[str, Any]:
     """Remove producer-owned incomplete binary outputs from one session root.
 
@@ -747,8 +821,6 @@ def cleanup_preprocess_binary_partials(
         raise NotADirectoryError(f"Preprocess session output is not a directory: {root}")
 
     target_names = {
-        f"{clean_basename}.dat",
-        f"{clean_basename}_raw.dat",
         f"{clean_basename}.lfp",
         "analogin.dat",
         "digitalin.dat",
@@ -756,6 +828,9 @@ def cleanup_preprocess_binary_partials(
         "supply.dat",
         "time.dat",
     }
+
+    if include_ephys:
+        target_names.update((f"{clean_basename}.dat", f"{clean_basename}_raw.dat"))
 
     def owned_partial(name: str) -> bool:
         folded = name.casefold()
@@ -817,6 +892,8 @@ def assert_preprocess_geometry(settings: Any, session_dir: Path) -> None:
             recordings = session_recordings(discover_subsessions(
                 basepath, sort_files=config.sort_files, alt_sort=config.alt_sort,
                 ignore_folders=config.ignore_folders, subsession_order=config.subsession_order,
+                subsession_exclusions=config.subsession_exclusions,
+                subsession_order_is_default=config.subsession_order_is_default,
             ))
             expected = channel_map_data(
                 recordings[0], settings.preprocess.reject_channels,
@@ -847,6 +924,7 @@ def _preprocess_contract_identity(store: RunStore, session_dir: Path) -> dict[st
         "producer_schema": PRODUCER_SCHEMAS[StageName.PREPROCESS.value],
         "session_dir": str(session_dir.resolve()),
         "stage_fingerprint": str(store.load_run().get("stage_fingerprints", {}).get("preprocess") or ""),
+        "subsession_selection_sha256": _hash_payload(_subsession_selection(store.load_analysis().settings)),
         "input_provenance_sha256": _hash_payload({"inputs": inputs.get("inputs", [])}),
     }
 
@@ -909,11 +987,14 @@ def _trusted_preprocess_evidence(
     """Accept legacy partial outputs only when immutable prior evidence agrees."""
     session_dir = Path(identity["session_dir"])
     record_path = session_dir / "preprocess_run.yaml"
+    selection = _subsession_selection(store.load_analysis().settings)
     if record_path.exists():
         try:
             import yaml
 
             record = yaml.safe_load(record_path.read_text(encoding="utf-8")) or {}
+            if _recorded_subsession_selection(record) != selection:
+                return False
             if (record.get("stage_fingerprints") or {}).get("preprocess") != identity["stage_fingerprint"]:
                 return False
             prior_inputs = ((record.get("provenance") or {}).get("inputs") or {})
@@ -933,6 +1014,8 @@ def _trusted_preprocess_evidence(
     for previous in _previous_persistent_stores(store):
         try:
             previous_run = previous.load_run()
+            if _subsession_selection(previous.load_analysis().settings) != selection:
+                continue
             if str(previous_run.get("stage_fingerprints", {}).get("preprocess") or "") != identity["stage_fingerprint"]:
                 continue
             prior_inputs = read_json(previous.run_dir / "snapshots" / "inputs.json")
@@ -1375,9 +1458,16 @@ def _legacy_preprocess_result(session_dir: Path, settings: Any) -> tuple[dict[st
     if not manifest:
         return None
     basename = str(manifest.get("basename") or session_dir.name)
+    segmented = manifest.get("recording_format") == "segments"
+    if segmented == getattr(settings.preprocess, "save_concatenated_dat", True):
+        return None
+    if segmented:
+        try:
+            _validate_segment_result(manifest)
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
     dat_path = Path(str(manifest.get("dat_path") or session_dir / f"{basename}.dat"))
     required = [
-        dat_path,
         Path(str(manifest.get("session_mat_path") or session_dir / f"{basename}.session.mat")),
         Path(
             str(
@@ -1388,6 +1478,8 @@ def _legacy_preprocess_result(session_dir: Path, settings: Any) -> tuple[dict[st
         session_dir / f"{basename}.xml",
         session_dir / "chanMap.mat",
     ]
+    if not segmented:
+        required.append(dat_path)
     config = settings.to_preprocess_config()
     if bool(config.make_lfp):
         required.append(Path(str(manifest.get("lfp_path") or session_dir / f"{basename}.lfp")))
@@ -1417,10 +1509,10 @@ def _legacy_preprocess_result(session_dir: Path, settings: Any) -> tuple[dict[st
     if any(not path.exists() or (path.is_file() and path.stat().st_size == 0) for path in required):
         return None
     n_channels = int(manifest.get("n_channels") or 0)
-    if n_channels < 1 or dat_path.stat().st_size % (n_channels * np.dtype("int16").itemsize):
+    if n_channels < 1 or (not segmented and dat_path.stat().st_size % (n_channels * np.dtype("int16").itemsize)):
         return None
     sample_counts = [int(value) for value in manifest.get("subsession_sample_counts", [])]
-    if sample_counts:
+    if sample_counts and not segmented:
         actual_frames = dat_path.stat().st_size // (n_channels * np.dtype("int16").itemsize)
         if actual_frames != sum(sample_counts):
             return None
@@ -1462,10 +1554,10 @@ def _legacy_preprocess_result(session_dir: Path, settings: Any) -> tuple[dict[st
         "basepath": str(Path(source).resolve()),
         "basename": basename,
         "local_output_dir": str(session_dir.resolve()),
-        "dat_path": str(dat_path.resolve()),
+        "dat_path": None if segmented else str(dat_path.resolve()),
         "lfp_path": str(manifest.get("lfp_path") or "") or None,
-        "session_mat_path": str(required[1].resolve()),
-        "mergepoints_mat_path": str(required[2].resolve()),
+        "session_mat_path": str(required[0].resolve()),
+        "mergepoints_mat_path": str(required[1].resolve()),
         "analog_event_paths": list(manifest.get("analog_event_paths", [])),
         "digital_event_paths": list(manifest.get("digital_event_paths", [])),
         "intermediate_dat_paths": dict(manifest.get("intermediate_dat_paths", {})),
@@ -1698,11 +1790,24 @@ def _completed_previous_result(
     return result, validated
 
 
+def _validate_segment_result(pre):
+    from src.preprocess.segments import read_segments
+
+    info = read_segments(Path(pre["local_output_dir"]), require_omitted=True)
+    rows = info["segments"]
+    if (pre.get("dat_path") or pre["n_channels"] != info["channels"] or pre["sr"] != info["rate"]
+            or pre["subsession_sample_counts"] != [s["stop"] - s["start"] for s in rows]
+            or [Path(p).resolve() for p in pre["subsession_paths"]] != [Path(s["path"]) for s in rows]):
+        raise ValueError("Preprocess result differs from original segments.")
+
+
 def _revalidate_previous_outputs(stage: StageName, result: dict[str, Any]) -> list[str]:
     outputs = dict(result.get("outputs") or {})
     np_validated = []
     if stage == StageName.PREPROCESS:
         pre = dict(outputs.get("preprocess_result") or {})
+        if pre.get("recording_format") == "segments":
+            _validate_segment_result(pre)
         is_wildx_np = pre.get("recording_format") == "wildx_np" or any(
             Path(str(path)).name == "neuropixels_ap.dat" for path in pre.get("subsession_paths", []))
         if is_wildx_np:
@@ -1747,6 +1852,8 @@ def _revalidate_previous_outputs(stage: StageName, result: dict[str, Any]) -> li
         pre = dict(outputs.get("preprocess_result") or {})
         output_dir = Path(str(pre.get("local_output_dir") or ""))
         basename = str(pre.get("basename") or output_dir.name)
+        if pre.get("recording_format") == "segments":
+            raise RuntimeError("Segmented result lacks an output inventory")
         dat_path = Path(str(pre.get("dat_path") or output_dir / f"{basename}.dat"))
         required = [
             dat_path,
@@ -1842,6 +1949,8 @@ def adopt_existing_outputs(store: RunStore) -> dict[str, str]:
         if stage != StageName.PREPROCESS:
             return True
         try:
+            if _subsession_selection(previous.load_analysis().settings) != _subsession_selection(store.load_analysis().settings):
+                return False
             prior_inputs = read_json(previous.run_dir / "snapshots" / "inputs.json")
             current_inputs = read_json(store.run_dir / "snapshots" / "inputs.json")
         except (OSError, ValueError, json.JSONDecodeError):
@@ -2334,6 +2443,11 @@ def finalize_successful_run(store: RunStore) -> dict[str, Any] | None:
         current_settings = dict(current_analysis.get("settings") or {})
         if isinstance(prior_settings.get("preprocess"), dict):
             current_settings["preprocess"] = dict(prior_settings["preprocess"])
+        for name in (*_SUBSESSION_SELECTION_KEYS, "subsession_order_is_default"):
+            if name in prior_settings:
+                current_settings[name] = prior_settings[name]
+            else:
+                current_settings.pop(name, None)
         current_analysis["settings"] = current_settings
         prior_artifacts = prior_analysis.get("artifact_sha256")
         if isinstance(prior_artifacts, dict):
@@ -2361,6 +2475,10 @@ def finalize_successful_run(store: RunStore) -> dict[str, Any] | None:
             stage_provenance.setdefault(str(stage_name), prior_provenance)
     for stage_name in enabled_stage_names:
         stage_provenance[stage_name] = current_stage_provenance
+    if StageName.PREPROCESS.value in enabled_stage_names:
+        stage_provenance[StageName.PREPROCESS.value] = {
+            **current_stage_provenance, "subsession_selection": _subsession_selection(current_analysis["settings"]),
+        }
     record = {
         "schema_version": 1,
         "run_id": store.load_run().get("run_id"),

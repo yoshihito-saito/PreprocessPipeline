@@ -192,10 +192,11 @@ def _source_binary_info(
     )
 
 
-def _resolve_path_set(paths: list[Path] | None) -> set[str]:
-    if not paths:
-        return set()
-    return {str(Path(path).expanduser().resolve()) for path in paths}
+def _selected_path_order(paths: list[Path] | None) -> list[str]:
+    ordered = [str(Path(path).expanduser().resolve()) for path in (paths or ())]
+    if len(ordered) != len(set(ordered)):
+        raise ValueError("Selected multi-day subepoch paths contain duplicates.")
+    return ordered
 
 
 def _path_is_within(path: Path, root: Path) -> bool:
@@ -204,6 +205,12 @@ def _path_is_within(path: Path, root: Path) -> bool:
     except ValueError:
         return False
     return True
+
+
+def active_multi_day_sessions(sessions: list[Path], selected_epochs: list[Path]) -> list[Path]:
+    roots = [path.expanduser().resolve() for path in sessions]
+    epochs = [path.expanduser().resolve() for path in selected_epochs]
+    return [root for root in roots if not epochs or any(_path_is_within(epoch, root) for epoch in epochs)]
 
 
 def _cleanup_stale_staged_subepochs(
@@ -295,27 +302,23 @@ def prepare_multi_day_basepath(
     sessions = [Path(path).expanduser().resolve() for path in session_paths]
     if len(sessions) < 2:
         raise ValueError("Multi-day staging requires at least two session folders.")
-    selected_paths = _resolve_path_set(selected_subepoch_paths)
-    selected_path_objects = [Path(path) for path in selected_paths]
-    active_session_entries = [
-        (session_index, session)
-        for session_index, session in enumerate(sessions, start=1)
-        if not selected_path_objects
-        or any(_path_is_within(path, session) for path in selected_path_objects)
-    ]
-    if selected_paths and not active_session_entries:
+    if len(sessions) != len(set(sessions)):
+        raise ValueError("Multi-day session folders contain duplicates.")
+    selected_order = _selected_path_order(selected_subepoch_paths)
+    selected_paths = set(selected_order)
+    active_sessions = active_multi_day_sessions(sessions, [Path(path) for path in selected_order])
+    if selected_paths and not active_sessions:
         preview = ", ".join(sorted(selected_paths)[:5])
         suffix = "" if len(selected_paths) <= 5 else f", ... ({len(selected_paths)} total)"
         raise ValueError(
             "Selected multi-day subepoch paths were not found under the selected sessions: "
             f"{preview}{suffix}"
         )
-    active_sessions = [session for _session_index, session in active_session_entries]
     for session in active_sessions:
         if not session.exists() or not session.is_dir():
             raise NotADirectoryError(f"Invalid multi-day session folder: {session}")
 
-    multiday_name = _safe_name(name) if name else default_multi_day_name(sessions)
+    multiday_name = _safe_name(name) if name else default_multi_day_name(active_sessions)
     root = (
         Path(server_root).expanduser().resolve()
         if server_root is not None
@@ -365,12 +368,6 @@ def prepare_multi_day_basepath(
                     f"{session} has n_channels={meta.n_channels}, sr={meta.sr}."
                 )
 
-    first_session = active_sessions[0]
-    first_rhd = find_rhd_source(
-        first_session, first_session.name, use_first_child_match=True
-    )
-    staged_rhd = server_basepath / f"{multiday_name}.rhd"
-
     subepochs: list[MultiDaySubepoch] = []
     openephys_stream_channels: int | None = None
     openephys_sampling_frequency: float | None = None
@@ -378,7 +375,7 @@ def prepare_multi_day_basepath(
         active_sessions, require_subepochs=True
     )
     original_session_indices = [
-        session_index for session_index, _session in active_session_entries
+        sessions.index(session) + 1 for session in active_sessions
     ]
     discovered_rows = [
         replace(
@@ -387,10 +384,11 @@ def prepare_multi_day_basepath(
         )
         for row in discovered_rows
     ]
-    discovered_source_paths = {
-        str(Path(row.source_subepoch_path).expanduser().resolve()) for row in discovered_rows
-    }
+    discovered_by_source = {str(Path(row.source_subepoch_path).resolve()): row for row in discovered_rows}
+    if len(discovered_by_source) != len(discovered_rows):
+        raise ValueError("Multiple recordings resolve to the same multi-day source epoch.")
     if selected_paths:
+        discovered_source_paths = set(discovered_by_source)
         unmatched = sorted(selected_paths - discovered_source_paths)
         if unmatched:
             preview = ", ".join(unmatched[:5])
@@ -399,16 +397,20 @@ def prepare_multi_day_basepath(
                 "Selected multi-day subepoch paths were not found under the selected sessions: "
                 f"{preview}{suffix}"
             )
+    if selected_order:
+        # Stable by day: the selected path order applies within its source session.
+        rows = sorted((discovered_by_source[path] for path in selected_order), key=lambda row: row.session_index)
+    else:
+        rows = discovered_rows
+    first_session = active_sessions[0]
+    first_rhd = find_rhd_source(
+        first_session, first_session.name, use_first_child_match=True,
+        subsession_paths=[Path(row.discovered_path) for row in rows if Path(row.source_session_path) == first_session],
+    )
+    staged_rhd = server_basepath / f"{multiday_name}.rhd"
+
     stage_plan: list[tuple[MultiDayDiscoveredSubepoch, Path, Path]] = []
-    for staged_index, row in enumerate(
-        [
-            item
-            for item in discovered_rows
-            if not selected_paths
-            or str(Path(item.source_subepoch_path).expanduser().resolve()) in selected_paths
-        ],
-        start=1,
-    ):
+    for staged_index, row in enumerate(rows, start=1):
         source_folder = Path(row.source_subepoch_path)
         session = Path(row.source_session_path)
         staged_name = (

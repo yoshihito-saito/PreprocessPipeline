@@ -5,7 +5,22 @@ from typing import Any
 
 from .io import prepare_chanmap, discover_subsessions
 from .wildx_np import has_wildx_np_marker, session_recordings, prepare_session_metadata
-from .multiday import prepare_multi_day_basepath
+from .multiday import MultiDayStagingResult, prepare_multi_day_basepath
+
+
+def _staged_subsession_order(staged: MultiDayStagingResult) -> list[str]:
+    basepath = staged.server_basepath
+    discovered = discover_subsessions(basepath, sort_files=True, alt_sort=None, ignore_folders=[])
+    by_stage = {}
+    for path in discovered:
+        relative = path.relative_to(basepath)
+        if not relative.parts or relative.parts[0] in by_stage:
+            raise ValueError(f"Expected one recording per staged multi-day epoch: {path}")
+        by_stage[relative.parts[0]] = relative.as_posix()
+    expected = [Path(epoch.staged_subepoch_path).name for epoch in staged.subepochs]
+    if len(expected) != len(set(expected)) or set(expected) != set(by_stage):
+        raise ValueError("Staged recordings do not match the published multi-day selection.")
+    return [by_stage[name] for name in expected]
 
 
 def prepare_preprocess_settings(settings: Any) -> dict[str, Any]:
@@ -28,11 +43,9 @@ def prepare_preprocess_settings(settings: Any) -> dict[str, Any]:
                 "Multi-day basepath name is required. "
                 "Use Browse for multi-days or enter a Multi-day name before running."
             )
-        selected_subepoch_paths = [
-            Path(path)
-            for path in settings.multi_day_selected_subepoch_paths
-            if str(path).strip()
-        ]
+        if any(not str(path).strip() for path in settings.multi_day_selected_subepoch_paths):
+            raise ValueError("Multi-day epoch selection contains an empty path.")
+        selected_subepoch_paths = [Path(path) for path in settings.multi_day_selected_subepoch_paths]
         staged = prepare_multi_day_basepath(
             session_paths=session_paths,
             selected_subepoch_paths=selected_subepoch_paths or None,
@@ -42,7 +55,9 @@ def prepare_preprocess_settings(settings: Any) -> dict[str, Any]:
             dtype="int16",
             overwrite=settings.preprocess.overwrite,
         )
+        payload["staged_subsession_order"] = _staged_subsession_order(staged)
         settings.basepath = str(staged.server_basepath)
+        settings.source_basepath = settings.basepath
         settings.multi_day_name = staged.name
         settings.xml_path = str(staged.server_basepath / f"{staged.name}.xml")
         payload["multi_day_result"] = {
@@ -75,7 +90,8 @@ def prepare_preprocess_settings(settings: Any) -> dict[str, Any]:
         basepath = basepath.resolve()
         recordings = session_recordings(discover_subsessions(
             basepath, sort_files=True, alt_sort=None, ignore_folders=[],
-            subsession_order=settings.subsession_order))
+            subsession_order=settings.subsession_order, subsession_exclusions=settings.subsession_exclusions,
+            subsession_order_is_default=settings.subsession_order_is_default))
         if recordings:
             xml_path, chanmap_path = prepare_session_metadata(
                 recordings, output_dir=local_output_dir, basename=basename,

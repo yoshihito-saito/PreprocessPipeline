@@ -65,9 +65,14 @@ def run_pipeline(settings: PipelineGuiSettings, mode: RunMode) -> dict[str, Any]
     pre_result = None
     if mode in ("all", "preprocess"):
         from src.preprocess import run_preprocess_session
+        from src.preprocess.segments import validate_settings
 
-        payload.update(prepare_preprocess_settings(settings))
-        pre_result = run_preprocess_session(settings.to_preprocess_config())
+        validate_settings(settings)
+        preparation = prepare_preprocess_settings(settings)
+        payload.update(preparation)
+        config = settings.to_preprocess_config()
+        config.subsession_order = preparation.get("staged_subsession_order", config.subsession_order)
+        pre_result = run_preprocess_session(config)
         payload["preprocess_result"] = {
             "sorter_output_dir": str(pre_result.sorter_output_dir) if pre_result.sorter_output_dir else "",
             "sorter_output_dirs": [
@@ -82,7 +87,7 @@ def run_pipeline(settings: PipelineGuiSettings, mode: RunMode) -> dict[str, Any]
             "dat_path": str(pre_result.dat_path) if pre_result.dat_path else "",
         }
 
-    if mode in ("all", "postprocess", "noise_label"):
+    if mode in ("postprocess", "noise_label") or (mode == "all" and settings.preprocess.save_concatenated_dat):
         from src.postprocess import run_postprocess_session
 
         if mode == "all" and pre_result is not None:

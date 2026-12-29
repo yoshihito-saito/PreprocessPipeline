@@ -61,23 +61,29 @@ def _positive_number(metadata: dict[str, str], key: str, *, integer: bool = Fals
     return int(value) if integer else value
 
 
+def _has_stream_marker(files) -> bool:
+    return (bool({"neuropixels_ap.dat", "neuropixels_probes.txt", "neuropixels_capture_status.txt"}.intersection(files))
+            or any(re.fullmatch(r"neuropixels_probe\d+_metadata\.json", name) for name in files))
+
+
+def walk_acquisition_directories(basepath: Path):
+    for root, directories, files in os.walk(basepath, followlinks=False):
+        # Phy keeps derived caches here, never acquisition streams.
+        directories[:] = [name for name in directories if name.casefold() != ".phy"]
+        yield root, directories, files
+
+
 def find_wildx_np_recording_directories(basepath: Path) -> list[Path]:
     """Recursively find stream markers, including failed attempts without AP.
 
     Capture names are labels, not a format test; NP_SESSION and WILDX_SESSION
     are both accepted. Directory links are not followed.
     """
-    result = []
-    for root, directories, files in os.walk(Path(basepath), followlinks=False):
-        directories.sort()
-        if (set(files) & {"neuropixels_ap.dat", "neuropixels_probes.txt", "neuropixels_capture_status.txt"}
-                or any(re.fullmatch(r"neuropixels_probe\d+_metadata\.json", name) for name in files)):
-            result.append(Path(root))
-    return sorted(result)
+    return sorted(Path(root) for root, _, files in walk_acquisition_directories(basepath) if _has_stream_marker(files))
 
 
 def has_wildx_np_marker(basepath: Path) -> bool:
-    return bool(find_wildx_np_recording_directories(basepath))
+    return any(_has_stream_marker(files) for _, _, files in walk_acquisition_directories(basepath))
 
 
 def _json(path: Path) -> dict:
@@ -286,9 +292,11 @@ def recording_order_key(recording: WildxNpRecording) -> tuple:
     return (1, str(recording.capture_directory), str(recording.directory))
 
 
-def discover_wildx_np_recordings(basepath: Path, ignore_folders=()) -> tuple[list[WildxNpRecording], list[dict]]:
+def discover_wildx_np_recordings(
+    basepath: Path, ignore_folders=(), *, marker_directories: list[Path] | None = None,
+) -> tuple[list[WildxNpRecording], list[dict]]:
     recordings, excluded = [], []
-    for directory in find_wildx_np_recording_directories(basepath):
+    for directory in find_wildx_np_recording_directories(basepath) if marker_directories is None else marker_directories:
         reason = None
         ap_path = directory / "neuropixels_ap.dat"
         if any(token.lower() in str(directory).lower() for token in ignore_folders):

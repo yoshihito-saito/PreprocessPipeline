@@ -90,6 +90,7 @@ def _analysis_settings_snapshot(
     postprocess.pop("worker_count", None)
     payload["postprocess"] = postprocess
     payload.pop("execution", None)
+    payload.pop("lfp_detection_targets", None)
     if chanmap_snapshot_path is not None:
         payload["chanmap_path"] = str(chanmap_snapshot_path.resolve())
     return payload
@@ -223,6 +224,22 @@ def _recursive_input_roots(settings: Any) -> list[Path]:
     if bool(getattr(settings, "multi_day_enabled", False)):
         return selected or sessions
     source = getattr(settings, "preprocess_source_path", None)
+    order = getattr(settings, "subsession_order", None)
+    if source is not None and Path(source).is_dir() and (order or getattr(settings, "subsession_exclusions", None)):
+        from src.preprocess.io import discover_subsessions, find_rhd_source
+
+        paths = discover_subsessions(
+            Path(source), sort_files=True, alt_sort=None, ignore_folders=[],
+            subsession_order=order, subsession_exclusions=getattr(settings, "subsession_exclusions", None),
+            subsession_order_is_default=getattr(settings, "subsession_order_is_default", False),
+        )
+        if getattr(settings, "subsession_order_is_default", False):
+            return [Path(source).expanduser()]
+        roots = [path if path.is_dir() else path.parent for path in paths]
+        rhd = find_rhd_source(Path(source), Path(source).name, subsession_paths=paths)
+        if rhd is not None:
+            roots.append(rhd)
+        return roots
     return [Path(source).expanduser()] if source is not None else []
 
 
@@ -355,6 +372,10 @@ def create_run(
     )
 
     resolve_existing_session_settings(settings)
+    if mode in ("all", "preprocess"):
+        from src.preprocess.segments import validate_settings
+
+        validate_settings(settings)
     resolved_xml = settings.resolved_xml_path()
     resolved_chanmap = settings.postprocess_chanmap_path() if mode == "postprocess" else settings.resolved_chanmap_path()
     if resolved_xml is not None:
@@ -601,6 +622,7 @@ def _cleanup_preprocess_partials_for_store(
     report = cleanup_preprocess_binary_partials(
         session_output_dir(settings),
         settings.basename,
+        include_ephys=settings.preprocess.save_concatenated_dat,
     )
     report = {**report, "cleaned_at": utc_now()}
     if report["removed"]:

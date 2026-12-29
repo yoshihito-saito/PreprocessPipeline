@@ -238,8 +238,10 @@ def _run_preprocess(store: RunStore, spec: AttemptSpec) -> dict[str, Any]:
     from src.preprocess.runtime_prep import prepare_preprocess_settings
 
     settings = _settings_for_run(store)
+    from src.preprocess.segments import validate_settings
     from .session import prepare_preprocess_output_contract
 
+    validate_settings(settings)
     selected_map = settings.resolved_chanmap_path()
     if selected_map is not None and not selected_map.is_file() and settings.chanmap_path.strip():
         raise FileNotFoundError(f"Selected chanMap does not exist: {selected_map}")
@@ -261,6 +263,7 @@ def _run_preprocess(store: RunStore, spec: AttemptSpec) -> dict[str, Any]:
     # multi-day combined input; construct the scientific config only after
     # that rewrite while retaining the contract's canonical output identity.
     config = settings.to_preprocess_config()
+    config.subsession_order = preparation.get("staged_subsession_order", config.subsession_order)
     planned_sorter = (
         config.sorter if StageName.SORTING.value in store.load_run()["enabled_stages"] else None
     )
@@ -513,6 +516,13 @@ def execute(run_dir: Path, stage: StageName, attempt: int) -> int:
         },
     )
     try:
+        # The local controller waits for exit. Publish started.json to the GUI's
+        # state snapshot now, without letting a refresh error fail the stage.
+        try:
+            store.rebuild_state()
+        except Exception:
+            traceback.print_exc()
+
         if stage == StageName.SORTING:
             print(
                 "[Torch allocator environment] " + json.dumps(allocator_environment, sort_keys=True),
