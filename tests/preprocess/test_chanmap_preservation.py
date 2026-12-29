@@ -377,16 +377,21 @@ def test_multiday_staging_preserves_the_map_selected_before_path_rewrite(custom_
     combined = tmp_path / "combined"
     combined.mkdir()
     (combined / "combined.xml").write_bytes(Path(settings.xml_path).read_bytes())
+    epochs = [combined / "epoch2", combined / "epoch1"]
+    for folder in epochs:
+        folder.mkdir()
+        np.zeros((2, 8), dtype="<i2").tofile(folder / "amplifier.dat")
     staged = SimpleNamespace(
         server_basepath=combined, local_basepath=combined, name="combined",
         manifest_path=combined / "manifest.json", selected_subepochs_csv_path=combined / "epochs.csv",
-        subepochs=["epoch1", "epoch2"],
+        subepochs=[SimpleNamespace(staged_subepoch_path=str(folder)) for folder in epochs],
     )
     monkeypatch.setattr("src.preprocess.runtime_prep.prepare_multi_day_basepath", lambda **_kwargs: staged)
     settings.multi_day_enabled = True
     settings.multi_day_session_paths = [settings.basepath, str(second)]
     settings.multi_day_name = "combined"
-    prepare_preprocess_settings(settings)
+    prepared = prepare_preprocess_settings(settings)
+    assert prepared["staged_subsession_order"] == ["epoch2/amplifier.dat", "epoch1/amplifier.dat"]
     result = loadmat(settings.chanmap_path)
     assert channel_map_geometry_sha256(result) == channel_map_geometry_sha256(payload)
     np.testing.assert_array_equal(loadmat(source)["xcoords"], payload["xcoords"])
@@ -406,15 +411,25 @@ def test_gui_uses_source_map_and_bad_channel_edits_keep_geometry(custom_session,
         window.reject_channels.setText("1, 2, 5, 6")
         collected = window._collect_settings()
         assert collected.chanmap_path == str(source)
-        assert channel_map_geometry_sha256(window._current_chanmap_data(collected)) == channel_map_geometry_sha256(payload)
-        # A geometry edit is an explicit request to generate a new map.
-        row = window._probe_rows[0]
-        row["type"].setCurrentText("poly3")
-        row["groups"].setText("0")
+        preview = window._current_chanmap_data(collected)
+        assert channel_map_geometry_sha256(preview) == channel_map_geometry_sha256(payload)
+        np.testing.assert_array_equal(
+            np.ravel(preview["connected"]), ~np.isin(np.ravel(payload["chanMap0ind"]), [1, 2, 5, 6])
+        )
+        # The viewer preserves explicit template assignments loaded from a config.
+        original = source.read_bytes()
+        settings.chanmap_path = ""
+        settings.preprocess.probe_assignments = [{"type": "poly3", "groups": [0], "x_offset": 0}]
+        window._apply_settings(settings)
         edited = window._collect_settings()
         assert edited.chanmap_path == ""
         assert edited.resolved_chanmap_path() is None
-        assert "zcoords" not in window._current_chanmap_data(edited)
+        assert edited.preprocess.probe_assignments == settings.preprocess.probe_assignments
+        prepare_preprocess_settings(edited)
+        generated = loadmat(edited.chanmap_path)
+        assert "zcoords" not in generated
+        assert len(np.unique(generated["xcoords"])) == 3
+        assert source.read_bytes() == original
     finally:
         window.close()
         application.processEvents()
@@ -435,8 +450,10 @@ def test_gui_automatic_selection_prefers_source_over_cached_template(custom_sess
     window = MainWindow()
     try:
         window._apply_settings(settings)
-        assert window._candidate_existing_chanmaps(include_explicit=False)[0] == source
-        assert channel_map_geometry_sha256(window._current_chanmap_data(settings)) == channel_map_geometry_sha256(payload)
+        assert window._preprocess_chanmap_path(window._collect_settings()) == source
+        assert window._auto_load_existing_chanmap()
+        assert Path(window.chanmap_path.text()) == source
+        assert channel_map_geometry_sha256(window._current_chanmap_data()) == channel_map_geometry_sha256(payload)
     finally:
         window.close()
         application.processEvents()
@@ -448,6 +465,8 @@ def test_gui_cannot_generate_over_a_map_owned_by_an_active_operation(custom_sess
     from src.execution.session import acquire_manual_session_claim, release_manual_session_claim
 
     settings, _, payload = custom_session
+    settings.chanmap_path = ""
+    settings.preprocess.probe_assignments = [{"type": "poly3", "groups": [0], "x_offset": 0}]
     out = settings.local_output_dir
     out.mkdir(parents=True)
     canonical = out / "chanMap.mat"
@@ -461,7 +480,10 @@ def test_gui_cannot_generate_over_a_map_owned_by_an_active_operation(custom_sess
     window = MainWindow()
     try:
         window._apply_settings(settings)
-        window._generate_chanmap()
+        settings.execution.requested_backend = "local"
+        settings.execution.workspace = settings.local_root
+        monkeypatch.setattr(window, "_launch_persistent_controller", lambda *_: pytest.fail("Unexpected launch"))
+        window._start_persistent_run(settings, "preprocess")
         assert any("still owns this session" in message for message in messages)
         assert canonical.read_bytes() == original
     finally:

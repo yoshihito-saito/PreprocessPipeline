@@ -547,3 +547,9 @@ Goal: Bring the reviewed AsterSort import and segmented preprocessing branch int
 
 - Force stop now derives its Job list from potentially live Attempts. An eligible Attempt awaiting its Job ID blocks the confirmation, while an unstarted downstream Attempt waiting on prerequisites does not. The existing pre-dispatch comparison also checks this stop scope.
 - Isolated 1024 x 600 Qt confirmed that spec-only and started-only Sorting retries sent no stop request. After Job 222 appeared, it was the sole Job in the confirmation and dispatch reached only the mock once. A second scenario published a replacement during the dialog, rejected its stale approval, and resumed safely after Job 223 appeared. The controller and live execution were outside scope.
+
+### Channel map regressions in [PR #47](https://github.com/yoshihito-saito/PreprocessPipeline/pull/47)
+
+Both CI platforms passed 132 pipeline checks and failed the same four channel map tests. Three tests called removed GUI methods or controls. The fourth used staging labels without actual subepoch paths. Updated those checks to verify the published order, XML and manual exclusions, explicit template creation, preference for source geometry and the active session guard on persistent submission. No production code or CI selectors changed.
+
+The first local check hit a long sandbox path for two temporary MAT files. The same four checks passed in a shorter Windows temporary directory with the offscreen Qt platform, using python -m pytest -p no:cacheprovider tests/preprocess/test_chanmap_preservation.py -k "multiday_staging or gui_" with a dedicated temporary base. The scoped diff passed whitespace checks.
