@@ -3,6 +3,7 @@
 from pathlib import Path
 from typing import Any, Callable
 import os
+import time
 import uuid
 import warnings
 
@@ -389,12 +390,71 @@ def _validate_existing_binary_size(
             )
 
 
+def _write_signal_binary(recording, path, dtype, job_kwargs, progress=None, epoch_counts=None):
+    if progress is None:
+        si.write_binary_recording(
+            recording, file_paths=str(path), add_file_extension=False,
+            dtype=dtype, verbose=True, **job_kwargs,
+        )
+        return
+
+    # Use the pinned SpikeInterface binary writer's chunk functions. The public
+    # write_binary_recording wrapper does not forward the executor's gather_func.
+    from spikeinterface.core.job_tools import ChunkRecordingExecutor, fix_job_kwargs
+    from spikeinterface.core.recording_tools import _init_binary_worker, _write_binary_chunk
+
+    total = int(recording.get_num_frames(segment_index=0))
+    if recording.get_num_segments() != 1 or total <= 0:
+        raise ValueError("LFP output requires one nonempty concatenated stream.")
+    ends = np.cumsum(epoch_counts if epoch_counts is not None else [total])
+    if not len(ends) or ends[-1] != total:
+        raise ValueError("LFP epoch lengths disagree with the output sample count.")
+    stride = recording.get_num_channels() * np.dtype(dtype).itemsize
+    written = 0
+    start = last = time.monotonic()
+    progress("LFP generation", "Preparing output", 0, total)
+    with path.open("xb") as stream:
+        stream.seek(total * stride - 1)
+        stream.write(b"\0")
+
+    def completed(_result):
+        # Executor.map gathers flushed blocks in sample order, including the short tail.
+        nonlocal written, last
+        written = min(written + chunk_size, total)
+        now = time.monotonic()
+        if written < total and written > chunk_size and now - last < 0.25:
+            return
+        last = now
+        epoch = int(np.searchsorted(ends, written)) + 1
+        amount = f"{written * stride / 1e9:.2f} / {total * stride / 1e9:.2f} GB"
+        if total * stride < 1e8:
+            amount = f"{written:,} / {total:,} samples"
+        detail = f"Epoch {epoch} / {len(ends)} · " if len(ends) > 1 else ""
+        if 0 < written < total:
+            seconds = int((now - start) * (total - written) / written)
+            detail += f"{amount} · ETA {seconds // 3600:02d}:{seconds // 60 % 60:02d}:{seconds % 60:02d}"
+        else:
+            detail += f"{amount} · Checking output"
+        progress("LFP generation", detail, written, total)
+
+    options = fix_job_kwargs({**job_kwargs, "progress_bar": False})
+    executor = ChunkRecordingExecutor(
+        recording, _write_binary_chunk, _init_binary_worker, (recording, {0: path}, dtype, 0),
+        gather_func=completed, job_name="LFP generation", **options,
+    )
+    chunk_size = executor.chunk_size
+    executor.run()
+    if written != total:
+        raise ValueError("Incomplete LFP write.")
+
+
 def write_concatenated_dat(
     recording: Any,
     output_dat_path: Path,
     dtype: str,
     overwrite: bool,
     job_kwargs: dict[str, Any],
+    *, progress=None, epoch_counts=None,
 ) -> Path:
     if output_dat_path.exists() and not overwrite:
         _validate_existing_binary_size(
@@ -424,14 +484,7 @@ def write_concatenated_dat(
         flush=True,
     )
     try:
-        si.write_binary_recording(
-            recording,
-            file_paths=str(partial_path),
-            add_file_extension=False,
-            dtype=dtype,
-            verbose=True,
-            **job_kwargs,
-        )
+        _write_signal_binary(recording, partial_path, dtype, job_kwargs, progress, epoch_counts)
         phase = "validating"
         print(f"Concatenated dat: {phase}; partial={partial_path}", flush=True)
         _validate_existing_binary_size(
@@ -1339,6 +1392,7 @@ def write_lfp(
     dtype: str,
     overwrite: bool,
     job_kwargs: dict[str, Any],
+    *, progress=None,
 ) -> Path:
     if isinstance(lfp_fs, float):
         if not float(lfp_fs).is_integer():
@@ -1364,6 +1418,8 @@ def write_lfp(
             frame_tolerance=1,
             label="lfp",
         )
+        if progress:
+            progress("LFP generation", "Reused")
         return lfp_path
 
     # MATLAB neurocode parity: apply explicit 450 Hz low-pass before downsampling.
@@ -1408,14 +1464,7 @@ def write_lfp(
     rec_lfp = spre.resample(rec_lfp_prefiltered, resample_rate=lfp_rate)
     partial_path = lfp_path.with_name(f"{lfp_path.name}.partial-{uuid.uuid4().hex[:12]}")
     try:
-        si.write_binary_recording(
-            rec_lfp,
-            file_paths=str(partial_path),
-            add_file_extension=False,
-            dtype=dtype,
-            verbose=True,
-            **job_kwargs,
-        )
+        _write_signal_binary(rec_lfp, partial_path, dtype, job_kwargs, progress)
         n_channels = (
             int(recording_raw.get_num_channels())
             if hasattr(recording_raw, "get_num_channels")

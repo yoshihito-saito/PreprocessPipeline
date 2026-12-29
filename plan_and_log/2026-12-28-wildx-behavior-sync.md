@@ -492,3 +492,50 @@ The installed preprocess-gui now follows this editable checkout. A camera check 
 - Removed the inline missing-role text and the range, sleep state and metadata controls from LFP Analysis. Channel assignments are validated on Run. Detection uses the full recording with the existing All-state default and uses saved sleep or EMG information only on compatible clocks. No additional local GUI test was requested.
 - The user then requested a focused channel selection check. A 1918 by 1032 offscreen window left a 265 px settings viewport and most assignment buttons below the fold. Move Channel Tags ahead of the detectors, arrange roles in two columns and initially collapse the XML controls in LFP Analysis only.
 - Replaced the seven assignment buttons with zero-based numeric fields. The empty panel displays the same disabled fields before a recording is loaded. An offscreen check with a temporary 16-channel recording confirmed selection of channel 12, direct entry of Ripple 12, Sharp wave 9 and Theta 0, clearing and reassignment, rejection of channel 16 and a conflicting noise channel, and zero vertical scroll at the reference window size. The first harness had to be corrected for a row generator and an inactive offscreen window. The earlier button check was stopped at its discard confirmation after capturing the selected role. Invalid edits block detection and export with an inline message.
+
+### Processed DAT option and unsaved channel tags
+
+1. Clarify the processed concatenation label and validation text.
+2. Use the effective recording source for preview invalidation. Keep confirmation and verification for a real change of source.
+3. Close without prompting for temporary analysis roles. Preserve confirmation for unsaved edits to a matching session.
+4. Check closing and the unchecked option with unsaved channel tags on a temporary local recording. Do not run processing or use shared recordings.
+
+- A single offscreen GUI check used a temporary 384-channel WILD-X AP recording at 20 kHz without a session MAT file. Ripple channel 12 survived switching tabs and clearing Save processed concatenated DAT. The same viewer stayed ready and Session and LFP preparation passed the preview and source checks. The check stopped at the calibration request before processing. Closing succeeded with no dialogs.
+- No shared recordings were accessed. The change applies to the editable local installation on its next launch.
+
+### Windows session ownership after interrupted LFP preparation
+
+1. Match the old local workers to the terminated session owner and check for ongoing writes.
+2. Check Windows process liveness on the same handle as creation time, keeping unknown owners protected.
+3. Verify the retained owner and a live worker before stopping only the authorized orphan workers. Preserve all files and do not restart analysis.
+
+- The Windows backend checks the process handle with a zero-timeout wait and keeps the creation time for short-lived workers. Unknown ownership still blocks another run.
+- A read-only check while handles were retained identified the previous owner as exited, a worker as running and the local session claim as inactive. All 12 matching orphan workers were then stopped, with zero remaining. No files were removed and no analysis was run. The cause of the original GUI hang remains unverified.
+
+### Local processing progress and viewer responsiveness
+
+1. Report actual LFP block completion and named sleep scoring phases, including reuse. Preserve filter parameters, sampling grids and publication checks.
+2. Show selected steps, elapsed time, LFP volume and estimates in Progress. Keep existing spike Run monitoring and detector cancellation.
+3. Allow waveform navigation without enabling competing writers or changing the selection during preparation. Inspect the interrupted GUI path.
+4. Use isolated temporary data to check progress, viewer input and recovery on success and failure. Leave all real recordings and local outputs untouched.
+
+- LFP writes now use the pinned SpikeInterface chunk worker and count flushed samples in output order. The preallocated file size cannot indicate completion. Windows interactive preparation uses a thread pool so its LFP workers cannot outlive the GUI. Persistent workers retain their configured execution engine. Sleep scoring reports four phases, and detector block progress is displayed on the right.
+- Replaced the dismissible processing dialog with GUI event handling while the worker owns the session. Dismissing the old dialog early could block the GUI on the worker result. The original hang has no confirmed cause.
+- The sandbox denied a temporary channel-map publish. The approved offscreen check then passed in a Windows temporary folder with two synthetic 384-channel AP epochs at 20 kHz. The LFP contained 12,502 frames at 1,250 Hz. During writing, Right advanced 0.125 s with the Run control disabled. Success and an incompatible rate both restored controls and released the session. Failure preserved the completed file. Corrected the progress background and verified the multiline layout with the observed status values.
+- The environment warned about mixed OpenMP runtimes. No real recordings, full sleep scoring, detector jobs, persistent Runs or shared storage were exercised. The small check does not establish large-session performance.
+
+### Editable installation and distribution check (2026-12-29)
+
+1. Use the project's dependency declarations in both installers, preserve the platform stacks and provide an update path for an activated environment.
+2. Resolve the detector dependency from traceable Git sources, check their installation receipts and verify the distributed GUI files without installing a package.
+
+- Conda now supplies the Behavior dependencies explicitly, keeps unrelated packages on update and delegates editable project installation to the same uv path as the standalone setup. The active-environment command is `python scripts/setup_uv.py --active`. It selects the current Python 3.11 interpreter without creating a virtual environment or requesting Torch. Both full setups include LFP Analysis. The published v0.2.0 tag predates this change.
+- Checked the [neuro_py project metadata](https://github.com/ryanharvey1/neuro_py/blob/3a46a79501c493638b1c047c9b92f8a664c8e806/pyproject.toml) and detector entry points at the revision used by the event writer. That revision declares 0.2.0 and requests nelpy from an unpinned Git URL. Both installers now apply the same [nelpy revision](https://github.com/nelpy/nelpy/blob/80aa63d218801880259d1220be8e5e41f2d9a854/pyproject.toml) recorded in the local installation via a [uv override](https://docs.astral.sh/uv/pip/compile/#overriding-dependency-versions). Removed the old 0.0.2 requirements from the Linux snapshot and uv input. No project uv.lock or conda-lock file was present. The installed local neuro_py ZIP has no commit receipt. Its equivalence remains unknown and the new check rejects such archives.
+- Preserved the progress module and staged only `src/preprocess/gui/task_progress.py` (Git blob `ef46393817e980bb1f85599d6a6c87ec53ae859e`). Include the new `requirements.lfp-overrides.txt` and `scripts/check_install.py` with the setup changes when preparing a release. The checkout still supplies sorter, configuration and external tools.
+- One offline setup test run passed all 17 cases in 9.08 s. The temporary wheel built from the working copies of Git-listed sources included the tracked modules, GUI SVGs, clock bridge and three console entry points. Installation commands and Git receipts were tested with substitutes. No environment creation, dependency resolution, installation, GUI launch, recording access or detector execution. Clean Windows/Linux setup and the complete post-install import check remain unverified. The earlier OpenMP warning is outside this change.
+
+### 0.3.0 installation verification
+
+- Installed the development version in an isolated Windows Python 3.11 environment with the official uv CPU setup. All 200 packages passed the dependency check. The wheel included all 79 tracked application files and three console scripts. Verified both detector commits, GUI and writer imports, and the visible main window title and progress widget on Qt's offscreen platform.
+- The original Windows Conda channel could not resolve the FAISS and Neo pins. Use the same releases from PyPI with SpikeInterface. Pin quantities to 0.16.4 because 0.17 replaced the specified NumPy with 2.4.6, preventing Numba and Kilosort imports. The corrected Windows Conda specification passed a solver dry run. For Conda environments use pip check and import checks because Conda Qt distributions can omit WHEEL metadata.
+- In a separate temporary Windows Conda environment, installed the v0.2.0 application as a regular wheel with the source adjustments above and restored NumPy 1.26.4 before measuring the baseline. Confirmed the old Kilosort import. The active-environment update switched to the editable 0.3.0 checkout, added 21 packages and changed only the application among existing versions. Torch 2.9.1+cpu, torchvision and the numerical stack retained their installation records. Dependency, provenance and offscreen GUI checks passed. No real recordings or GPU sorting were used.

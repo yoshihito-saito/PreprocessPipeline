@@ -10,30 +10,24 @@ local or Slurm execution on Linux and Windows.
 
 ## Installation
 
-Requires Git and [uv](https://docs.astral.sh/uv/getting-started/installation/)
-or Conda/Miniforge. GPU sorting requires a compatible GPU and CUDA driver;
-MATLAB-based sorters also require MATLAB. The GUI needs a desktop or remote
-display connection and system Qt libraries.
+### New installation
+
+Use Git and Python to run setup on Windows or Linux. Choose Conda/Miniforge or
+[uv](https://docs.astral.sh/uv/getting-started/installation/) (0.10.5 or later).
+The Conda manifests supply uv inside the target environment. GPU sorting requires
+a compatible GPU and CUDA driver. MATLAB sorters require MATLAB. The GUI needs a
+desktop or remote display and system Qt libraries.
+
+These instructions apply to the 0.3.0 development checkout. The published
+`v0.2.0` tag predates this setup. Until the changes reach the default branch,
+use the development branch below.
 
 ```bash
-git clone https://github.com/yoshihito-saito/PreprocessPipeline.git
+git clone --branch yoshihito-saito/preprocess-0.3.0 https://github.com/yoshihito-saito/PreprocessPipeline.git
 cd PreprocessPipeline
 ```
 
-### uv
-
-```bash
-python scripts/setup_uv.py
-source .venv/bin/activate
-preprocess-gui
-```
-
-On Windows PowerShell, activate with `.venv\Scripts\Activate.ps1`.
-For a CPU environment, use `python scripts/setup_uv.py --torch-backend cpu`.
-Setup creates a Python 3.11 `.venv`; rerunning it updates the existing environment.
-Use the activated environment to launch the GUI.
-
-### Conda
+**Conda** (Windows or Linux)
 
 ```bash
 python scripts/setup_env.py
@@ -41,8 +35,75 @@ conda activate preprocess
 preprocess-gui
 ```
 
-Rerunning setup updates an existing environment. Setup uses the customized
-Kilosort4 source in `sorter/Kilosort4`; keep the repository checkout available.
+Windows selects a Torch backend automatically. For CPU use
+`python scripts/setup_env.py --torch-channel cpu`. The Linux Conda snapshot
+uses CUDA 13.0 wheels. For CPU on Linux use the uv command below.
+Conda setup updates a same-named environment if present. To keep it separate,
+pass `--env-name preprocess-dev` and activate that name instead.
+
+**uv** (Windows or Linux)
+
+```bash
+python scripts/setup_uv.py
+source .venv/bin/activate
+preprocess-gui
+```
+
+In Windows PowerShell replace the activation line with `.\.venv\Scripts\Activate.ps1`.
+Use `python scripts/setup_uv.py --torch-backend cpu` for CPU. The default is
+`cu130`. This creates or updates the checkout's Python 3.11 `.venv`.
+
+Both setups install the Python 3.11 project in editable mode with LFP Analysis,
+check dependencies and launchers, and verify the checkout's Kilosort4 source.
+Keep the checkout, including `sorter/` and `config/`, available. A standalone
+wheel does not contain the sorter or external MATLAB tools. Windows Conda
+users who launch Phy also need a compatible `phy` executable on PATH.
+
+### Updating an existing PC
+
+Close the GUI after saving work and finishing running jobs. In the checkout
+used by the target environment, activate it and check the paths first.
+For uv use the activation command above in place of `conda activate`.
+
+```bash
+conda activate preprocess
+git status --short --branch
+python -I -c "import sys, src; print(sys.executable, src.__file__)"
+```
+
+Stop if the paths or upstream branch are unexpected. Preserve local edits and
+untracked files before integrating changes. Only on a clean branch tracking
+the intended remote revision, run `git pull --ff-only`. Skip the pull if the
+changes are already in your checkout. Record `git rev-parse HEAD` and the
+working tree status alongside the installed version.
+
+- **Code only, already editable** — restart `preprocess-gui`. There is no install step.
+- **Dependencies, entry points, or first update from the old setup** — run
+  the following from the desired checkout with Git and uv on PATH. This refreshes
+  the active environment's editable project and detector sources, resolves required
+  dependencies and runs the installation checks. It leaves the Torch backend alone.
+
+```bash
+python scripts/setup_uv.py --active
+preprocess-gui
+```
+
+For a non-editable installation the old `src` can be under `site-packages`.
+Confirm the intended checkout before switching. For changes to the platform
+manifest, Torch backend or the full uv requirements, rerun the corresponding
+full setup with the same environment name or backend. Avoid `--force-recreate`
+on a working environment.
+
+To repeat verification without installing anything, run the following after
+activation. Check the reported interpreter, checkout and two Git revisions.
+This imports the GUI and detector functions without launching a window.
+Conda Qt packages can lack wheel metadata. Use the active interpreter's pip
+for Conda, or replace the first line with `uv pip check --python python` for uv.
+
+```bash
+python -I -m pip check
+python -I scripts/check_install.py
+```
 
 ## Basic use
 
@@ -57,6 +118,12 @@ Kilosort4 source in `sorter/Kilosort4`; keep the repository checkout available.
 4. Set LFP generation and sleep scoring under **LFP & State**. Configure detectors
    and channel roles under **LFP Analysis**.
 5. In the shared **Run** panel, select the work and click **Process selected**.
+
+Watch **Progress** on the right while navigating the signal. Local session preparation
+locks the input settings until the writer finishes. LFP progress counts flushed output
+samples. The ETA covers the LFP write only. Sleep scoring reports its current phase,
+and LFP Analysis reports detector blocks. A completed write still needs validation
+before the local results are ready.
 
 ### Subsession order
 
@@ -90,7 +157,7 @@ The top-level choices start unchecked. Select any combination on one recording.
   Enabling Sorting without Preprocess requires a matching existing DAT, session,
   XML, channel map and MergePoints. An absent or inconsistent input blocks the
   run. The selected DAT and metadata are checked again in the worker.
-- In **Ephys > Sorting > Preprocess > Amplifier files**, **Save processed raw DAT**
+- In **Ephys > Sorting > Preprocess > Amplifier files**, **Save processed concatenated DAT**
   is on by default and writes `<basename>.dat` with the selected signal options.
   **Save concatenated raw DAT** is off by default. Enable it to also save
   `<basename>_raw.dat` before filtering and referencing. Both use the selected epoch order.
@@ -421,9 +488,17 @@ GitHub Actions runs selected basic regressions on Linux and Windows.
 
 ### LFP event detection
 
-Install the optional detector dependencies in the existing preprocessing environment with
-`python -m pip install -e ".[lfp]"`. This pins neuro_py to the supported revision;
-neuro_py installs nelpy from its upstream Git repository. The Signal Viewer can be used without this extra.
+Both [setup paths](#installation) include the optional `lfp` extra. The Signal
+Viewer and LFP generation work without the event detectors. For an existing
+environment follow [Updating an existing PC](#updating-an-existing-pc).
+
+The [project extra](pyproject.toml) selects [neuro_py 0.2.0 at the supported commit](https://github.com/ryanharvey1/neuro_py/tree/3a46a79501c493638b1c047c9b92f8a664c8e806).
+The shared [uv override](requirements.lfp-overrides.txt) fixes its floating nelpy
+Git dependency. Installing `.[lfp]` with plain pip skips this override. Setup
+replaces the old `0.0.2` requirement and local ZIP builds even if a ZIP reports
+`0.2.0`. Verification requires both Git installation receipts. The Conda manifests
+and `requirements.uv.txt` describe the platform stacks. These commands use
+`uv pip` and do not consume a local `uv.lock`.
 
 Open **LFP Analysis** for a single Basepath, choose detector targets, assign channels, then select
 **LFP Analysis** in **Run** and click **Process selected**. In **Channel Tags**, type one zero-based channel number
@@ -432,7 +507,8 @@ remove the assignment. The fields are visible before loading and enabled with a 
 Ripple channel and one Sharp wave channel, with one optional Ripple noise channel.
 Detection covers the entire saved LFP. LFP Analysis keeps the DAT
 preview when the saved LFP clock and channel layout match it. Otherwise it automatically opens
-the matching saved LFP. Each preview keeps its own unsaved channel assignments. Click the
+the matching saved LFP. Each preview keeps its own unsaved channel assignments. Without a
+matching `session.mat`, temporary channels are cleared on exit without a prompt. Click the
 **Session epochs** bar above the signal to center the display at a time in the recording.
 Delta uses the existing SlowWave role. Dentate detection uses Dentate hilus
 (the existing DentateSpike role) and the separate Dentate molecular role. When the clocks match, delta detection

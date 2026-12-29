@@ -288,7 +288,15 @@ def _run_preprocess(store: RunStore, spec: AttemptSpec) -> dict[str, Any]:
     from src.preprocess.transfer import reusable_dat_files
 
     reused_dat = reusable_dat_files(contract_path.parent, settings.basename, config.overwrite)
-    result = run_preprocess_session(config, sorter_for_disk_check=planned_sorter)
+
+    def report_signal_step(stage, detail, current=0, total=0):
+        percent = f"{100 * current / total:.1f}% · " if total else ""
+        print(f"[Signal] {stage} · {percent}{detail}", flush=True)
+
+    result = run_preprocess_session(
+        config, sorter_for_disk_check=planned_sorter,
+        progress=report_signal_step if config.job_kwargs.get("progress_bar") else None,
+    )
     from .session import preprocess_output_inventory, validate_output_inventory
 
     inventory = preprocess_output_inventory(result, config, reused_dat=reused_dat)

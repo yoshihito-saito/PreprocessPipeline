@@ -2487,7 +2487,7 @@ class LfpViewer(QWidget):
         )
         if self.color_mode.currentText() == "per region" and self._palette_regions != tuple(self.recording.regions.items()):
             self._color_mode_changed()
-        self.assignment_state.setVisible(self.has_unsaved_assignments())
+        self.assignment_state.setVisible(can_copy and self.has_unsaved_assignments())
         self.update_channel_scroll()
         self.refresh_time()
         self.channel_groups.update()

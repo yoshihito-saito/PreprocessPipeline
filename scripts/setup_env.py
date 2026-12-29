@@ -51,7 +51,7 @@ def _conda_env_exists(conda: str, env_name: str) -> bool:
 
 def _create_or_update_env(conda: str, env_file: Path, env_name: str) -> None:
     if _conda_env_exists(conda, env_name):
-        _run([conda, "env", "update", "--name", env_name, "--file", str(env_file), "--prune"], cwd=REPO_ROOT)
+        _run([conda, "env", "update", "--name", env_name, "--file", str(env_file)], cwd=REPO_ROOT)
         return
     _run([conda, "env", "create", "--name", env_name, "--file", str(env_file)], cwd=REPO_ROOT)
 
@@ -159,10 +159,10 @@ def main() -> None:
     _create_or_update_env(conda, env_file, env_name)
 
     if strategy == "windows":
-        _conda_run(conda, env_name, ["python", "-m", "pip", "install", "--upgrade", "pip"])
         _conda_run(conda, env_name, ["python", "scripts/install_torch.py", "--compute-platform", args.torch_channel])
 
-    _conda_run(conda, env_name, ["python", "-m", "pip", "install", ".", "--no-deps"])
+    # Resolve the same project and detector sources as the standalone uv setup.
+    _conda_run(conda, env_name, ["python", "scripts/setup_uv.py", "--active"])
 
     if strategy == "windows":
         _verify_windows_stack(conda, env_name)

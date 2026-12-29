@@ -22,6 +22,7 @@ from scipy.io import loadmat
 from scipy.io.matlab import MatReadError
 
 from .background import start_background_read
+from .task_progress import TaskProgress
 from .behavior_views import IMU_LABEL, BehaviorViews, result_location
 from .run_monitor import (
     ArtifactProgress, LogChunk, LogCursor, artifact_progress_frames, force_stop_scope,
@@ -3034,6 +3035,8 @@ class MainWindow(QMainWindow):
         self._active_run_dir: Path | None = None
         self._active_run_session_dir: Path | None = None
         self._pending_lfp_analysis = None
+        self._local_job_active = False
+        self._signal_progress = ""
         self._monitor_context = None
         self._slurm_capabilities: SlurmCapabilities | None = None
         self._persistent_log_cursors: dict[Path, LogCursor] = {}
@@ -3772,7 +3775,7 @@ class MainWindow(QMainWindow):
         self.execution_phase_label = self._hint_label("")
         self.execution_phase_label.setTextFormat(Qt.TextFormat.PlainText)
         self.execution_phase_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        self.execution_phase_label.setToolTip("Artifact work within the current step. ETA comes from the last log update.")
+        self.execution_phase_label.setToolTip("Progress within the current step. ETA comes from the last log update.")
         self.execution_phase_label.hide()
         monitor_layout.addWidget(self.execution_phase_label)
 
@@ -4046,9 +4049,10 @@ class MainWindow(QMainWindow):
         self.save_raw.setToolTip(
             "Save <basename>_raw.dat by joining recordings in order before filtering or referencing."
         )
-        self.save_concatenated_dat = QCheckBox("Save processed raw DAT")
+        self.save_concatenated_dat = QCheckBox("Save processed concatenated DAT")
         self.save_concatenated_dat.setToolTip(
-            "Save <basename>.dat using the selected spike processing options. Filtering is optional."
+            "Join recordings in order and save <basename>.dat with the selected spike processing options. "
+            "Filtering is optional."
         )
         input_form.addRow(self.save_concatenated_dat)
         input_form.addRow(self.save_raw)
@@ -4654,6 +4658,8 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.timing_warning)
         layout.addStretch(1)
         self.progress_stack.addWidget(behavior)
+        self.local_progress = TaskProgress(self._execution_elapsed, self._progress_bar("Current local step"))
+        self.progress_stack.addWidget(self.local_progress)
         self.execution_progress_page.setWidget(self.progress_stack)
         self._reset_behavior_progress()
         self.run_detail_tabs.addTab(self.execution_progress_page, "Progress")
@@ -4915,7 +4921,7 @@ class MainWindow(QMainWindow):
             elif merged_ap:
                 self._np_controls_key = None
                 self.xml_path.setPlaceholderText("WILD-X AP · recorded channel layout")
-                detail = f"WILD-X AP · {recording.count} channels · {recording.rate:g} Hz · Preview only"
+                detail = f"WILD-X AP · {recording.count} channels · {recording.rate:g} Hz"
                 if recording.np2_unconfirmed:
                     detail += "\nDevice confirmation missing for some probe settings."
                 self.recording_info.setText(detail)
@@ -5603,11 +5609,18 @@ class MainWindow(QMainWindow):
                 "chanMap.mat", f"{local_output.name}.chanMap.mat", f"{local_output.name}.xml",
                 f"{local_output.name}.session.mat", "anatomical_map.layout.json", *ANATOMICAL_SOURCE_FILES,
             ))
+        # A resumed preview follows the files on disk, independently of the next Run's output options.
+        output = Path(settings.existing_session_dir) if settings.existing_session_dir else None
+        segmented_resume = (
+            output is not None
+            and not (output / f"{output.name}.dat").exists()
+            and not (output / f"{output.name}.lfp").exists()
+        )
         key = (
             str(basepath), stamp(xml), stamp(chanmap), tuple(settings.subsession_order), tuple(settings.subsession_exclusions),
             settings.subsession_order_is_default, stamp(source) if settings.subsession_order else None,
             settings.multi_day_enabled, json.dumps(settings.preprocess.probe_assignments, sort_keys=True),
-            settings.existing_session_dir, settings.preprocess.save_concatenated_dat,
+            settings.existing_session_dir, segmented_resume, str(source) if segmented_resume else None,
             stamp(adjacent_labels), stamp(adjacent_labels.with_suffix(".layout.json")) if adjacent_labels else None,
             local_label_stamp, local_anatomy,
         )
@@ -5622,12 +5635,9 @@ class MainWindow(QMainWindow):
                 else:
                     if previous_key[-1]:
                         return previous_key, None, ""
-            output = Path(settings.existing_session_dir) if settings.existing_session_dir else None
             segment_info = None
             receipt_stamps = ()
-            if (output is not None and not settings.preprocess.save_concatenated_dat
-                    and not (output / f"{output.name}.dat").exists()
-                    and not (output / f"{output.name}.lfp").exists()):
+            if segmented_resume:
                 if source is None or source.resolve() == output.resolve():
                     raise ValueError("The original Basepath is required for segmented Resume.")
                 output = output.resolve()
@@ -5899,8 +5909,7 @@ class MainWindow(QMainWindow):
         self.analysis_xml_toggle.setVisible(analysis_page)
         self.xml_controls.setTitle("" if analysis_page else "XML and channel map")
         self.xml_controls.setVisible(not analysis_page or self.analysis_xml_toggle.isChecked())
-        self.progress_stack.setCurrentIndex(1 if behavior_active else 0)
-        self.force_stop.setVisible(not behavior_active)
+        self._sync_progress_panel()
         self.run_panel.setVisible(not behavior_active)
         previous = self._lfp_viewer
         if not self._lfp_analysis_active():
@@ -6100,6 +6109,7 @@ class MainWindow(QMainWindow):
         self._confirmed_preview = self._confirmed_input = self._verified_source = None
         self._active_run_dir = self._active_run_session_dir = None
         self._reset_persistent_progress_logs()
+        self._clear_local_progress()
         self._update_execution_progress({})
         self.execution_run_status.setText("No verified Run selection")
         self.execution_run_status.setToolTip("")
@@ -6237,6 +6247,7 @@ class MainWindow(QMainWindow):
         self._verified_source = None
         self._active_run_dir = self._active_run_session_dir = None
         self._reset_persistent_progress_logs()
+        self._clear_local_progress()
         self._update_execution_progress({})
         self.execution_run_status.setText("Checking Run for selected recording…")
         self.execution_run_status.setToolTip("")
@@ -7180,6 +7191,7 @@ class MainWindow(QMainWindow):
         )
         self._persistent_monitor_ticks = 0
         self._reset_persistent_progress_logs()
+        self._clear_local_progress()
         self._update_execution_progress({})
         self.execution_run_status.setText(f"Checking Run · {self._active_run_dir.name}")
         self.execution_run_status.setToolTip(str(self._active_run_dir))
@@ -7449,6 +7461,7 @@ class MainWindow(QMainWindow):
     def _reset_preprocess_log_progress(self) -> None:
         self._preprocess_step_tail = b""
         self._preprocess_steps.clear()
+        self._signal_progress = ""
         self._artifact_progress_tail = b""
         self._artifact_progress = None
         self._preprocess_log_pending = False
@@ -7460,6 +7473,9 @@ class MainWindow(QMainWindow):
         tail = lines.pop()
         self._preprocess_step_tail = tail if len(tail) <= 4096 else b" "
         for line in lines:
+            if line.startswith(b"[Signal] "):
+                self._signal_progress = line[9:].decode(errors="replace").strip()
+                continue
             if re.fullmatch(rb"Done\. Total artifacts detected: \d+\r?", line) and self._preprocess_steps:
                 latest = self._preprocess_steps[next(reversed(self._preprocess_steps))][1]
                 if latest.startswith("Run high-amplitude artifact removal"):
@@ -7476,6 +7492,7 @@ class MainWindow(QMainWindow):
                 last_index = next(reversed(self._preprocess_steps))
                 if index <= last_index or total != self._preprocess_steps[last_index][0]:
                     continue
+            self._signal_progress = ""
             self._preprocess_steps[index] = (total, label)
 
     def _apply_persistent_progress_logs(self, state: dict, chunks: dict[Path, LogChunk]) -> None:
@@ -7610,6 +7627,8 @@ class MainWindow(QMainWindow):
                     total, name = self._preprocess_steps[last_step]
                     heading = "Step" if running else "Last step"
                     step_text = f"{heading} {last_step}/{total} · {name}"
+                    if running and self._signal_progress and name.startswith(("Write LFP", "Run state scoring")):
+                        phase_text = self._signal_progress
                     if (self._artifact_progress is not None and not self._artifact_log_pending
                             and name.startswith("Run high-amplitude artifact removal")):
                         progress = self._artifact_progress
@@ -7693,7 +7712,7 @@ class MainWindow(QMainWindow):
         self.run_panel.setEnabled(enabled and self.lfp_analysis.process is None)
 
     def _refresh_persistent_run_monitor(self) -> None:
-        if (self._closing or self._basepath_dialog_open or self.basepath.isModified()
+        if (self._local_job_active or self._closing or self._basepath_dialog_open or self.basepath.isModified()
                 or self._recording_reconfirmation_required or self._selection_preview_state == "loading"):
             self.force_stop.setEnabled(False)
             return
@@ -7934,22 +7953,83 @@ class MainWindow(QMainWindow):
             exclusions=settings.subsession_exclusions, natural=settings.subsession_order_is_default,
         )
 
-    def _behavior_job(self, title, operation):
-        # The worker owns its files through publication. Never abandon an in-flight writer.
+    def _sync_progress_panel(self):
+        behavior = self._behavior_active()
+        local = self.local_progress.selection == self._run_selection_key()
+        if local and not behavior:
+            self.progress_stack.setCurrentWidget(self.local_progress)
+        else:
+            self.progress_stack.setCurrentIndex(1 if behavior else 0)
+        self.force_stop.setVisible(not behavior and not local)
+
+    def _clear_local_progress(self):
+        if self.local_progress.current is None:
+            self.local_progress.selection = None
+            self._sync_progress_panel()
+
+    def _begin_local_progress(self, stages):
+        report = self.local_progress.begin(self._run_selection_key(), stages)
+        self._sync_progress_panel()
+        self.run_detail_tabs.setCurrentWidget(self.execution_progress_page)
+        return report
+
+    def _run_local_job(self, title, operation, *, stages=()):
+        """Keep viewer input live while the worker owns the current session."""
         from concurrent.futures import ThreadPoolExecutor
-        progress = QProgressDialog(title, "", 0, 0, self)
-        progress.setCancelButton(None)
-        progress.setMinimumDuration(0)
-        timer = QTimer(progress)
-        with ThreadPoolExecutor(max_workers=1) as executor:
-            future = executor.submit(operation)
-            timer.timeout.connect(lambda: progress.accept() if future.done() else None)
-            timer.start(100)
-            if not future.done():
-                progress.exec()
+
+        if self._local_job_active or self.lfp_analysis.process is not None:
+            raise RuntimeError("Local processing is already running.")
+        behavior = self._behavior_active()
+        controls = [self.main_splitter.widget(0), self.menuBar()]
+        if behavior:
+            controls.append(self.center_scroll_area)
+        enabled = [widget for widget in controls if widget.isEnabled()]
+        started = datetime.now(timezone.utc)
+        loop = QEventLoop()
+        timer = QTimer()
+        self._local_job_active = True
+        try:
+            for widget in enabled:
+                widget.setEnabled(False)
+            if behavior:
+                self.run_detail_tabs.setCurrentWidget(self.execution_progress_page)
+            else:
+                report = self._begin_local_progress(stages or ("Local work",))
+                self.local_progress.update_stage(stages[0] if stages else "Local work", title)
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                future = executor.submit(operation, report) if stages else executor.submit(operation)
+
+                def check_finished():
+                    if behavior:
+                        elapsed = self._execution_elapsed(started, datetime.now(timezone.utc))
+                        self.behavior_summary.setText(f"{title} · {elapsed}")
+                    if future.done():
+                        loop.quit()
+
+                timer.timeout.connect(check_finished)
+                timer.start(100)
+                if not future.done():
+                    loop.exec()
+                result = future.result()
+        except Exception as exc:
+            if not behavior:
+                self.local_progress.finish("Failed", str(exc))
+            raise
+        else:
+            if not behavior:
+                if "LFP Analysis" in stages:
+                    self.local_progress.drain()
+                    self.local_progress.update_stage("LFP Analysis", "Checking detection inputs…")
+                else:
+                    self.local_progress.finish("Completed")
+            return result
+        finally:
             timer.stop()
-            progress.deleteLater()
-            return future.result()
+            self._local_job_active = False
+            for widget in enabled:
+                widget.setEnabled(True)
+            if not behavior and not stages:
+                self._clear_local_progress()
 
     @staticmethod
     def _behavior_sync_label(selection: str) -> str:
@@ -8087,7 +8167,7 @@ class MainWindow(QMainWindow):
                 return sources, current, found
 
             self._behavior_stage("Tracking", "Checking camera")
-            sources, current, found = self._behavior_job("Checking camera triggers…", read_signals)
+            sources, current, found = self._run_local_job("Checking camera triggers…", read_signals)
             names = {raw.folder_name: source.folder_name
                      for raw, source in zip(self._behavior_dlc_files, sources, strict=True)}
             ratios = {names[k]: v for k, v in ratios.items()}
@@ -8097,7 +8177,7 @@ class MainWindow(QMainWindow):
             del found
             stamp = current
         self._behavior_stage("Tracking", "Processing")
-        result = self._behavior_job("Processing tracking…", lambda: process_dlc_behavior(
+        result = self._run_local_job("Processing tracking…", lambda: process_dlc_behavior(
             basepath=base, output_dir=output, basename=name, export_dir=output,
             primary_coords=b.primary_coords, primary_point=point, likelihood=b.likelihood,
             pulses_delta_range=b.pulses_delta_range, calibration_distance_cm=b.calibration_distance_cm,
@@ -8484,7 +8564,7 @@ class MainWindow(QMainWindow):
             if needs_clock or b.imu:
                 self._behavior_stage("Timeline", "Checking")
                 try:
-                    timeline = self._behavior_job("Preparing recording boundaries…", lambda:
+                    timeline = self._run_local_job("Preparing recording boundaries…", lambda:
                         self._behavior_timeline(settings, basepath, basename, local_output))
                     self._behavior_stage("Timeline", "Ready" if timeline else "Single recording", str(timeline or ""))
                 except Exception as exc:
@@ -8508,7 +8588,7 @@ class MainWindow(QMainWindow):
             elif b.imu:
                 self._behavior_stage("IMU", "Processing")
                 try:
-                    imu_path, notes = self._behavior_job(f"Processing {IMU_LABEL}…", lambda: export_imu(
+                    imu_path, notes = self._run_local_job(f"Processing {IMU_LABEL}…", lambda: export_imu(
                         basepath, local_output, basename, export_dir=local_output,
                         overwrite=b.overwrite, fusion=b.fusion,
                     ))
@@ -9055,6 +9135,7 @@ class MainWindow(QMainWindow):
             self._verified_source = None
             self._verified_input_stamps = ()
             self._reset_persistent_progress_logs()
+            self._clear_local_progress()
             self.execution_run_status.setText("No active Run")
             self.execution_run_status.setToolTip("")
             self._update_execution_progress({})
@@ -9165,7 +9246,7 @@ class MainWindow(QMainWindow):
                 (self._analysis_preview_key, self._primary_analysis_match_key, self._declined_analysis_key))
 
     def _refresh_preview(self, *, background: bool = False) -> None:
-        if self._closing or self._recording_reconfirmation_required:
+        if self._local_job_active or self._closing or self._recording_reconfirmation_required:
             return
         if self._basepath_dialog_open:
             self._refresh_after_basepath_dialog = True
@@ -9960,7 +10041,7 @@ class MainWindow(QMainWindow):
 
                 if scale is not None:
                     recording = viewer.recording
-                    self._behavior_job("Checking AsterSort sources and preparing local session…", lambda:
+                    self._run_local_job("Checking AsterSort sources and preparing local session…", lambda:
                         prepare_local_session(basepath, source_basepath, expected_sources, sorting_dirs,
                                               recording.map_path, settings.preprocess.reject_channels, scale,
                                               unconfirmed=recording.np2_unconfirmed))
@@ -9974,7 +10055,7 @@ class MainWindow(QMainWindow):
                 handoff = Path(self._aster_handoff.name) / "handoff.mat"
                 self._append_log(f"Reading AsterSort labels {self._aster_labels} and segment waveforms...\n")
                 regions = self._aster_sort_anatomy(settings)
-                self._behavior_job("Reading AsterSort labels and original waveform windows…", lambda:
+                self._run_local_job("Reading AsterSort labels and original waveform windows…", lambda:
                     prepare_import(basepath, sorting_dirs, handoff, self._aster_labels,
                                    channel_regions=regions, source_paths=expected_sources, source_root=source_basepath))
                 extra = f", 'asterSortInput', {self._matlab_string(handoff)}"
@@ -10352,12 +10433,18 @@ class MainWindow(QMainWindow):
             if self._analysis_selection(settings) != request:
                 raise ValueError("The recording, channels or detector options changed. Review LFP Analysis.")
             if self._check_run_action(settings.local_output_dir) is None:
+                if self.local_progress.current == "LFP Analysis":
+                    self.local_progress.finish("Cancelled")
                 return
+            if self.local_progress.current != "LFP Analysis":
+                self._begin_local_progress(["LFP Analysis"])
             self.tabs.setCurrentWidget(self.ephys_pages)
             self.ephys_pages.setCurrentWidget(self.lfp_analysis_page)
             self._sync_workspace_panels()
             self.lfp_analysis.start_detection(overwrite=request[-1])
         except Exception as exc:
+            if self.local_progress.current == "LFP Analysis":
+                self.local_progress.finish("Failed", str(exc))
             self._append_warning_log(f"LFP Analysis skipped: {exc}\n")
             QMessageBox.warning(self, "LFP Analysis", str(exc))
 
@@ -10376,7 +10463,7 @@ class MainWindow(QMainWindow):
         ) == QMessageBox.StandardButton.Yes
 
     def _process_selected(self) -> None:
-        if self._behavior_active():
+        if self._local_job_active or self._behavior_active():
             return
         try:
             if self.lfp_analysis.process is not None or self._pending_lfp_analysis is not None:
@@ -10404,7 +10491,7 @@ class MainWindow(QMainWindow):
             if sorting and (not p.sorter or p.sorter == "disabled"):
                 raise ValueError("Choose a sorter under Ephys > Sorting > Preprocess.")
             if pre and (sorting or post) and not p.save_concatenated_dat:
-                raise ValueError("Enable Save processed raw DAT to prepare the selected spike input.")
+                raise ValueError("Enable Save processed concatenated DAT to prepare the selected spike input.")
             if lfp and not (p.make_lfp or p.state_score):
                 raise ValueError("Select Make LFP or Run state scoring under LFP & State.")
 
@@ -10433,7 +10520,7 @@ class MainWindow(QMainWindow):
             if pre and not overwrite:
                 from ..products import stored_preprocess
 
-                previous = self._behavior_job(
+                previous = self._run_local_job(
                     "Verifying saved preprocessing…",
                     lambda: stored_preprocess(settings, pair_existing_sorting=post and not sorting),
                 )
@@ -10467,7 +10554,7 @@ class MainWindow(QMainWindow):
             changes = OutputChanges.capture(output, settings.basename, "Ephys", original)
             prepared = set()
             if not pre and (session or p.make_lfp or p.state_score):
-                if not self._prepare_selected_session(settings, prepared):
+                if not self._prepare_selected_session(settings, prepared, queue_analysis=bool(request and not mode)):
                     return
             if mode:
                 run_dir = self._start_run(mode, settings=settings)
@@ -10482,10 +10569,12 @@ class MainWindow(QMainWindow):
                 if request:
                     self._finish_selected_analysis(None, request)
         except Exception as exc:
+            if self.local_progress.current and self.lfp_analysis.process is None:
+                self.local_progress.finish("Failed", str(exc))
             self._append_warning_log(f"Process selected: {exc}\n")
             QMessageBox.warning(self, "Process selected", str(exc))
 
-    def _prepare_selected_session(self, settings: PipelineGuiSettings, prepared: set[str]) -> bool:
+    def _prepare_selected_session(self, settings: PipelineGuiSettings, prepared: set[str], *, queue_analysis=False) -> bool:
         from src.execution.session import acquire_manual_session_claim, release_manual_session_claim
         from ..behavior_output import require_local
         from ..runtime_prep import prepare_session_products
@@ -10542,12 +10631,19 @@ class MainWindow(QMainWindow):
             token = acquire_manual_session_claim(session_dir=output, owner="Session and LFP preparation")
             try:
                 refresh_session = self.run_session.isChecked()
-                title = "Preparing local session and selected files…"
-                if merged_ap is not None and (settings.preprocess.make_lfp or settings.preprocess.state_score):
-                    title = f"Preparing WILD-X NP2 LFP at {settings.preprocess.lfp_fs:g} Hz"
-                    title += " and scoring sleep states…" if settings.preprocess.state_score else "…"
-                files = self._behavior_job(title, lambda:
-                    prepare_session_products(settings, merged_ap=merged_ap, refresh_session=refresh_session))
+                stages = ["Session & Events"]
+                if settings.preprocess.make_lfp or (merged_ap is not None and settings.preprocess.state_score):
+                    stages.append("LFP generation")
+                if settings.preprocess.state_score:
+                    stages.append("State scoring")
+                if queue_analysis:
+                    stages.append("LFP Analysis")
+                files = self._run_local_job(
+                    "Checking session files…",
+                    lambda report: prepare_session_products(settings, merged_ap=merged_ap,
+                                                            refresh_session=refresh_session, progress=report),
+                    stages=stages,
+                )
             finally:
                 release_manual_session_claim(session_dir=output, token=token)
         finally:
@@ -10565,7 +10661,6 @@ class MainWindow(QMainWindow):
             path.name.lower().endswith((".analoginput.behavior.mat", ".pulses.events.mat")) for path in files
         ):
             self._append_warning_log("No analog events found for the selected recordings.\n")
-        self.run_detail_tabs.setCurrentWidget(self.execution_log_page)
         self.lfp_analysis.schedule_event_scan()
         return True
 
@@ -10794,7 +10889,7 @@ class MainWindow(QMainWindow):
                 return create_run(settings=settings, execution=execution, mode=mode, capabilities=capabilities)
 
             if mode in ("postprocess", "preprocess_postprocess"):
-                run_dir = self._behavior_job("Verifying existing sorting inputs…", submit)
+                run_dir = self._run_local_job("Verifying existing sorting inputs…", submit)
             else:
                 run_dir = submit()
         except Exception as exc:
@@ -11025,14 +11120,24 @@ class MainWindow(QMainWindow):
         self._release_legacy_process_session_claim()
         QMessageBox.critical(self, "Run failed", f"Pipeline process failed to start: {error.name}")
 
+    def _approve_viewer_close(self) -> bool:
+        # Temporary analysis roles have no session file to save on exit.
+        return all(viewer.approve_discard() for viewer in self._opened_recording_viewers()
+                   if viewer.recording.session_path is not None)
+
     def closeEvent(self, event: Any) -> None:
+        if self._local_job_active:
+            event.ignore()
+            self.run_detail_tabs.setCurrentWidget(self.execution_progress_page)
+            self.statusBar().showMessage("Wait for local processing to finish before closing.", 5000)
+            return
         if self.lfp_analysis.process is not None:
             QMessageBox.warning(self, "LFP detection active", "Cancel LFP detection or wait for it to finish before closing.")
             event.ignore()
             return
         if self._process is not None and self._process.state() != QProcess.ProcessState.NotRunning:
             if self._force_stop_requested:
-                if not all(viewer.approve_discard() for viewer in self._opened_recording_viewers()):
+                if not self._approve_viewer_close():
                     event.ignore()
                     return
                 self._send_signal_to_process_tree(signal.SIGKILL)
@@ -11069,7 +11174,7 @@ class MainWindow(QMainWindow):
             if dialog.clickedButton() is not terminate_button:
                 event.ignore()
                 return
-        if not all(viewer.approve_discard() for viewer in self._opened_recording_viewers()):
+        if not self._approve_viewer_close():
             event.ignore()
             return
         if cell_explorer_running:

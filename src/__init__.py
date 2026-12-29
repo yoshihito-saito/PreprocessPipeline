@@ -4,7 +4,7 @@ from typing import TYPE_CHECKING
 
 # Match [project].version in pyproject.toml; SpikeInterface checks this when
 # reconstructing project-defined recordings in spawned worker processes.
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 os.environ.setdefault("NUMBA_CACHE_DIR", "/tmp/numba_cache")
 os.environ.setdefault("MPLCONFIGDIR", "/tmp/matplotlib")

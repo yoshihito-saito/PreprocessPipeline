@@ -1,0 +1,3 @@
+# neuro_py requests a moving Git URL. Override it during resolution instead of
+# adding a conflicting second URL to the project requirements.
+nelpy @ git+https://github.com/nelpy/nelpy.git@80aa63d218801880259d1220be8e5e41f2d9a854

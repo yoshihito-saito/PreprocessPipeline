@@ -34,7 +34,7 @@ def _linux_process_start_ticks(pid: int) -> str | None:
 
 
 def _windows_process_identity(pid: int) -> tuple[bool | None, str | None]:
-    """Return Windows existence and creation time without treating access errors as exit."""
+    """Return Windows liveness and creation time. A retained handle can outlive the process."""
     if not _is_windows() or pid <= 0:
         return False, None
     try:
@@ -43,6 +43,8 @@ def _windows_process_identity(pid: int) -> tuple[bool | None, str | None]:
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
         kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
         kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        kernel32.WaitForSingleObject.restype = wintypes.DWORD
         kernel32.GetProcessTimes.argtypes = [
             wintypes.HANDLE,
             ctypes.POINTER(wintypes.FILETIME),
@@ -55,8 +57,9 @@ def _windows_process_identity(pid: int) -> tuple[bool | None, str | None]:
         kernel32.CloseHandle.restype = wintypes.BOOL
 
         process_query_limited_information = 0x1000
+        synchronize = 0x00100000
         handle = kernel32.OpenProcess(
-            process_query_limited_information, False, int(pid)
+            process_query_limited_information | synchronize, False, int(pid)
         )
         if not handle:
             # ERROR_INVALID_PARAMETER is the documented result for a PID that
@@ -79,7 +82,13 @@ def _windows_process_identity(pid: int) -> tuple[bool | None, str | None]:
             value = (int(creation.dwHighDateTime) << 32) | int(
                 creation.dwLowDateTime
             )
-            return True, str(value)
+            # Windows can still return process times after exit while a child holds
+            # a handle. Query that same process object without waiting or signalling it.
+            wait_object_0, wait_timeout = 0, 258
+            state = kernel32.WaitForSingleObject(handle, 0)
+            if state not in (wait_object_0, wait_timeout):
+                return None, None
+            return state == wait_timeout, str(value)
         finally:
             kernel32.CloseHandle(handle)
     except (AttributeError, OSError, TypeError, ValueError):
@@ -87,8 +96,9 @@ def _windows_process_identity(pid: int) -> tuple[bool | None, str | None]:
 
 
 def _windows_process_creation_time(pid: int) -> str | None:
-    exists, creation_time = _windows_process_identity(pid)
-    return creation_time if exists is True else None
+    # A short-lived worker can exit before submit records its creation time.
+    _, creation_time = _windows_process_identity(pid)
+    return creation_time
 
 
 def _process_start_token(pid: int) -> str | None:
