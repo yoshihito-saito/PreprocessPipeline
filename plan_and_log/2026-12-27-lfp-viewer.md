@@ -498,3 +498,52 @@ Goal: Bring the reviewed AsterSort import and segmented preprocessing branch int
 - Pinned output checks compare written source references before testing access. An offline but conflicting manifest reference is rejected during settings load and before Run, while a legacy session MAT without a source receipt remains usable when it matches. The same consistency check protects the single-session Resume Run path.
 - Reduced the Ephys form minimum width and outer horizontal margins. Run keeps the viewport width and standard tool-button typography. Execution backend, Slurm resources and Manual Curation have outlined groups with higher-contrast titles.
 - Synthetic Windows Qt used the actual input checks and mocked final launch. It verified rejection with unsaved assignments retained, recovery after restoring the reference, same-name legacy Resume, both Ephys tabs without horizontal scrolling at 1024 × 600 and 1280 × 680, menu selection and Esc.
+
+### Live Run progress from existing attempt facts and logs
+
+1. Reconcile the displayed Run with selected attempt facts and retain the existing mutation guards.
+2. Tail bounded attempt log chunks off the GUI thread and parse complete artifact progress updates.
+3. Distinguish completed stages, preprocessing steps, and artifact work. Show timing only when supported by saved facts or the progress frame.
+4. Verify the reported snapshot and transitions with synthetic attempt files and isolated Qt.
+
+- The monitor reads selected attempt facts when the controller snapshot is stale. It uses the existing state reducer and derives display-only running labels when a queued backend observation predates the verified worker start. No worker or detection code changed.
+- Bounded stdout and stderr reads run on the background queue. The selected Run and attempt scope the step and detector progress. The status panel separates completed steps, artifact work, per-stage timings in Step details, and elapsed time for the Run.
+- Isolated Windows Qt reproduced queued state followed by step 11/17 and a scan update from 1200 to 1224 of 20051. It also verified partial frames, missing ETA, stage transitions, stale read rejection, cancellation and other outcomes, and a 222 px progress viewport at 1024 x 600. Three focused GUI tests passed. Live jobs and shared-drive timing were outside the check.
+
+### Run monitor follow-up on late state and log delivery
+
+1. Read the canonical Attempt ledger for display and operation eligibility.
+2. Consume appended log data in order with bounded reads, distinguishing new files from replacements.
+3. Clear stale estimates when scanning ends or log data is incomplete.
+4. Verify the five review reproductions, temporary read recovery, and selection changes in isolated Qt.
+
+- The display and stop eligibility now read the existing Attempt ledger instead of depending on controller snapshot publication. A temporary unreadable ledger clears the display and locks action buttons until the next successful read.
+- Progress reads consume contiguous append increments within the byte budget and mark uncertainty until caught up. The first stdout read preserves earlier stderr progress. The detector completion line suppresses ETA independently of the final tqdm frame.
+- Qt keeps the full appended chunk within its existing log history bound and marks any skipped prefix when attaching to a long history. A synthetic missing-spec interval recovered into Attempt 2 without rewriting state.json. The focused tests and all five review reproductions passed, including stop dispatch with a mock.
+
+### Retry handoff display and operation guards
+
+1. Treat a superseded stage awaiting its next Attempt as a transition.
+2. Clear superseded telemetry and gate Run, Force stop, and transfer at their entry points.
+3. Verify the publication gap and recovery with isolated Qt and mocked external operations.
+
+- The GUI now excludes a superseded Attempt from telemetry and rechecks the ledger at Run, stop, and transfer boundaries. If supersession lands during a log read, the background reader drops the old chunks.
+- Isolated 1024 x 600 Qt reproduced the controller publication order, covering the missing directory, missing spec, replacement Job, terminal restore, and delayed log delivery. Run, stop, and transfer used mocks. The focused persistent monitor cancellation and session-switch test passed. Live Local or Slurm executions were outside scope.
+
+### Bind Run actions to displayed Attempts
+
+1. Compare the output owner and displayed Run, Attempt, and Job identities at action entry.
+2. Reuse that identity after confirmation and refresh the monitor on a mismatch.
+3. Check delayed and in-dialog transitions plus recovery in isolated Qt.
+
+- The action guard compares the existing monitor view to the output owner and current ledger, then keeps that identity through confirmation. Progress redraws alone do not change the approval target. Force stop identifies the displayed Job and rejects a stale click before opening confirmation.
+- Isolated Qt used real preflight and synthetic Attempt records for all three actions. Each stale click and each replaced confirmation request was rejected, and each fresh approval reached its dispatch mock once. The session-switch regression test passed. The controller and live execution were outside scope.
+
+### Force stop while a stage is awaiting its Job ID
+
+1. Derive the live stop targets and waiting Attempts from the displayed ledger.
+2. Keep those targets in the existing confirmation guard and distinguish downstream stages that have yet to start.
+3. Verify the Sorting retry and downstream case with isolated Qt and a mocked stop dispatch.
+
+- Force stop now derives its Job list from potentially live Attempts. An eligible Attempt awaiting its Job ID blocks the confirmation, while an unstarted downstream Attempt waiting on prerequisites does not. The existing pre-dispatch comparison also checks this stop scope.
+- Isolated 1024 x 600 Qt confirmed that spec-only and started-only Sorting retries sent no stop request. After Job 222 appeared, it was the sole Job in the confirmation and dispatch reached only the mock once. A second scenario published a replacement during the dialog, rejected its stale approval, and resumed safely after Job 223 appeared. The controller and live execution were outside scope.

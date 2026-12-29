@@ -383,11 +383,13 @@ def test_persistent_progress_updates_preserve_lines_across_polls(
     tmp_path: Path, monkeypatch
 ) -> None:
     monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    monkeypatch.setattr("src.preprocess.gui.app._last_settings_path", lambda: tmp_path / "last-settings.json")
     monkeypatch.setattr(
         "src.preprocess.gui.app._load_default_settings",
         lambda: PipelineGuiSettings(local_root=str(tmp_path)),
     )
     from PySide6.QtWidgets import QApplication
+    from src.preprocess.gui.run_monitor import read_progress_logs
 
     application = QApplication.instance() or QApplication([])
     run_dir = tmp_path / "run"
@@ -409,7 +411,11 @@ def test_persistent_progress_updates_preserve_lines_across_polls(
     window = MainWindow()
     try:
         window._active_run_dir = run_dir
-        window._tail_persistent_progress_logs(state)
+        def poll():
+            chunks = read_progress_logs(run_dir, state, window._persistent_log_cursors)
+            window._apply_persistent_progress_logs(state, chunks)
+
+        poll()
         window._flush_log_buffer()
         lines = window.log.toPlainText().splitlines()
         for stage in StageName:
@@ -422,14 +428,14 @@ def test_persistent_progress_updates_preserve_lines_across_polls(
         for stage, path in progress_paths:
             with path.open("ab") as handle:
                 handle.write(f"\r{stage}: 100% 4/4\nwarning: keep this message\n".encode())
-        window._tail_persistent_progress_logs(state)
+        poll()
         window._flush_log_buffer()
         text = window.log.toPlainText()
         for stage in StageName:
             assert text.count(f"{stage.value}: 0% 0/4") == 1
             assert f"{stage.value}: 100% 4/4" in text.splitlines()
         assert text.count("warning: keep this message") == 3
-        window._tail_persistent_progress_logs(state)
+        poll()
         window._flush_log_buffer()
         assert window.log.toPlainText() == text
     finally:
@@ -441,6 +447,13 @@ def test_persistent_progress_uses_stage_rows_main_log_and_force_stop(
     tmp_path: Path, monkeypatch
 ) -> None:
     monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    monkeypatch.setattr("src.preprocess.gui.app._last_settings_path", lambda: tmp_path / "last-settings.json")
+    # This GUI-only fixture provides a view; the Run ledger is exercised separately.
+    def read_fixture_view(path):
+        return json.loads((path / "state.json").read_text(encoding="utf-8"))
+
+    monkeypatch.setattr("src.preprocess.gui.run_monitor.read_progress_state", read_fixture_view)
+    monkeypatch.setattr("src.preprocess.gui.app.read_progress_state", read_fixture_view)
     from PySide6.QtWidgets import QApplication
 
     application = QApplication.instance() or QApplication([])
@@ -454,7 +467,7 @@ def test_persistent_progress_uses_stage_rows_main_log_and_force_stop(
     for attempt_dir in attempt_dirs.values():
         attempt_dir.mkdir(parents=True)
     session_dir.mkdir(parents=True)
-    (run_dir / "run.json").write_text("{}", encoding="utf-8")
+    (run_dir / "run.json").write_text(json.dumps({"session_output_dir": str(session_dir)}), encoding="utf-8")
     (attempt_dirs["preprocess"] / "stdout.log").write_text(
         "preprocess finished\n", encoding="utf-8"
     )
@@ -531,6 +544,8 @@ def test_persistent_progress_uses_stage_rows_main_log_and_force_stop(
     window = MainWindow()
     try:
         window._set_active_run(run_dir)
+        window._run_monitor_read[1].result(timeout=5)
+        window._finish_run_monitor_read()
         window._flush_log_buffer()
         application.processEvents()
         assert window.execution_stage_status_labels["preprocess"].text() == "Completed"
@@ -555,6 +570,8 @@ def test_persistent_progress_uses_stage_rows_main_log_and_force_stop(
         with (attempt_dirs["sorting"] / "stdout.log").open("a", encoding="utf-8") as handle:
             handle.write("sorting continues\n")
         window._refresh_persistent_run_monitor()
+        window._run_monitor_read[1].result(timeout=5)
+        window._finish_run_monitor_read()
         window._flush_log_buffer()
         application.processEvents()
         log_text = window.log.toPlainText()
@@ -588,6 +605,12 @@ def test_persistent_monitor_handles_confirmed_cancel_and_session_switch(
     tmp_path: Path, monkeypatch
 ) -> None:
     monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    monkeypatch.setattr("src.preprocess.gui.app._last_settings_path", lambda: tmp_path / "last-settings.json")
+    def read_fixture_view(path):
+        return json.loads((path / "state.json").read_text(encoding="utf-8"))
+
+    monkeypatch.setattr("src.preprocess.gui.run_monitor.read_progress_state", read_fixture_view)
+    monkeypatch.setattr("src.preprocess.gui.app.read_progress_state", read_fixture_view)
     from PySide6.QtWidgets import QApplication
 
     application = QApplication.instance() or QApplication([])
@@ -666,6 +689,8 @@ def test_persistent_monitor_handles_confirmed_cancel_and_session_switch(
         window.basepath.setText(str(tmp_path / "raw" / "session-a"))
         window.local_root.setText(str(workspace))
         window._set_active_run(run_a, session_dir=session_a)
+        window._run_monitor_read[1].result(timeout=5)
+        window._finish_run_monitor_read()
         assert window._human_stage_status(cancelled_stage) == "Cancelled"
         assert window._persistent_state_has_active_work(cancelled_state) is False
         assert window.force_stop.isEnabled() is False
@@ -682,6 +707,8 @@ def test_persistent_monitor_handles_confirmed_cancel_and_session_switch(
         )
         window.basepath.setText(str(tmp_path / "raw" / "session-b"))
         window._force_stop_process()
+        window._run_monitor_read[1].result(timeout=5)
+        window._finish_run_monitor_read()
 
         assert window._active_run_dir == run_b.resolve()
         assert window.execution_run_status.text().startswith("Running on Slurm")
@@ -689,6 +716,8 @@ def test_persistent_monitor_handles_confirmed_cancel_and_session_switch(
         assert window.run_all.isEnabled() is False
         assert window.run_pre.isEnabled() is False
         assert window.run_post.isEnabled() is False
+        assert stop_targets == []
+        window._force_stop_process()
         assert stop_targets == [run_b.resolve()]
     finally:
         window.close()

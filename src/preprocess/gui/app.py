@@ -23,6 +23,10 @@ from scipy.io import loadmat
 from scipy.io.matlab import MatReadError
 
 from .background import start_background_read
+from .run_monitor import (
+    ArtifactProgress, LogChunk, LogCursor, artifact_progress_frames, force_stop_scope,
+    read_progress_state, read_run_progress, retry_attempt_pending, run_action_identity, selected_attempt_view,
+)
 
 from PySide6.QtCore import (
     QEventLoop, QFileSystemWatcher, QPointF, QProcess, QProcessEnvironment,
@@ -2920,11 +2924,18 @@ class MainWindow(QMainWindow):
         self._active_run_session_dir: Path | None = None
         self._monitor_context = None
         self._slurm_capabilities: SlurmCapabilities | None = None
-        self._persistent_log_offsets: dict[Path, int] = {}
+        self._persistent_log_cursors: dict[Path, LogCursor] = {}
         self._persistent_log_announced: set[Path] = set()
         self._preprocess_stdout: Path | None = None
         self._preprocess_step_tail = b""
         self._preprocess_steps: dict[int, tuple[int, str]] = {}
+        self._artifact_progress_tail = b""
+        self._artifact_progress: ArtifactProgress | None = None
+        self._preprocess_log_pending = False
+        self._artifact_log_pending = False
+        self._artifact_scan_finished = False
+        self._run_monitor_read = None
+        self._last_run_progress_state = None
         self._last_persistent_status_signature = ""
         self._persistent_monitor_ticks = 0
         self._phy_process: QProcess | None = None
@@ -3009,6 +3020,9 @@ class MainWindow(QMainWindow):
         self._run_monitor_timer = QTimer(self)
         self._run_monitor_timer.setInterval(2000)
         self._run_monitor_timer.timeout.connect(self._refresh_persistent_run_monitor)
+        self._run_monitor_read_timer = QTimer(self)
+        self._run_monitor_read_timer.setInterval(50)
+        self._run_monitor_read_timer.timeout.connect(self._finish_run_monitor_read)
         self._apply_dark_theme()
         self._build_ui()
         self._set_running(False)
@@ -3493,7 +3507,7 @@ class MainWindow(QMainWindow):
         panel = QWidget()
         panel.setObjectName("executionProgressPanel")
         monitor_layout = QVBoxLayout(panel)
-        monitor_layout.setContentsMargins(7, 4, 7, 4)
+        monitor_layout.setContentsMargins(5, 4, 5, 4)
         monitor_layout.setSpacing(3)
         self.execution_run_status = QLabel("No active Run")
         self.execution_run_status.setWordWrap(True)
@@ -3504,7 +3518,7 @@ class MainWindow(QMainWindow):
         stage_grid = QGridLayout()
         stage_grid.setHorizontalSpacing(5)
         stage_grid.setVerticalSpacing(3)
-        for column, title in enumerate(("Stage", "State", "Progress", "Time")):
+        for column, title in enumerate(("Stage", "State", "Stage %")):
             stage_grid.addWidget(self._hint_label(title), 0, column)
         self.execution_stage_status_labels: dict[str, QLabel] = {}
         self.execution_stage_job_labels: dict[str, QLabel] = {}
@@ -3516,6 +3530,8 @@ class MainWindow(QMainWindow):
         job_panel = QWidget()
         job_grid = QGridLayout(job_panel)
         job_grid.setContentsMargins(8, 4, 8, 4)
+        job_grid.addWidget(self._hint_label("Job"), 0, 1)
+        job_grid.addWidget(self._hint_label("Elapsed"), 0, 2)
 
         for row, stage in enumerate(StageName, start=1):
             key = stage.value
@@ -3523,6 +3539,7 @@ class MainWindow(QMainWindow):
             status = QLabel("—")
             status.setWordWrap(True)
             status.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+            status.setMinimumWidth(status.fontMetrics().horizontalAdvance("Completed") + 2)
             elapsed = QLabel("—")
             elapsed.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
             elapsed.setMinimumWidth(elapsed.fontMetrics().horizontalAdvance("00:00:00") + 3)
@@ -3541,18 +3558,18 @@ class MainWindow(QMainWindow):
             self.execution_stage_status_labels[key] = status
             self.execution_stage_progress_bars[key] = progress
             self.execution_stage_time_labels[key] = elapsed
-            for column, widget in enumerate((title, status, progress, elapsed)):
+            for column, widget in enumerate((title, status, progress)):
                 stage_grid.addWidget(widget, row, column)
             job = QLabel("—")
             job.setTextFormat(Qt.TextFormat.PlainText)
             job.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-            job_grid.addWidget(QLabel(f"{key.capitalize()} job"), row - 1, 0)
-            job_grid.addWidget(job, row - 1, 1)
+            job_grid.addWidget(QLabel(key.capitalize()), row, 0)
+            job_grid.addWidget(job, row, 1)
+            job_grid.addWidget(elapsed, row, 2)
             self.execution_stage_job_labels[key] = job
         jobs_action.setDefaultWidget(job_panel)
         self.execution_details_menu.addAction(jobs_action)
-        stage_grid.setColumnStretch(1, 3)
-        stage_grid.setColumnStretch(2, 2)
+        stage_grid.setColumnStretch(1, 1)
         monitor_layout.addLayout(stage_grid)
 
         self.execution_step_label = QLabel("No preprocessing steps observed")
@@ -3560,12 +3577,18 @@ class MainWindow(QMainWindow):
         self.execution_step_label.setWordWrap(True)
         self.execution_step_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         monitor_layout.addWidget(self.execution_step_label)
+        self.execution_phase_label = self._hint_label("")
+        self.execution_phase_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.execution_phase_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.execution_phase_label.setToolTip("Artifact work within the current step. ETA comes from the last log update.")
+        self.execution_phase_label.hide()
+        monitor_layout.addWidget(self.execution_phase_label)
 
         footer = QHBoxLayout()
         self.execution_total_time = QLabel("Elapsed —")
+        self.execution_total_time.setWordWrap(True)
         self.execution_total_time.setToolTip("Wall-clock time from the first selected attempt start.")
-        footer.addWidget(self.execution_total_time)
-        footer.addStretch(1)
+        footer.addWidget(self.execution_total_time, 1)
         self.execution_details_button = QToolButton()
         self.execution_details_button.setText("Step details")
         self.execution_details_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
@@ -4440,7 +4463,7 @@ class MainWindow(QMainWindow):
         inspector.addWidget(self.run_detail_tabs)
         inspector.setStretchFactor(0, 1)
         inspector.setStretchFactor(1, 0)
-        inspector.setSizes([510, 215])
+        inspector.setSizes([480, 245])
         return inspector
 
     def _build_storage_bar(self) -> QWidget:
@@ -5804,6 +5827,10 @@ class MainWindow(QMainWindow):
         self._recording_reconfirmation_required = True
         self._confirmed_preview = self._confirmed_input = self._verified_source = None
         self._active_run_dir = self._active_run_session_dir = None
+        self._reset_persistent_progress_logs()
+        self._update_execution_progress({})
+        self.execution_run_status.setText("No verified Run selection")
+        self.execution_run_status.setToolTip("")
         self.force_stop.setEnabled(False)
         self._refresh_timer.stop()
         self._refresh_after_basepath_dialog = False
@@ -5939,6 +5966,9 @@ class MainWindow(QMainWindow):
         self._verified_source = None
         self._active_run_dir = self._active_run_session_dir = None
         self._reset_persistent_progress_logs()
+        self._update_execution_progress({})
+        self.execution_run_status.setText("Checking Run for selected recording…")
+        self.execution_run_status.setToolTip("")
         self.force_stop.setEnabled(False)
         self.chanmap_canvas.show_empty("Loading recording metadata…")
         self.recording_info.setText("Loading recording metadata…")
@@ -6766,6 +6796,71 @@ class MainWindow(QMainWindow):
         except Exception:
             return None
 
+    def _check_run_action(
+        self, output: Path | None, *, expected: tuple | None = None, stopping: bool = False,
+    ) -> tuple | None:
+        """Require the output owner to match the displayed and approved Run facts."""
+        run_dir = None
+        state = {}
+        try:
+            if output is not None:
+                output = output.resolve()
+                try:
+                    claim = read_json(output / ".pipeline-active-run.json")
+                except FileNotFoundError:
+                    claim = {}
+                if claim and claim.get("kind", "run") == "run":
+                    run_dir = Path(claim["run_dir"]).expanduser().resolve()
+                elif self._active_run_session_dir == output:
+                    run_dir = self._active_run_dir
+                if run_dir is not None:
+                    if self._session_dir_for_run(run_dir) != output:
+                        raise ValueError("The Run does not identify the selected output.")
+                    state = read_progress_state(run_dir)
+        except Exception as exc:
+            QMessageBox.warning(self, "Run state unavailable", str(exc))
+            self._refresh_persistent_run_monitor()
+            return None
+
+        identity = run_action_identity(state, stopping=stopping)
+        current = output, run_dir, identity
+        displayed = self._last_run_progress_state
+        key = run_dir, self._run_selection_key()
+        changed = (
+            (expected is not None and current != expected)
+            or (run_dir is not None and (
+                self._active_run_dir != run_dir or self._active_run_session_dir != output
+                or displayed is None or displayed[0] != key
+                or run_action_identity(displayed[1], stopping=stopping) != identity
+            ))
+        )
+        retrying = retry_attempt_pending(state)
+        if changed or retrying:
+            # Keep any in-flight read from restoring the view we just rejected.
+            if run_dir is not None and output == self._current_persistent_session_dir():
+                if run_dir != self._active_run_dir:
+                    self._set_active_run(run_dir, session_dir=output)
+                else:
+                    self._cancel_run_monitor_read()
+                    self._update_execution_progress({})
+                    self.execution_run_status.setText(f"Checking Run · {run_dir.name}")
+                    self.force_stop.setEnabled(False)
+                    self.move_outputs.setEnabled(False)
+                    self.browse_move_storage.setEnabled(False)
+                    self._update_pipeline_run_buttons(persistent_active=True)
+                    self._refresh_persistent_run_monitor()
+            QMessageBox.warning(
+                self, "Retry in progress" if retrying else "Run changed",
+                "Wait for the Run display to update, then review the current target and try again.",
+            )
+            return None
+
+        active = self._persistent_state_has_active_work(state)
+        if not stopping and active:
+            QMessageBox.warning(self, "Run active", "Wait for the Local/Slurm Run to finish.")
+            return None
+        return current if not stopping or active else None
+
     def _set_active_run(
         self, run_dir: Path, *, session_dir: Path | None = None
     ) -> None:
@@ -6778,6 +6873,12 @@ class MainWindow(QMainWindow):
         self._persistent_monitor_ticks = 0
         self._reset_persistent_progress_logs()
         self._update_execution_progress({})
+        self.execution_run_status.setText(f"Checking Run · {self._active_run_dir.name}")
+        self.execution_run_status.setToolTip(str(self._active_run_dir))
+        self.force_stop.setEnabled(False)
+        self._update_pipeline_run_buttons(persistent_active=True)
+        self.move_outputs.setEnabled(False)
+        self.browse_move_storage.setEnabled(False)
         self._run_monitor_timer.start()
         self._refresh_persistent_run_monitor()
 
@@ -6819,14 +6920,28 @@ class MainWindow(QMainWindow):
         if target is None:
             return
         run_dir, session = target
+        approved = self._check_run_action(session, stopping=True)
+        if approved is None:
+            return
+        state = self._last_run_progress_state[1]
+        jobs, waiting = force_stop_scope(state)
+        if waiting or not jobs:
+            waiting_text = ", ".join(f"{stage} Attempt {number}" for stage, number in waiting)
+            detail = f"Waiting for a Job ID: {waiting_text}." if waiting_text else "No active Job is displayed."
+            QMessageBox.information(self, "Force stop", f"{detail} Wait for the Run display to update.")
+            return
+        job_details = ", ".join(f"{stage} Attempt {number}: Job {job_id}" for stage, number, job_id in jobs)
         answer = QMessageBox.question(
             self,
             "Force stop",
             f"Stop {run_dir.name} for {session}? Cancel all active Local/Slurm jobs? "
+            f"Active jobs: {job_details}. "
             "Logs will be kept. Incomplete preprocessing binary files will be "
             "removed after worker termination is confirmed.",
         )
         if answer != QMessageBox.StandardButton.Yes or self._persistent_cancel_target() != target:
+            return
+        if self._check_run_action(session, expected=approved, stopping=True) is None:
             return
         if self._launch_persistent_controller(["--cancel"]):
             self.force_stop.setEnabled(False)
@@ -6972,20 +7087,11 @@ class MainWindow(QMainWindow):
             return None
 
     @staticmethod
-    def _selected_attempt_view(stage_view: dict[str, Any]) -> dict[str, Any] | None:
-        attempts = stage_view.get("attempts") or []
-        selected = stage_view.get("selected_attempt")
-        for attempt in attempts:
-            if attempt.get("attempt") == selected:
-                return attempt
-        return attempts[-1] if attempts else None
-
-    @staticmethod
     def _human_stage_status(stage_view: dict[str, Any]) -> str:
         if not stage_view.get("enabled", False):
             return "Not requested"
-        attempt = MainWindow._selected_attempt_view(stage_view) or {}
-        status = str(stage_view.get("status") or "unknown").lower()
+        attempt = selected_attempt_view(stage_view) or {}
+        status = MainWindow._display_stage_status(stage_view, attempt)
         if attempt.get("cancel_requested") and status in {
             StageStatus.PENDING.value,
             StageStatus.SUBMITTED.value,
@@ -7005,78 +7111,52 @@ class MainWindow(QMainWindow):
             StageStatus.CANCELLED.value: "Cancelled",
             StageStatus.BLOCKED.value: "Blocked",
             StageStatus.LOST.value: "Status unknown",
-            StageStatus.SUPERSEDED.value: "Replaced",
+            StageStatus.SUPERSEDED.value: "Preparing retry",
         }
         return labels.get(status, status.capitalize() or "Unknown")
 
-    def _persistent_progress_log_paths(self, state: dict[str, Any]) -> list[Path]:
-        if self._active_run_dir is None:
-            return []
-        candidates: list[Path] = []
-        stages = state.get("stages") or {}
-        for stage in StageName:
-            stage_view = stages.get(stage.value) or {}
-            attempt = self._selected_attempt_view(stage_view)
-            if attempt is None:
-                continue
-            attempt_number = int(attempt.get("attempt") or 0)
-            if attempt_number <= 0:
-                continue
-            attempt_dir = (
-                self._active_run_dir
-                / "stages"
-                / stage.value
-                / f"attempt-{attempt_number:03d}"
-            )
-            candidates.extend([attempt_dir / "stdout.log", attempt_dir / "stderr.log"])
+    @staticmethod
+    def _display_stage_status(stage_view: dict, attempt: dict) -> str:
+        status = str(stage_view.get("status") or "unknown").lower()
+        if status == StageStatus.SUBMITTED.value and attempt.get("started_at"):
+            # An older queued backend observation must not hide worker start.
+            return StageStatus.RUNNING.value
+        return status
 
-        preprocess_view = stages.get(StageName.PREPROCESS.value) or {}
-        preprocess_attempt = self._selected_attempt_view(preprocess_view) or {}
-        preprocess_result = preprocess_attempt.get("result") or {}
-        preprocess_outputs = preprocess_result.get("outputs") or {}
-        preprocess_data = preprocess_outputs.get("preprocess_result") or {}
-        session_text = str(preprocess_data.get("local_output_dir") or "").strip()
-        if session_text:
-            manifest_path = Path(session_text) / "sorter_partition_manifest.json"
-            if manifest_path.exists():
-                try:
-                    manifest = read_json(manifest_path)
-                    for partition in manifest.get("partitions") or []:
-                        output_text = str(partition.get("output_folder") or "").strip()
-                        if not output_text:
-                            continue
-                        output = Path(output_text)
-                        candidates.extend(
-                            [
-                                output / "sorter_output" / "kilosort.log",
-                                output / "kilosort.log",
-                            ]
-                        )
-                except (OSError, ValueError, json.JSONDecodeError):
-                    pass
-
-        unique: list[Path] = []
-        seen: set[Path] = set()
-        for path in candidates:
-            resolved = path.expanduser().resolve()
-            if resolved not in seen and resolved.exists():
-                seen.add(resolved)
-                unique.append(resolved)
-        return unique
+    def _cancel_run_monitor_read(self) -> None:
+        self._run_monitor_read_timer.stop()
+        if self._run_monitor_read is not None:
+            self._run_monitor_read[1].cancel()
+            self._run_monitor_read = None
+        self._last_run_progress_state = None
 
     def _reset_persistent_progress_logs(self) -> None:
-        self._persistent_log_offsets.clear()
+        self._cancel_run_monitor_read()
+        self._persistent_log_cursors.clear()
         self._persistent_log_announced.clear()
         self._last_persistent_status_signature = ""
         self._preprocess_stdout = None
+        self._reset_preprocess_log_progress()
+
+    def _reset_preprocess_log_progress(self) -> None:
         self._preprocess_step_tail = b""
         self._preprocess_steps.clear()
+        self._artifact_progress_tail = b""
+        self._artifact_progress = None
+        self._preprocess_log_pending = False
+        self._artifact_log_pending = False
+        self._artifact_scan_finished = False
 
     def _read_preprocess_steps(self, payload: bytes) -> None:
         lines = (self._preprocess_step_tail + payload).split(b"\n")
         tail = lines.pop()
         self._preprocess_step_tail = tail if len(tail) <= 4096 else b" "
         for line in lines:
+            if re.fullmatch(rb"Done\. Total artifacts detected: \d+\r?", line) and self._preprocess_steps:
+                latest = self._preprocess_steps[next(reversed(self._preprocess_steps))][1]
+                if latest.startswith("Run high-amplitude artifact removal"):
+                    self._artifact_scan_finished = True
+                continue
             match = re.fullmatch(rb"\[Step ([0-9]{1,9})/([0-9]{1,9})\][ \t]+(.+?)\r?", line)
             if match is None:
                 continue
@@ -7090,55 +7170,47 @@ class MainWindow(QMainWindow):
                     continue
             self._preprocess_steps[index] = (total, label)
 
-    def _tail_persistent_progress_logs(self, state: dict[str, Any]) -> None:
-        max_initial_bytes = 128 * 1024
+    def _apply_persistent_progress_logs(self, state: dict, chunks: dict[Path, LogChunk]) -> None:
         step_stdout = None
-        preprocess_view = (state.get("stages") or {}).get(StageName.PREPROCESS.value) or {}
-        attempt = self._selected_attempt_view(preprocess_view) or {}
-        attempt_number = int(attempt.get("attempt") or 0)
-        if (
-            self._active_run_dir is not None
-            and preprocess_view.get("enabled")
-            and attempt_number > 0
-            and not (
-                preprocess_view.get("status") == StageStatus.COMPLETED.value
-                and (attempt.get("result") or {}).get("adopted")
-            )
-        ):
-            step_stdout = (
-                self._active_run_dir / "stages" / StageName.PREPROCESS.value
-                / f"attempt-{attempt_number:03d}" / "stdout.log"
-            ).resolve()
+        view = (state.get("stages") or {}).get(StageName.PREPROCESS.value) or {}
+        attempt = selected_attempt_view(view) or {}
+        number = int(attempt.get("attempt") or 0)
+        if view.get("enabled") and number > 0 and not (attempt.get("result") or {}).get("adopted"):
+            step_stdout = (self._active_run_dir / "stages" / StageName.PREPROCESS.value
+                           / f"attempt-{number:03d}" / "stdout.log")
         if step_stdout != self._preprocess_stdout:
             self._preprocess_stdout = step_stdout
-            self._preprocess_step_tail = b""
-            self._preprocess_steps.clear()
+            self._reset_preprocess_log_progress()
 
-        for path in self._persistent_progress_log_paths(state):
-            parse_steps = path == step_stdout
-            try:
-                size = path.stat().st_size
-                offset = self._persistent_log_offsets.get(path)
-                if offset is None:
-                    offset = max(0, size - max_initial_bytes)
-                    if parse_steps and offset:
-                        # The bounded reconnect tail can start inside a line.
-                        self._preprocess_step_tail = b" "
-                elif offset > size:
-                    offset = 0
-                    if parse_steps:
-                        self._preprocess_step_tail = b""
-                        self._preprocess_steps.clear()
-                with path.open("rb") as handle:
-                    handle.seek(offset)
-                    payload = handle.read()
-                    self._persistent_log_offsets[path] = handle.tell()
-            except OSError:
+        for path, chunk in chunks.items():
+            self._persistent_log_cursors[path] = chunk.cursor
+            if path == step_stdout:
+                if chunk.reset:
+                    self._reset_preprocess_log_progress()
+                if chunk.skipped_prefix:
+                    self._preprocess_step_tail = b" "
+                self._preprocess_log_pending = not chunk.caught_up
+                if chunk.payload:
+                    self._read_preprocess_steps(chunk.payload)
+            elif step_stdout is not None and path == step_stdout.with_name("stderr.log"):
+                if chunk.reset:
+                    self._artifact_progress = None
+                if chunk.skipped_prefix or chunk.reset:
+                    self._artifact_progress_tail = b" " if chunk.skipped_prefix else b""
+                self._artifact_log_pending = not chunk.caught_up
+                self._artifact_progress_tail, updates = artifact_progress_frames(
+                    self._artifact_progress_tail + chunk.payload
+                )
+                for update in updates:
+                    previous = self._artifact_progress
+                    if previous is not None and (
+                        (previous.phase == "Scanning chunks" and update.phase != previous.phase)
+                        or (update.phase == previous.phase and update.current < previous.current)
+                    ):
+                        continue
+                    self._artifact_progress = update
+            if not chunk.payload:
                 continue
-            if not payload:
-                continue
-            if parse_steps:
-                self._read_preprocess_steps(payload)
             if path not in self._persistent_log_announced:
                 self._persistent_log_announced.add(path)
                 try:
@@ -7146,16 +7218,13 @@ class MainWindow(QMainWindow):
                 except ValueError:
                     label = path.name
                 self._queue_log(f"\n--- {label} ---\n")
-            # tqdm redraws with carriage returns, including before its final
-            # newline. Preserve update boundaries in this append-only log so
-            # percentages/ETA do not concatenate into one unreadable line.
-            text = (
-                payload.decode(errors="replace")
-                .replace("\b", "")
-                .replace("\r\n", "\n")
-                .replace("\r", "\n")
-            )
-            self._queue_log(text)
+            if chunk.skipped_prefix:
+                self._queue_log(f"\n[Showing the log tail; {chunk.skipped_prefix:,} earlier bytes in {path.name}.]\n")
+            text = chunk.payload.decode(errors="replace").replace("\b", "").replace("\r\n", "\n").replace("\r", "\n")
+            # Keep the document's block bound effective even for logs without line breaks.
+            if self.log.document().lastBlock().length() + len(self._log_buffer.rsplit("\n", 1)[-1]) > 4096:
+                self._queue_log("\n")
+            self._queue_log(re.sub(r"([^\n]{4096})(?=[^\n])", r"\1\n", text))
 
     @staticmethod
     def _execution_timestamp(value: Any) -> datetime | None:
@@ -7180,17 +7249,19 @@ class MainWindow(QMainWindow):
         starts: list[datetime] = []
         ends: list[datetime] = []
         missing_finish = False
+        active_timing = False
         stages = state.get("stages") or {}
         status_parts = []
         last_step = next(reversed(self._preprocess_steps), None)
         step_text = "No preprocessing steps observed"
+        phase_text = ""
 
         for stage in StageName:
             key = stage.value
             stage_view = stages.get(key) or {}
             enabled = bool(stage_view.get("enabled"))
-            attempt = (self._selected_attempt_view(stage_view) or {}) if enabled else {}
-            status = stage_view.get("status") if enabled else None
+            attempt = (selected_attempt_view(stage_view) or {}) if enabled else {}
+            status = self._display_stage_status(stage_view, attempt) if enabled else None
             running = status == StageStatus.RUNNING.value
             adopted = status == StageStatus.COMPLETED.value and bool((attempt.get("result") or {}).get("adopted"))
             human_status = self._human_stage_status(stage_view) if state else "—"
@@ -7198,7 +7269,6 @@ class MainWindow(QMainWindow):
                 human_status = "Reused"
             status_label = self.execution_stage_status_labels[key]
             status_label.setText(human_status)
-            status_label.setToolTip(human_status)
             status_parts.append(f"{key}={human_status}")
             job_ids = ", ".join(str(job["job_id"]) for job in attempt.get("jobs", []) if job.get("job_id"))
             self.execution_stage_job_labels[key].setText(job_ids or "—")
@@ -7207,7 +7277,10 @@ class MainWindow(QMainWindow):
             end = self._execution_timestamp(attempt.get("finished_at"))
             if running and end is None:
                 end = now
-            self.execution_stage_time_labels[key].setText(self._execution_elapsed(start, end))
+                active_timing |= start is not None
+            elapsed = self._execution_elapsed(start, end)
+            self.execution_stage_time_labels[key].setText(elapsed)
+            status_label.setToolTip(f"{human_status} · Elapsed {elapsed}")
             if start is not None:
                 starts.append(start)
                 if end is None or end < start:
@@ -7216,16 +7289,34 @@ class MainWindow(QMainWindow):
                     ends.append(end)
 
             bar = self.execution_stage_progress_bars[key]
+            bar.setToolTip("")
             count, value, label = 100, 0, "—"
             if status == StageStatus.COMPLETED.value:
                 value, label = 100, "%p%"
-            if stage is StageName.PREPROCESS and enabled:
-                if last_step is not None:
+            if stage is StageName.PREPROCESS and status == StageStatus.SUPERSEDED.value:
+                step_text = "Waiting for replacement Attempt"
+            elif stage is StageName.PREPROCESS and enabled:
+                if self._preprocess_log_pending:
+                    step_text = "Reading preprocessing log…"
+                elif last_step is not None:
                     total, name = self._preprocess_steps[last_step]
                     heading = "Step" if running else "Last step"
                     step_text = f"{heading} {last_step}/{total} · {name}"
+                    if (self._artifact_progress is not None and not self._artifact_log_pending
+                            and name.startswith("Run high-amplitude artifact removal")):
+                        progress = self._artifact_progress
+                        phase_text = (
+                            f"{progress.phase}: {progress.current:,}/{progress.total:,} "
+                            f"({100 * progress.current / progress.total:.1f}%)"
+                            f" · {progress.elapsed} elapsed"
+                        )
+                        if self._artifact_scan_finished:
+                            phase_text = f"Scan finished · Last update: {phase_text}"
+                        elif running and not attempt.get("finished_at") and not attempt.get("cancel_requested") and progress.eta:
+                            phase_text += f" · ETA {progress.eta}"
                     if status != StageStatus.COMPLETED.value:
                         count, value, label = total, last_step - 1, "%p%"
+                        bar.setToolTip(f"{value}/{count} preprocessing steps completed. Artifact ETA is shown separately.")
                 elif running:
                     step_text = "No recent preprocessing step in the log"
             if running and label == "—":
@@ -7235,13 +7326,14 @@ class MainWindow(QMainWindow):
             bar.setValue(value)
 
         self.execution_step_label.setText(step_text)
-        if state.get("status") in {"pending", "submitted", "running"} and starts and not missing_finish:
-            ends.append(now)
+        self.execution_phase_label.setText(phase_text)
+        self.execution_phase_label.setVisible(bool(phase_text))
+        live_run = state.get("status") in {"pending", "submitted", "running"} and (active_timing or not missing_finish)
         total_elapsed = self._execution_elapsed(
-            min(starts) if starts and not missing_finish else None,
-            max(ends) if ends else None,
+            min(starts) if starts and (live_run or not missing_finish) else None,
+            now if live_run else max(ends) if ends else None,
         )
-        self.execution_total_time.setText(f"Elapsed {total_elapsed}")
+        self.execution_total_time.setText(f"Elapsed {'—' if retry_attempt_pending(state) else total_elapsed}")
         return status_parts
 
     @staticmethod
@@ -7344,21 +7436,51 @@ class MainWindow(QMainWindow):
             self._set_active_run(discovered, session_dir=current_session)
             self._append_log(f"\n=== Reconnected to active Run: {discovered.name} ===\n")
             return
+        key = self._active_run_dir, self._run_selection_key()
+        if self._last_run_progress_state is not None and self._last_run_progress_state[0] == key:
+            self._update_execution_progress(self._last_run_progress_state[1])
+        if self._run_monitor_read is not None:
+            if self._run_monitor_read[0] == key:
+                return
+            self._cancel_run_monitor_read()
+        run_dir = self._active_run_dir
+        cursors = self._persistent_log_cursors.copy()
+        self._run_monitor_read = key, start_background_read(lambda: read_run_progress(run_dir, cursors))
+        self._run_monitor_read_timer.start()
+
+    def _finish_run_monitor_read(self) -> None:
+        if self._run_monitor_read is None:
+            return
+        key, future = self._run_monitor_read
+        if not future.done():
+            return
+        self._run_monitor_read = None
+        self._run_monitor_read_timer.stop()
+        if (self._closing or self._basepath_dialog_open or self.basepath.isModified()
+                or self._recording_reconfirmation_required or self._selection_preview_state == "loading"
+                or key != (self._active_run_dir, self._run_selection_key())):
+            return
         try:
-            state_path = self._active_run_dir / "state.json"
-            state = (
-                read_json(state_path)
-                if state_path.exists()
-                else RunStore(self._active_run_dir).derive_state()
-            )
+            state, chunks = future.result()
         except Exception as exc:
+            self._last_run_progress_state = None
             self.execution_run_status.setText(f"Run state error: {exc}")
+            self._update_execution_progress({})
+            self.force_stop.setEnabled(False)
+            self.move_outputs.setEnabled(False)
+            self.browse_move_storage.setEnabled(False)
             self._update_pipeline_run_buttons(persistent_active=True)
             return
+        self._last_run_progress_state = key, state
+        self._apply_persistent_progress_logs(state, chunks)
+        self._display_run_progress(state)
 
+    def _display_run_progress(self, state: dict) -> None:
         run_status = str(state.get("status") or "unknown")
         backend = str(state.get("resolved_backend") or "unknown")
         run_id = str(state.get("run_id") or self._active_run_dir.name)
+        preparing_retry = retry_attempt_pending(state)
+        status_parts = self._update_execution_progress(state)
         run_status_label = {
             "pending": "Not started",
             "submitted": "Queued",
@@ -7368,6 +7490,13 @@ class MainWindow(QMainWindow):
             "cancelled": "Cancelled",
             "lost": "Status unknown",
         }.get(run_status, run_status.capitalize())
+        if preparing_retry:
+            run_status_label = "Preparing retry"
+        elif run_status in {"pending", "submitted", "running"}:
+            if any(part.endswith("=Stopping") for part in status_parts):
+                run_status_label = "Stopping"
+            elif any(part.endswith("=Running") for part in status_parts):
+                run_status_label = "Running"
         self.execution_run_status.setText(
             f"{run_status_label} on {backend.capitalize()} · {run_id}"
         )
@@ -7404,23 +7533,22 @@ class MainWindow(QMainWindow):
         ):
             self._launch_persistent_controller(["--reconcile"], report_errors=False)
 
-        self._tail_persistent_progress_logs(state)
-        status_parts = self._update_execution_progress(state)
-        signature = f"{run_status}|{'|'.join(status_parts)}"
+        signature = f"{run_status_label}|{'|'.join(status_parts)}"
         if signature != self._last_persistent_status_signature:
             self._last_persistent_status_signature = signature
             self._append_log(
-                f"[Run progress] {run_status}: " + ", ".join(status_parts) + "\n"
+                f"[Run progress] {run_status_label}: " + ", ".join(status_parts) + "\n"
             )
         legacy_running = (
             self._process is not None
             and self._process.state() != QProcess.ProcessState.NotRunning
         )
         persistent_active = self._persistent_state_has_active_work(state)
-        self.force_stop.setEnabled(legacy_running or persistent_active)
-        self._update_pipeline_run_buttons(persistent_active=persistent_active)
-        self.move_outputs.setEnabled(not legacy_running and not persistent_active)
-        self.browse_move_storage.setEnabled(not legacy_running and not persistent_active)
+        locked = preparing_retry or persistent_active
+        self.force_stop.setEnabled(legacy_running or (persistent_active and not preparing_retry))
+        self._update_pipeline_run_buttons(persistent_active=locked)
+        self.move_outputs.setEnabled(not legacy_running and not locked)
+        self.browse_move_storage.setEnabled(not legacy_running and not locked)
 
     def _browse_chanmap(self) -> None:
         path = self._select_open_file(
@@ -8894,28 +9022,6 @@ class MainWindow(QMainWindow):
         if self._process is not None and self._process.state() != QProcess.ProcessState.NotRunning:
             QMessageBox.warning(self, "Run active", "Cannot move outputs while a pipeline job is running.")
             return
-        if self._active_run_dir is not None:
-            try:
-                state_path = self._active_run_dir / "state.json"
-                active_state = (
-                    read_json(state_path)
-                    if state_path.exists()
-                    else RunStore(self._active_run_dir).derive_state()
-                )
-            except Exception as exc:
-                QMessageBox.warning(
-                    self,
-                    "Run state unavailable",
-                    f"Cannot safely move outputs until Run state can be checked: {exc}",
-                )
-                return
-            if self._persistent_state_has_active_work(active_state):
-                QMessageBox.warning(
-                    self,
-                    "Run active",
-                    "Cannot move outputs while a Local/Slurm pipeline job is active.",
-                )
-                return
         try:
             settings = self._move_original_settings or self._collect_settings()
             destination = self._move_storage_override or _default_output_storage_dir(settings)
@@ -8923,6 +9029,9 @@ class MainWindow(QMainWindow):
             source_basename = self._move_source_snapshot[1] if self._move_source_snapshot else None
             inventory_text = "Inventory will be resolved during staged transfer."
             preview_root = source_dir or settings.local_output_dir
+            approved_run = self._check_run_action(preview_root)
+            if approved_run is None:
+                return
             preview_basename = source_basename or settings.basename
             if (preview_root is not None and self.move_clean_local.isChecked()
                     and self._viewer_blocks_output_changes(Path(preview_root))):
@@ -8982,6 +9091,8 @@ class MainWindow(QMainWindow):
             )
             answer = QMessageBox.question(self, "Copy outputs to storage", message)
             if answer != QMessageBox.StandardButton.Yes:
+                return
+            if self._check_run_action(preview_root, expected=approved_run) is None:
                 return
 
             def log_progress(message: str) -> None:
@@ -9677,24 +9788,11 @@ class MainWindow(QMainWindow):
             if self._basepath_dialog_open or self.basepath.isModified() or self._selection_preview_state == "loading":
                 self.force_stop.setEnabled(False)
                 return
-            # Basepath/Local working dir may have changed since the last monitor
-            # tick. Rebind synchronously so this click cannot cancel the Run from
-            # the previously selected session.
-            self._refresh_persistent_run_monitor()
+            # Keep this click bound to what was displayed before any refresh.
             if self._persistent_cancel_target() is not None:
-                try:
-                    state_path = self._active_run_dir / "state.json"
-                    state = (
-                        read_json(state_path)
-                        if state_path.exists()
-                        else RunStore(self._active_run_dir).derive_state()
-                    )
-                except Exception as exc:
-                    QMessageBox.critical(self, "Force stop failed", str(exc))
-                    return
-                if self._persistent_state_has_active_work(state):
-                    self._request_persistent_run_cancel()
-                    return
+                self._request_persistent_run_cancel()
+                return
+            self._refresh_persistent_run_monitor()
             self._append_log("\n=== Force stop requested, but no pipeline job is running ===\n")
             return
         process = self._process
@@ -9781,6 +9879,9 @@ class MainWindow(QMainWindow):
         except Exception as exc:
             QMessageBox.critical(self, "Invalid settings", str(exc))
             return
+        approved_run = self._check_run_action(settings.local_output_dir)
+        if approved_run is None:
+            return
         try:
             self._verify_run_source(settings)
         except Exception as exc:
@@ -9858,6 +9959,8 @@ class MainWindow(QMainWindow):
             current = self._collect_settings()
             if confirmed_input != (self._verified_source, self._verified_input_stamps):
                 raise ValueError("The verified recording changed during Run confirmation.")
+            if current.local_output_dir != settings.local_output_dir:
+                raise ValueError("The output directory changed during Run confirmation.")
             self._verify_run_source(current)
             if mode == "postprocess" and postprocess_binary_identity(current) != binary:
                 raise ValueError("The selected Postprocess binary or its format changed during confirmation.")
@@ -9866,6 +9969,8 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "Recording selection changed", self.signal_empty_text.text())
             return
 
+        if self._check_run_action(settings.local_output_dir, expected=approved_run) is None:
+            return
         self._force_stop_requested = False
         self._process_stop_escalated = False
         if mode in {"all", "preprocess", "postprocess"}:
@@ -10265,6 +10370,7 @@ class MainWindow(QMainWindow):
         self._remove_lfp_viewer()
         self._refresh_timer.stop()
         self._run_monitor_timer.stop()
+        self._cancel_run_monitor_read()
         self._phy_status_timer.stop()
         self._watch_channel_files()
         self._preview_read_timer.stop()

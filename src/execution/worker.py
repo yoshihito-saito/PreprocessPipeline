@@ -516,6 +516,13 @@ def execute(run_dir: Path, stage: StageName, attempt: int) -> int:
         },
     )
     try:
+        # The local controller waits for exit. Publish started.json to the GUI's
+        # state snapshot now, without letting a refresh error fail the stage.
+        try:
+            store.rebuild_state()
+        except Exception:
+            traceback.print_exc()
+
         if stage == StageName.SORTING:
             print(
                 "[Torch allocator environment] " + json.dumps(allocator_environment, sort_keys=True),
