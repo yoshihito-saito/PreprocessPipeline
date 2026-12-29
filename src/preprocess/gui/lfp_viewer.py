@@ -1074,6 +1074,55 @@ class EpochOverview(QWidget):
         QToolTip.showText(event.globalPosition().toPoint(), "\n".join(names) or f"{time:.3f} s", self)
 
 
+class ChannelTagsPanel(QGroupBox):
+    """Use the viewer's zero-based channel IDs even before a signal is available."""
+
+    def __init__(self, viewer=None):
+        super().__init__("Channel Tags")
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(6, 6, 6, 6)
+        layout.setSpacing(4)
+        self.selection = QLabel("Load a recording to assign channels.")
+        self.selection.setWordWrap(True)
+        self.selection.setAccessibleName("Selected channels for tag assignment")
+        layout.addWidget(self.selection)
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(5)
+        grid.setVerticalSpacing(3)
+        grid.setColumnStretch(1, 1)
+        grid.setColumnStretch(3, 1)
+        self.fields = {}
+        order = ("Ripple", "SharpWave", "RippleNoise", "SlowWave",
+                 "DentateSpike", "DentateMolecular", "Theta")
+        for index, role in enumerate(order):
+            row, col = index // 2, 2 * (index % 2)
+            caption = {"SlowWave": "Delta", "DentateSpike": "Hilus",
+                       "DentateMolecular": "Molecular"}.get(role, ROLE_LABELS[role])
+            label = QLabel(caption)
+            field = QLineEdit()
+            field.setAccessibleName(f"{ROLE_LABELS[role]} channel (0-based)")
+            field.setPlaceholderText("ch")
+            field.setMinimumWidth(42)
+            field.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+            field.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            label.setBuddy(field)
+            label.setToolTip(ROLE_LABELS[role])
+            if viewer is None:
+                field.setEnabled(False)
+            else:
+                field.setToolTip(f"{ROLE_LABELS[role]} · 0–{viewer.recording.count - 1}. Clear to remove.")
+                field.editingFinished.connect(lambda key=role: viewer.commit_channel(key))
+            grid.addWidget(label, row, col)
+            grid.addWidget(field, row, col + 1)
+            self.fields[role] = field
+        self.tools = QToolButton()
+        self.tools.setText("Tag files")
+        self.tools.setEnabled(viewer is not None)
+        self.tools.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        grid.addWidget(self.tools, 3, 2, 1, 2, Qt.AlignmentFlag.AlignRight)
+        layout.addLayout(grid)
+
+
 class LfpViewer(QWidget):
     tagsChanged = Signal()
     manualBadRequested = Signal(int, bool)
@@ -1537,61 +1586,28 @@ class LfpViewer(QWidget):
         return panel
 
     def _build_tags_panel(self) -> QWidget:
-        tags_panel = QGroupBox("Channel Tags")
-        tags_box = QVBoxLayout(tags_panel)
-        tags_box.setContentsMargins(8, 8, 8, 8)
-        tags_box.setSpacing(4)
-        self.tags_selection_label = QLabel()
-        self.tags_selection_label.setWordWrap(True)
-        self.tags_selection_label.setToolTip("Choose contacts in the signal or channel map to assign roles.")
-        tags_box.addWidget(self.tags_selection_label)
+        tags_panel = ChannelTagsPanel(self)
+        self.tag_errors: dict[str, str] = {}
+        self.tags_selection_label = tags_panel.selection
+        tags_box = tags_panel.layout()
         self.assignment_state = QLabel("Unsaved assignments")
         self.assignment_state.setObjectName("hintLabel")
-        tags_box.addWidget(self.assignment_state)
-        self.conflict_label = QLabel("Incompatible roles. Hover for channels.")
+        self.conflict_label = QLabel()
         self.conflict_label.setWordWrap(True)
+        self.conflict_label.setStyleSheet("color: #f5bb72")
         tags_box.addWidget(self.conflict_label)
-        instructions = QLabel("0-based IDs. Select a channel, then click a role. Click again to clear.")
-        instructions.setWordWrap(True)
-        instructions.setObjectName("hintLabel")
-        tags_box.addWidget(instructions)
-        self.role_buttons = {}
-        self.role_values = {}
-        self.tags_selection_label.setAccessibleName("Selected channels for tag assignment")
-        tags_grid = QGridLayout()
-        tags_grid.setSpacing(4)
-        tags_grid.setColumnStretch(1, 1)
-        role_order = ("Ripple", "SharpWave", "RippleNoise", "Theta", "SlowWave",
-                      "DentateSpike", "DentateMolecular")
-        for row, role in enumerate(role_order):
-            label = {"RippleNoise": "Ripple noise (optional)", "SlowWave": "Delta",
-                     "DentateMolecular": "Molecular"}.get(role, ROLE_LABELS[role])
-            button = self._button(label, lambda checked, value=role: self.toggle_role(value))
-            button.setCheckable(True)
-            self.role_buttons[role] = button
-            value = QLabel()
-            value.setWordWrap(True)
-            self.role_values[role] = value
-            tags_grid.addWidget(button, row, 0)
-            tags_grid.addWidget(value, row, 1)
-        tags_box.addLayout(tags_grid)
-        tools = QToolButton()
-        tools.setText("Tag files")
-        tools.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        tags_box.addWidget(self.assignment_state)
+        tools = tags_panel.tools
         actions = QMenu(tools)
         self.load_tags_button = actions.addAction("Import channel tags…", self.open_assignments)
         self.save_button = actions.addAction("Export channel tags…", self.save_assignments)
         self.discard_tags_action = actions.addAction("Discard tag edits", self.discard_tag_edits)
         tools.setMenu(actions)
-        tags_box.addWidget(tools, 0, Qt.AlignmentFlag.AlignLeft)
         self.copy_status = QLabel()
         self.copy_status.setObjectName("hintLabel")
         self.copy_status.setWordWrap(True)
         tags_box.addWidget(self.copy_status)
         return tags_panel
-
-    def _visible_selection(self) -> set[int]:
-        return {channel for channel in self.selected if self.channel_in_view(channel)}
 
     def _bind_shortcuts(self) -> None:
         self._shortcuts = waveform_shortcuts(
@@ -2277,17 +2293,6 @@ class LfpViewer(QWidget):
         if channel is not None and channel in self.selected and self.can_edit_manual_bad(channel):
             self.manualBadRequested.emit(channel, channel not in self.pipeline_manual_bad)
 
-    def eligible_for_role(self, role: str) -> set[int]:
-        if self.metadata_stale:
-            return set()
-        selected = self._visible_selection()
-        eligible = selected - self.bad_channels
-        if role == "RippleNoise":
-            eligible -= set(self.tags["Ripple"]) | set(self.tags["SharpWave"])
-        elif role == "Ripple":
-            eligible -= set(self.tags["RippleNoise"])
-        return eligible
-
     def select_channel(self, channel: int, modifiers=Qt.KeyboardModifier.NoModifier, *, from_probe=True) -> None:
         self.select_channels({channel}, modifiers, from_probe=from_probe)
 
@@ -2348,26 +2353,39 @@ class LfpViewer(QWidget):
             center = self.channel_groups.cell_rect(channel).center()
             self.group_scroll.ensureVisible(round(center.x()), round(center.y()), 16, 24)
 
-    def toggle_role(self, role: str) -> None:
-        if self.metadata_stale or self.tag_destination_blocked or role == "Bad":
+    def commit_channel(self, role: str) -> None:
+        field = self.tags_panel.fields[role]
+        if not field.isModified() or not field.isEnabled():
             return
+        text = field.text().strip()
+        self.tag_errors.pop(role, None)
         try:
-            if not self.recording.metadata_current():
-                self.mark_metadata_stale()
-                return
-        except OSError:
-            self.mark_metadata_stale()
-            return
-        existing = self.tags[role]
-        selected = self._visible_selection()
-        if len(selected) == 1:
-            channel = next(iter(selected))
-            if channel in existing:
-                existing.remove(channel)
-            elif channel in self.eligible_for_role(role):
-                existing[:] = [channel]
+            if self.metadata_stale or self._source_invalid or not self.recording.metadata_current():
+                raise ValueError("Reload the recording before editing channels.")
+            if text and (not text.isascii() or not text.isdecimal() or len(text) > 9
+                         or int(text) >= self.recording.count):
+                raise ValueError(f"Enter one channel from 0 to {self.recording.count - 1}.")
+            values = [int(text)] if text else []
+            if values and values[0] in self.bad_channels:
+                raise ValueError(f"Channel {values[0]} is excluded.")
+            if values and role in {"Ripple", "SharpWave", "RippleNoise"}:
+                others = ("Ripple", "SharpWave") if role == "RippleNoise" else ("RippleNoise",)
+                if any(values[0] in self.tags[other] for other in others):
+                    raise ValueError("Ripple noise needs a separate channel.")
+        except (ValueError, OSError) as exc:
+            self.tag_errors[role] = f"{ROLE_LABELS[role]} · {exc}"
+        else:
+            self.tags[role] = values
+        field.setModified(False)
         self.refresh_state()
-        self.tagsChanged.emit()
+        if role not in self.tag_errors:
+            self.tagsChanged.emit()
+
+    def validate_channel_edits(self) -> None:
+        for role in self.tags_panel.fields:
+            self.commit_channel(role)
+        if self.tag_errors:
+            raise ValueError(next(iter(self.tag_errors.values())))
 
     def set_manual_bad(self, channels: list[int], *, issue: str | None = None) -> None:
         current = set(channels).intersection(range(self.recording.count))
@@ -2418,24 +2436,14 @@ class LfpViewer(QWidget):
         self.tags_selection_label.setToolTip(self.selection_label.toolTip())
         self.show_all_button.setEnabled(bool(self.hidden or self.probe_crop is not None
                                              or self.waveform_crop is not None or self.active_probe is not None))
-        visible_selection = self._visible_selection()
         available = not (self.metadata_stale or self._source_invalid or self.selection_unconfirmed
                          or self.tag_destination_blocked)
-        for role, button in self.role_buttons.items():
-            assigned = visible_selection.intersection(self.tags[role])
-            button.setEnabled(available and len(visible_selection) == 1 and
-                              bool(assigned or self.eligible_for_role(role)))
-            button.setChecked(bool(assigned))
-            if len(visible_selection) != 1:
-                action = "Select exactly one channel."
-            elif assigned:
-                action = "Clear the selected assignment."
-            elif self.tags[role]:
-                action = "Replace the assigned channel."
-            else:
-                action = "Assign the selected channel."
-            button.setToolTip(action)
-            self.role_values[role].setText(", ".join(map(str, self.tags[role])) or "—")
+        for role, field in self.tags_panel.fields.items():
+            field.setEnabled(available)
+            if not field.isModified() and role not in self.tag_errors:
+                values = ", ".join(map(str, self.tags[role]))
+                if field.text() != values:
+                    field.setText(values)
         name = (self.recording.map_path.name if self.recording.map_path is not None else
                 "Recorded probe geometry" if self.recording.map_layout is not None else "No chanMap loaded")
         region_source = ("Current anatomical assignments" if self.recording.anatomical_overrides is not None else
@@ -2448,7 +2456,8 @@ class LfpViewer(QWidget):
             f"Outside XML spike groups: {len(self.recording.xml_omitted)}\n"
             f"Map disconnected: {len(self.recording.map_bad)}\nManual Bad: {len(self.tags['Bad'])}",
         ))))
-        conflicts = self.recording.assignment_conflicts(self.tags)
+        conflicts = [*self.tag_errors.values(), *self.recording.assignment_conflicts(self.tags)]
+        self.conflict_label.setText(conflicts[0] if conflicts else "")
         self.conflict_label.setVisible(bool(conflicts))
         self.conflict_label.setToolTip("\n".join(conflicts))
         can_copy = self.recording.session_path is not None
@@ -2485,6 +2494,8 @@ class LfpViewer(QWidget):
         self.probe.update()
 
     def has_unsaved_assignments(self) -> bool:
+        if self.tag_errors or any(field.isModified() for field in self.tags_panel.fields.values()):
+            return True
         if self.recording.session_path is None:
             return any(self.tags[role] != self.saved_tags[role] for role in ROLES if role != "Bad")
         return self.tags != self.saved_tags or self.recording.protected != self.saved_protected
@@ -2504,6 +2515,9 @@ class LfpViewer(QWidget):
         self.refresh_state()
 
     def load_tag_values(self, tags) -> None:
+        self.tag_errors.clear()
+        for field in self.tags_panel.fields.values():
+            field.setModified(False)
         self.tags = {role: list(channels) for role, channels in tags.items()}
         # Copies retain Bad for CellExplorer and integrity checking; Ephys owns the live manual list.
         self.tags["Bad"] = sorted(self.pipeline_manual_bad)
@@ -2532,6 +2546,11 @@ class LfpViewer(QWidget):
             self.tagsChanged.emit()
 
     def save_assignments(self) -> None:
+        try:
+            self.validate_channel_edits()
+        except ValueError as exc:
+            QMessageBox.warning(self, "Save session copy", str(exc))
+            return
         if self.manual_bad_issue:
             QMessageBox.warning(self, "Save session copy", self.manual_bad_issue)
             return

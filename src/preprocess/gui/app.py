@@ -3525,7 +3525,9 @@ class MainWindow(QMainWindow):
         sidebar.addWidget(settings_title)
         sidebar.addWidget(self._build_top_bar())
         pages = self._build_settings_tabs()
-        sidebar.addWidget(self.xml_controls)
+        self.analysis_xml_toggle = self._add_disclosure(sidebar, "XML and channel map", self.xml_controls)
+        self.analysis_xml_toggle.hide()
+        self.xml_controls.show()
         sidebar.addWidget(pages, 1)
         self.main_splitter.addWidget(settings)
         self.main_splitter.addWidget(self._build_center_panel())
@@ -3944,6 +3946,7 @@ class MainWindow(QMainWindow):
 
     def _build_lfp_analysis_page(self) -> QWidget:
         from .lfp_analysis import LfpAnalysisControls
+        from .lfp_viewer import ChannelTagsPanel
 
         page = QWidget()
         frame = QVBoxLayout(page)
@@ -3958,11 +3961,11 @@ class MainWindow(QMainWindow):
         self.lfp_analysis = LfpAnalysisControls(self)
         self.lfp_detection_targets = self.lfp_analysis.targets
         detection_layout.addWidget(self.lfp_analysis)
-        box.addWidget(options)
         self.lfp_tag_stack = QStackedWidget()
-        self._no_lfp_tags = self._hint_label("Select a Basepath and choose channels on the signal or probe.")
+        self._no_lfp_tags = ChannelTagsPanel()
         self.lfp_tag_stack.addWidget(self._no_lfp_tags)
         box.addWidget(self.lfp_tag_stack)
+        box.addWidget(options)
         box.addStretch(1)
         frame.addWidget(self._scroll_area(settings), 1)
         frame.addWidget(self.lfp_analysis.run_panel)
@@ -5892,6 +5895,10 @@ class MainWindow(QMainWindow):
 
     def _sync_workspace_panels(self) -> None:
         behavior_active = self._behavior_active()
+        analysis_page = self._lfp_analysis_active()
+        self.analysis_xml_toggle.setVisible(analysis_page)
+        self.xml_controls.setTitle("" if analysis_page else "XML and channel map")
+        self.xml_controls.setVisible(not analysis_page or self.analysis_xml_toggle.isChecked())
         self.progress_stack.setCurrentIndex(1 if behavior_active else 0)
         self.force_stop.setVisible(not behavior_active)
         self.run_panel.setVisible(not behavior_active)

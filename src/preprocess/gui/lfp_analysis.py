@@ -415,6 +415,7 @@ class LfpAnalysisControls(QWidget):
         viewer = self.window._viewer_for_settings(settings, for_analysis=True)
         if viewer is None:
             raise ValueError("Select a recording and assign channels under LFP Analysis.")
+        viewer.validate_channel_edits()
         targets = tuple(target for target, check in self.targets.items() if check.isChecked())
         if not targets:
             raise ValueError("Choose at least one detector under LFP Analysis.")
@@ -429,6 +430,7 @@ class LfpAnalysisControls(QWidget):
             return
         try:
             settings, viewer, recording = self._analysis_inputs()
+            viewer.validate_channel_edits()
             options = dict(self.detector_settings(), state="All", metadata=not independent_lf_clock(recording.path))
             targets = [target for target, check in self.targets.items() if check.isChecked()]
             if not targets:

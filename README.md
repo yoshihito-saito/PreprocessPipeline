@@ -426,8 +426,9 @@ Install the optional detector dependencies in the existing preprocessing environ
 neuro_py installs nelpy from its upstream Git repository. The Signal Viewer can be used without this extra.
 
 Open **LFP Analysis** for a single Basepath, choose detector targets, assign channels, then select
-**LFP Analysis** in **Run** and click **Process selected**. Select a contact in the signal, **Geometry**, or **Channel numbers**, then
-click a role. Click that role again with the same channel selected to clear it. SWR uses one
+**LFP Analysis** in **Run** and click **Process selected**. In **Channel Tags**, type one zero-based channel number
+per role. Use the IDs on the signal or probe. Press Enter or Tab to apply and clear a field to
+remove the assignment. The fields are visible before loading and enabled with a recording. SWR uses one
 Ripple channel and one Sharp wave channel, with one optional Ripple noise channel.
 Detection covers the entire saved LFP. LFP Analysis keeps the DAT
 preview when the saved LFP clock and channel layout match it. Otherwise it automatically opens
