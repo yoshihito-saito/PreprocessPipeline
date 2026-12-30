@@ -137,7 +137,7 @@ def test_persistent_preprocessing_keeps_downstream_sorter_in_estimate(tmp_path, 
     seen = []
     class StopHere(Exception):
         pass
-    def run(config, *, sorter_for_disk_check):
+    def run(config, *, sorter_for_disk_check, progress=None):
         seen.append((config.sorter, sorter_for_disk_check))
         raise StopHere
     monkeypatch.setattr(preprocess, "run_preprocess_session", run)

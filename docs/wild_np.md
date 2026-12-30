@@ -14,12 +14,12 @@ files and metadata recursively; capture names need not start with NP_SESSION.
 
 ## Use
 
-Launch this checkout with the existing `preprocess` environment, from
-`D:\PreprocessPipeline-integrating-wild-np`:
+After [installing or updating this checkout](../README.md#installation),
+launch the editable GUI using the environment that points to it.
 
 ```powershell
 conda activate preprocess
-python -c "from src.preprocess.gui import main; raise SystemExit(main())"
+preprocess-gui
 ```
 
 Restart the GUI after updating this checkout, then:

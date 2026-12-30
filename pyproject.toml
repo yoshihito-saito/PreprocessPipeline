@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "preprocess-pipeline"
-version = "0.2.0"
+version = "0.3.0"
 description = "Preprocessing and postprocessing pipeline for spike sorting and neural data analysis."
 readme = "README.md"
 requires-python = ">=3.10,<3.13"
@@ -34,6 +34,7 @@ preprocess-run-controller = "src.execution.controller:main"
 preprocess-stage-worker = "src.execution.worker:main"
 
 [project.optional-dependencies]
+# Both setup scripts select this extra and apply requirements.lfp-overrides.txt.
 lfp = [
     "neuro-analysis-py @ git+https://github.com/ryanharvey1/neuro_py.git@3a46a79501c493638b1c047c9b92f8a664c8e806",
 ]

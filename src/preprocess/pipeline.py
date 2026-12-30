@@ -657,7 +657,7 @@ def _load_highamp_intervals_by_group(
 
 def run_preprocess_session(
     config: PreprocessConfig, *, sorter_for_disk_check: str | None = None,
-    session_products_only: bool = False, refresh_metadata: bool = False,
+    session_products_only: bool = False, refresh_metadata: bool = False, progress=None,
 ) -> PreprocessResult:
     if session_products_only:
         # Independent session / LFP work never rewrites the spike run or its inventory.
@@ -1463,10 +1463,12 @@ def run_preprocess_session(
     _step("Write LFP output (optional)")
     lfp_path: Path | None = None
     if config.make_lfp:
+        if progress:
+            progress("LFP generation", "Checking LFP inputs")
         lfp_path = output_dir / f"{basename}.lfp"
         if np_recordings:
             write_recorded_lfp(np_recordings, output_path=lfp_path, lfp_fs=config.lfp_fs,
-                               overwrite=config.overwrite, job_kwargs=config.job_kwargs)
+                               overwrite=config.overwrite, job_kwargs=config.job_kwargs, progress=progress)
             print(f"Recorded LF resampled to {config.lfp_fs:g} Hz in AP storage units; "
                   "AP/LF time alignment is unverified (see .lfp_metadata.json)")
         else:
@@ -1476,7 +1478,7 @@ def run_preprocess_session(
                 lfp_fs=config.lfp_fs,
                 dtype=config.dtype,
                 overwrite=config.overwrite,
-                job_kwargs=config.job_kwargs,
+                job_kwargs=config.job_kwargs, progress=progress,
             )
 
     _step("Build session.mat")
@@ -1552,7 +1554,7 @@ def run_preprocess_session(
             basename=basename,
             session_struct=session_struct,
             pulses=pulses_struct,
-            config=config,
+            config=config, progress=progress,
         )
         state_score_paths = [
             state_score_result.emg_mat_path,

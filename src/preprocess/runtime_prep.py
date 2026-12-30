@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -167,7 +168,15 @@ def _publish_np2_outputs(root, staged, targets, before):
             backup.unlink()
 
 
-def _prepare_np2_lfp(settings, paths, session, refresh):
+def _session_config(settings, progress):
+    config = settings.to_preprocess_config()
+    if progress and sys.platform == "win32":
+        # Keep interactive LFP writers inside the lifetime of the Windows GUI.
+        config.job_kwargs["pool_engine"] = "thread"
+    return config
+
+
+def _prepare_np2_lfp(settings, paths, session, refresh, progress):
     """Stage the wideband LFP, metadata and requested sleep products on one local volume."""
     import shutil
     import tempfile
@@ -181,7 +190,9 @@ def _prepare_np2_lfp(settings, paths, session, refresh):
     from .wildx_np import write_full_band_lfp, independent_lf_clock, _NP2_FULL_BAND
     from .wildx_sync import fingerprint, metadata
 
-    config = settings.to_preprocess_config()
+    if progress:
+        progress("LFP generation", "Checking LFP inputs")
+    config = _session_config(settings, progress)
     root, name = session.parent, settings.basename
     info = refresh[2] if refresh else read_segments(root, require_omitted=True)
     merge = root / f"{name}.MergePoints.events.mat"
@@ -223,11 +234,13 @@ def _prepare_np2_lfp(settings, paths, session, refresh):
             targets.extend(files)
         signal = write_full_band_lfp(
             paths, info, output_path=stage / lfp.name if generate else lfp,
-            lfp_fs=config.lfp_fs, overwrite=False, job_kwargs=config.job_kwargs,
+            lfp_fs=config.lfp_fs, overwrite=False, job_kwargs=config.job_kwargs, progress=progress,
         )
         if independent_lf_clock(signal):
             raise ValueError("The saved LF clock is independent of this NP2 recording.")
         if config.state_score:
+            if progress:
+                progress("State scoring", "Checking LFP and sleep scoring settings")
             contract = metadata(signal.with_suffix(".lfp_metadata.json"))
             previous = contract.pop("state_scoring_input", None)
             options = {k: v for k, v in vars(config).items() if k.startswith("state_") or
@@ -243,7 +256,7 @@ def _prepare_np2_lfp(settings, paths, session, refresh):
                 group[0] = extra["spikeGroups"]["channels"]
                 extra["spikeGroups"]["channels"] = group
             run_state_scoring(basepath=root if reuse else stage, basename=name, session_struct=data,
-                              lfp_path=signal, pulses=None, config=config)
+                              lfp_path=signal, pulses=None, config=config, progress=progress)
             if not reuse:
                 atomic_write_json(stage / sidecar.name, {**contract, "state_scoring_input": stamp})
                 if sidecar not in targets:
@@ -252,12 +265,14 @@ def _prepare_np2_lfp(settings, paths, session, refresh):
             files.extend(outputs)
         if draft.read_bytes() != session.read_bytes():
             targets.append(session)
+        if progress:
+            progress("State scoring" if config.state_score else "LFP generation", "Publishing verified files")
         _publish_np2_outputs(root, stage, targets, before)
     return files
 
 
 
-def prepare_session_products(settings, *, merged_ap=None, refresh_session=False) -> list[Path]:
+def prepare_session_products(settings, *, merged_ap=None, refresh_session=False, progress=None) -> list[Path]:
     """Prepare session and signal products independently of spike sorting."""
     from .behavior_output import require_local
     from .paths import reject_links
@@ -312,12 +327,14 @@ def prepare_session_products(settings, *, merged_ap=None, refresh_session=False)
             )
         files = [session, merge, session.parent / "chanMap.mat"]
         if p.digital_inputs:
+            if progress:
+                progress("Session & Events", "Preparing digital events")
             if prepare_gpio(source, output, name, save=True, overwrite=p.overwrite,
                             require_local=p.overwrite) is None:
                 raise ValueError("Missing WILD-X recording order for digital export.")
             files.append(existing_product(output, source, "digitalIn.events.mat"))
         if needs_lfp:
-            files.extend(_prepare_np2_lfp(settings, paths, session, refresh))
+            files.extend(_prepare_np2_lfp(settings, paths, session, refresh, progress))
         return files
 
     from copy import deepcopy
@@ -327,6 +344,12 @@ def prepare_session_products(settings, *, merged_ap=None, refresh_session=False)
 
     reusable = saved_session_products(settings)
     if reusable is not None:
+        if progress:
+            progress("Session & Events", "Reused")
+            if p.make_lfp:
+                progress("LFP generation", "Reused")
+            if p.state_score:
+                progress("State scoring", "Reused")
         return reusable
 
     # Use the same channel selection, epoch order, event readers and LF writer as sorting.
@@ -336,9 +359,10 @@ def prepare_session_products(settings, *, merged_ap=None, refresh_session=False)
     job.preprocess.overwrite = refresh_metadata
     job.preprocess.run_sorter = False
     prepare_preprocess_settings(job)
-    config = job.to_preprocess_config()
+    config = _session_config(job, progress)
     config.overwrite = p.overwrite
-    result = run_preprocess_session(config, session_products_only=True, refresh_metadata=refresh_metadata)
+    result = run_preprocess_session(config, session_products_only=True, refresh_metadata=refresh_metadata,
+                                    progress=progress)
     return [result.session_mat_path, result.mergepoints_mat_path, output / "chanMap.mat",
             *result.intermediate_dat_paths.values(), *result.digital_event_paths, *result.analog_event_paths,
             *([result.lfp_path] if result.lfp_path else []), *result.state_score_paths]

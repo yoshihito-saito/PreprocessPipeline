@@ -42,7 +42,7 @@ def validate_dat_mode(config, output_dir, basename, planned_sorter=None):
     if config.state_score and not config.make_lfp:
         raise ValueError("Enable Make LFP for state scoring in a fresh segmented session.")
     if config.save_raw or config.sorter or planned_sorter:
-        raise ValueError("Disable Sorting and Save concatenated raw DAT when Save processed raw DAT is off.")
+        raise ValueError("Disable Sorting and Save concatenated raw DAT when Save processed concatenated DAT is off.")
     if np.dtype(config.dtype) != np.dtype("<i2") or has_wildx_np_marker(config.basepath):
         raise ValueError("Segment mode requires headerless little-endian int16 inputs without WILDX NP.")
     if output_dir is None or Path(output_dir).resolve().is_relative_to(Path(config.basepath).resolve()):

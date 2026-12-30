@@ -815,7 +815,7 @@ def _full_band_metadata(paths, info, output_rate):
     }
 
 
-def write_full_band_lfp(paths, info, *, output_path, lfp_fs, overwrite, job_kwargs):
+def write_full_band_lfp(paths, info, *, output_path, lfp_fs, overwrite, job_kwargs, progress=None):
     """NP2 records one unfiltered stream. Never feed a spike-processed DAT here."""
     from .behavior_output import require_local
     from .disk_space import require_disk_space
@@ -839,9 +839,11 @@ def write_full_band_lfp(paths, info, *, output_path, lfp_fs, overwrite, job_kwar
             if (saved != metadata or not output_path.is_file() or output_path.stat().st_size != expected
                     or file_evidence(output_path)["sample_sha256"] != digest):
                 raise ValueError("The existing NP2 LFP differs from this recording. Check Local work or select overwrite.")
+            if progress:
+                progress("LFP generation", "Reused")
             return output_path
     require_disk_space(output_path.parent, {"NP2 LFP": expected}, stage="NP2 LFP")
-    _write_filtered_lfp(paths, metadata, output_path, overwrite, job_kwargs)
+    _write_filtered_lfp(paths, metadata, output_path, overwrite, job_kwargs, progress)
     if output_path.stat().st_size != expected or metadata != _full_band_metadata(paths, info, lfp_fs):
         raise ValueError("NP2 input or output changed during LFP creation. Check the recording before using this LFP.")
     metadata["output_sample_sha256"] = file_evidence(output_path)["sample_sha256"]
@@ -849,7 +851,7 @@ def write_full_band_lfp(paths, info, *, output_path, lfp_fs, overwrite, job_kwar
     return output_path
 
 
-def _write_filtered_lfp(paths, metadata, output_path, overwrite, job_kwargs):
+def _write_filtered_lfp(paths, metadata, output_path, overwrite, job_kwargs, progress):
     from scipy import signal
     import spikeinterface.preprocessing as spre
     from .recording import (
@@ -875,12 +877,13 @@ def _write_filtered_lfp(paths, metadata, output_path, overwrite, job_kwargs):
             scale_factor=metadata["count_scale_factor"], source_start=start))
     write_concatenated_dat(
         recording=concatenate_recordings_si(outputs), output_dat_path=output_path,
-        dtype="int16", overwrite=overwrite, job_kwargs=job_kwargs)
+        dtype="int16", overwrite=overwrite, job_kwargs=job_kwargs,
+        progress=progress, epoch_counts=metadata["sample_counts"])
 
 
 def write_recorded_lfp(
     recordings: list[WildxNpRecording], *, output_path: Path, lfp_fs: float,
-    overwrite: bool, job_kwargs: dict,
+    overwrite: bool, job_kwargs: dict, progress=None,
 ) -> Path:
     """Low-pass/resample saved LF independently per segment in AP storage units."""
     from .io import atomic_write_json
@@ -897,8 +900,10 @@ def write_recorded_lfp(
         if output_path.exists():
             if not metadata_path.exists() or output_path.stat().st_size != expected_bytes:
                 raise ValueError(f"Existing LFP lacks matching processing metadata or sample count: {output_path}")
+            if progress:
+                progress("LFP generation", "Reused")
             return output_path
-    _write_filtered_lfp([r.lfp_path for r in recordings], metadata, output_path, overwrite, job_kwargs)
+    _write_filtered_lfp([r.lfp_path for r in recordings], metadata, output_path, overwrite, job_kwargs, progress)
     atomic_write_json(metadata_path, metadata)
     return output_path
 

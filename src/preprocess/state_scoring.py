@@ -2569,7 +2569,10 @@ def run_state_scoring(
     pulses: dict[str, Any] | None,
     config: PreprocessConfig,
     lfp_path: Path | None = None,
+    progress=None,
 ) -> StateScoreResult:
+    if progress:
+        progress("State scoring", "Checking sleep outputs")
     basepath = Path(basepath)
     lfp_candidates = [lfp_path] if lfp_path is not None else [
         basepath / f"{basename}.lfp",
@@ -2598,6 +2601,8 @@ def run_state_scoring(
         if invalid_figure is not None:
             raise ValueError(f"Invalid existing state-score figure with overwrite=False: {invalid_figure}")
         print("Skipping state scoring: validated existing outputs found and overwrite=False")
+        if progress:
+            progress("State scoring", "Reused")
         return StateScoreResult(emg_path, sleep_lfp_path, sleep_state_path, episodes_path, fig_paths)
 
     ignoretime = _extract_ignoretime_from_pulses(pulses)
@@ -2616,6 +2621,8 @@ def run_state_scoring(
         field_name="theta_channels",
     )
 
+    if progress:
+        progress("State scoring", "1/4 · EMG from LFP")
     emg, emg_path = _compute_emg_from_lfp(
         basepath=basepath,
         basename=basename,
@@ -2625,6 +2632,8 @@ def run_state_scoring(
         overwrite=config.overwrite,
         sampling_frequency=2.0,
     )
+    if progress:
+        progress("State scoring", "2/4 · Slow wave and theta channels")
     sleepscore_lfp, sleep_lfp_path, swth_fig = _compute_sleepscore_lfp(
         basepath=basepath,
         basename=basename,
@@ -2661,6 +2670,8 @@ def run_state_scoring(
             parallel_jobs=parallel_jobs,
             pss_cache=pss_cache,
         )
+    if progress:
+        progress("State scoring", "3/4 · Classifying sleep states")
     state_preexisted = sleep_state_path.exists() and not config.overwrite
     sleep_state, sleep_state_path = _compute_sleep_state(
         basepath=basepath,
@@ -2684,6 +2695,8 @@ def run_state_scoring(
         overwrite=config.overwrite,
         pss_cache=pss_cache,
     )
+    if progress:
+        progress("State scoring", "4/4 · Saving figures and episodes")
     fig_paths = _save_state_figures(basepath, basename, sleep_state, overwrite=config.overwrite)
     episodes, episodes_path = _states_to_episodes(
         sleep_state,

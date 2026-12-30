@@ -14,7 +14,7 @@ import numpy as np
 from PySide6.QtCore import QFileSystemWatcher, QProcess, QTimer, Qt
 from PySide6.QtWidgets import (
     QCheckBox, QDoubleSpinBox, QFormLayout, QGridLayout, QGroupBox, QLabel,
-    QMessageBox, QProgressBar, QPushButton, QVBoxLayout, QWidget,
+    QMessageBox, QPushButton, QVBoxLayout, QWidget,
 )
 from scipy.io import loadmat
 from scipy.io.matlab import MatReadError
@@ -107,9 +107,6 @@ class LfpAnalysisControls(QWidget):
         self.cancel.clicked.connect(self.cancel_detection)
         self.cancel.hide()
         run_layout.addWidget(self.cancel)
-        self.progress = QProgressBar()
-        self.progress.setVisible(False)
-        run_layout.addWidget(self.progress)
         self.status = window._hint_label("")
         self.status.setTextFormat(Qt.TextFormat.PlainText)
         self.status.hide()
@@ -494,6 +491,8 @@ class LfpAnalysisControls(QWidget):
                     LfpViewer.read_detected_event_lane(path, target, recording.duration, payload)
                     self.window._append_log(f"Reused LFP events · {path}\n")
                 if not pending:
+                    self.window.local_progress.update_stage("LFP Analysis", "Reused")
+                    self.window.local_progress.finish("Completed", "Reused matching LFP events.")
                     self.show_status("Reused matching LFP events.")
                     self.schedule_event_scan()
                     return
@@ -515,10 +514,13 @@ class LfpAnalysisControls(QWidget):
                 "settings": options,
             }
         except ImportError as exc:
+            self.window.local_progress.finish("Failed", "Install the [lfp] extra to run detection.")
             self.show_status('Install the [lfp] extra to run detection.',
-                             f'{exc}\nIn the preprocessing environment, run python -m pip install -e ".[lfp]".')
+                             f'{exc}\nFrom the checkout with the preprocessing environment active, '
+                             'run python scripts/setup_uv.py --active.')
             return
         except (ValueError, OSError, KeyError, TypeError, NotImplementedError, MatReadError, zlib.error) as exc:
+            self.window.local_progress.finish("Failed", str(exc))
             self.show_status("Check the detection setup.", str(exc))
             self.window._append_warning_log(f"LFP detection setup: {exc}\n")
             return
@@ -541,6 +543,7 @@ class LfpAnalysisControls(QWidget):
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No,
             )
             if answer != QMessageBox.StandardButton.Yes:
+                self.window.local_progress.finish("Cancelled")
                 return
             try:
                 current, current_viewer, current_lfp = self._analysis_inputs()
@@ -550,6 +553,7 @@ class LfpAnalysisControls(QWidget):
                     raise ValueError("The source or local destination changed. Confirm the run again.")
                 check_sources(request["sources"])
             except (ValueError, OSError, KeyError, TypeError, NotImplementedError, MatReadError) as exc:
+                self.window.local_progress.finish("Failed", str(exc))
                 self.show_status("Check the detection setup.", str(exc))
                 self.window._append_warning_log(f"LFP detection setup: {exc}\n")
                 return
@@ -596,8 +600,7 @@ class LfpAnalysisControls(QWidget):
             self._buffer = b""
             self._cancelled = False
             self._request_sent = False
-            self.progress.setRange(0, 0)
-            self.progress.show()
+            self.window.local_progress.update_stage("LFP Analysis", "Starting detection…")
             self.show_status("Starting LFP detection…", "\n".join(self._results))
             self.cancel.setEnabled(True)
             self.cancel.show()
@@ -606,7 +609,7 @@ class LfpAnalysisControls(QWidget):
             self.process = None
             self._release_session_locks()
             self.cancel.hide()
-            self.progress.hide()
+            self.window.local_progress.finish("Failed", str(exc))
             self.show_status("Could not start LFP detection.", str(exc))
             self.window._append_warning_log(f"Could not start LFP detection: {exc}\n")
 
@@ -620,6 +623,7 @@ class LfpAnalysisControls(QWidget):
         if self.process is not None:
             self._cancelled = True
             self.cancel.setEnabled(False)
+            self.window.local_progress.update_stage("LFP Analysis", "Cancelling after the current block…")
             self.show_status("Cancelling after the current block…", "\n".join(self._results))
             if self._request_sent:
                 self.process.closeWriteChannel()
@@ -643,10 +647,10 @@ class LfpAnalysisControls(QWidget):
                 continue
             kind = event["kind"]
             if kind == "progress":
-                self.progress.setRange(0, event["total"])
-                self.progress.setValue(event["value"])
                 if not self._cancelled:
-                    self.show_status(f"Running {TARGETS[event['target']][0]}…", "\n".join(self._results))
+                    label = TARGETS[event["target"]][0]
+                    self.window.local_progress.update_stage("LFP Analysis", label, event["value"], event["total"])
+                    self.show_status(f"Running {label}…", "\n".join(self._results))
             elif kind == "saved":
                 self._report_saved(event)
             elif kind == "failed":
@@ -660,8 +664,6 @@ class LfpAnalysisControls(QWidget):
                 self._result_failed = True
                 self._results.append(event["message"])
                 self.window._append_warning_log(f"{event['message']}\n")
-            elif kind == "done" and self.progress.maximum() > 0:
-                self.progress.setValue(self.progress.maximum())
 
     def _report_saved(self, event: dict) -> None:
         label = TARGETS[event["target"]][0]
@@ -701,18 +703,22 @@ class LfpAnalysisControls(QWidget):
         self._release_session_locks()
         process.deleteLater()
         self.cancel.hide()
-        self.progress.hide()
         saved = len(self._saved_results)
+        status = "Completed"
         if self._cancelled:
+            status = "Cancelled"
             summary = "Cancelled. Completed files were kept."
         elif self._result_failed or exit_code != 0:
+            status = "Failed"
             summary = "Partial failure. See Log." if saved else "Detection failed. See Log."
         elif saved == 1:
             summary = self._saved_results[0]
         elif saved:
             summary = f"{saved} detection results saved."
         else:
+            status = "Failed"
             summary = "No event results were saved. See Log."
+        self.window.local_progress.finish(status, summary)
         self.show_status(summary, "\n".join(self._results))
 
     def _scan_events(self) -> None:
