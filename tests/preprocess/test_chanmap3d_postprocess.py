@@ -175,6 +175,8 @@ def test_final_3d_features_avoid_unsupported_localization(monkeypatch) -> None:
     analyzer = SimpleNamespace(compute=lambda features, **kwargs: computed.append(features))
     monkeypatch.setattr("src.postprocess.pipeline.compute_principal_components",
                         lambda analyzer, **kwargs: computed.append({"principal_components": kwargs}))
+    monkeypatch.setattr("src.postprocess.pipeline.compute_spike_amplitudes",
+                        lambda analyzer, **kwargs: computed.append({"spike_amplitudes": kwargs}))
 
     _compute_final_features(
         analyzer, n_components=3, pc_mode="by_channel_global",
@@ -183,8 +185,9 @@ def test_final_3d_features_avoid_unsupported_localization(monkeypatch) -> None:
 
     assert "spike_locations" not in computed[0]
     assert "unit_locations" not in computed[0]
-    assert {"templates", "spike_amplitudes"} <= computed[0].keys()
-    assert computed[1]["principal_components"] == {
+    assert "templates" in computed[0]
+    assert computed[1] == {"spike_amplitudes": {"job_kwargs": {}}}
+    assert computed[2]["principal_components"] == {
         "n_components": 3, "mode": "by_channel_global", "job_kwargs": {},
     }
 
@@ -223,6 +226,7 @@ def test_phy_export_projects_3d_only_in_display_file(tmp_path: Path, monkeypatch
         **dict(kwargs, compute_pc_features=False, compute_amplitudes=False)
     ))
     monkeypatch.setattr(post_pipeline, "write_centered_native_templates", lambda *args: None)
+    monkeypatch.setattr(post_pipeline, "write_phy_pc_features", lambda *args: None)
     output_folder = tmp_path / "phy"
     output_folder.mkdir()
     post_pipeline._export_phy_to_output_folder(

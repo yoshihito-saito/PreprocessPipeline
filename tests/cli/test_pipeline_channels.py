@@ -59,6 +59,7 @@ def test_postprocess_phy_shanks_with_reordered_channels(tmp_path, monkeypatch, c
 
     monkeypatch.setattr(post_pipeline, "export_to_phy", export)
     monkeypatch.setattr(post_pipeline, "write_centered_native_templates", lambda *args: None)
+    monkeypatch.setattr(post_pipeline, "write_phy_pc_features", lambda *args: None)
     folder = tmp_path / "phy"
     folder.mkdir()
     post_pipeline._export_phy_to_output_folder(
@@ -140,6 +141,7 @@ def test_pipeline_cli_preserves_channel_identity_through_phy_and_cell_explorer(t
 
     monkeypatch.setattr(post_pipeline, "export_to_phy", export_channel_metadata)
     monkeypatch.setattr(post_pipeline, "write_centered_native_templates", lambda *args: None)
+    monkeypatch.setattr(post_pipeline, "write_phy_pc_features", lambda *args: None)
 
     def inspect_and_export(config):
         # Bypass scientific curation and GPU sorting, but use the actual binary
